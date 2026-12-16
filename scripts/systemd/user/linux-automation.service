@@ -1,0 +1,17 @@
+[Unit]
+Description=Linux Workstation Automation Daemon (linux-automationd)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/projects/linux-automation
+Environment=HOME=%h
+Environment=PATH=%h/.local/bin:%h/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 %h/projects/linux-automation/scripts/daemon.py
+Restart=on-failure
+RestartSec=2
+PassEnvironment=HYPRLAND_INSTANCE_SIGNATURE WAYLAND_DISPLAY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS QT_ACCESSIBILITY
+
+[Install]
+WantedBy=graphical-session.target

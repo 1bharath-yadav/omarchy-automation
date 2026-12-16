@@ -1,0 +1,142 @@
+[
+  {
+    "keys": "CTRL + SUPER + Slash",
+    "action": "omarchy-default-editor",
+    "description": "Open default editor"
+  },
+  {
+    "keys": "CTRL + SUPER + ALT + Slash",
+    "action": "omarchy-launch-editor ~/.config/hypr/bindings.lua",
+    "description": "Edit Hyprland bindings"
+  },
+  {
+    "keys": "ALT + BracketLeft",
+    "action": "omarchy-shell brightness decrement",
+    "description": "Decrease brightness (hardware then gamma)"
+  },
+  {
+    "keys": "ALT + BracketRight",
+    "action": "omarchy-shell brightness increment",
+    "description": "Increase brightness (gamma then hardware)"
+  },
+  {
+    "keys": "SUPER + ALT + SHIFT + G",
+    "action": "~/.local/bin/toggle-gdrive.sh",
+    "description": "Toggle Google Drive"
+  },
+  {
+    "keys": "SUPER + ALT + I",
+    "action": "~/.local/bin/send_file.sh",
+    "description": "Send file"
+  },
+  {
+    "keys": "SUPER + SHIFT + S",
+    "action": "hyprshot -m region --freeze --clipboard-only --silent",
+    "description": "Screenshot region to clipboard"
+  },
+  {
+    "keys": "SUPER + SHIFT + P",
+    "action": "hyprshot -m window --clipboard-only --silent",
+    "description": "Screenshot active window to clipboard"
+  },
+  {
+    "keys": "SUPER + ALT + P",
+    "action": "hyprshot -m output --clipboard-only --silent",
+    "description": "Screenshot monitor to clipboard"
+  },
+  {
+    "keys": "SUPER + ALT + Semicolon",
+    "action": "hyprshot -m region --freeze --raw | satty --filename -",
+    "description": "Screenshot region and annotate"
+  },
+  {
+    "keys": "SUPER + ALT + E",
+    "action": "zen-browser",
+    "description": "Zen Browser"
+  },
+  {
+    "keys": "SUPER + ALT + SHIFT + K",
+    "action": "koodo-reader",
+    "description": "Koodo Reader"
+  },
+  {
+    "keys": "SUPER + ALT + H",
+    "action": "python3 ~/projects/cdp-agents/chatgpt/chatgpt.py --stt toggle",
+    "description": "ChatGPT dictation"
+  },
+  {
+    "keys": "SUPER + Y",
+    "action": "hl.dsp.workspace.toggle_special(\"yazi\")",
+    "description": "Toggle Yazi scratchpad"
+  },
+  {
+    "keys": "SUPER + Z",
+    "action": "hl.dsp.workspace.toggle_special(\"kitty\")",
+    "description": "Toggle Kitty scratchpad"
+  },
+  {
+    "keys": "SUPER + MINUS",
+    "action": "hl.dsp.workspace.toggle_special(\"quicknote\")",
+    "description": "Toggle Quicknote scratchpad"
+  },
+  {
+    "keys": "SUPER + ALT + C",
+    "action": "hl.dsp.workspace.toggle_special(\"calendar\")",
+    "description": "Toggle Calendar scratchpad"
+  },
+  {
+    "keys": "SUPER + SHIFT + K",
+    "action": "hl.dsp.workspace.toggle_special(\"keep\")",
+    "description": "Toggle Keep scratchpad"
+  },
+  {
+    "keys": "CTRL + SUPER + L",
+    "action": "hl.dsp.workspace.toggle_special(\"tasks\")",
+    "description": "Toggle Tasks scratchpad"
+  },
+  {
+    "keys": "CTRL + SUPER + M",
+    "action": "hl.dsp.workspace.toggle_special(\"gmail\")",
+    "description": "Toggle Gmail scratchpad"
+  },
+  {
+    "keys": "SUPER + COMMA",
+    "action": "hl.dsp.workspace.toggle_special(\"hermes\")",
+    "description": "Toggle Hermes scratchpad"
+  },
+  {
+    "keys": "SUPER + ALT + Y",
+    "action": "hl.dsp.workspace.toggle_special(\"xoy-cdp\")",
+    "description": "Toggle XOY CDP scratchpad"
+  },
+  {
+    "keys": "F9",
+    "action": "press: hex dictation start; release: hex dictation stop",
+    "description": "Start Hex dictation / Stop Hex dictation"
+  },
+  {
+    "keys": "SHIFT + F9",
+    "action": "hex dictation toggle",
+    "description": "Toggle Hex dictation"
+  },
+  {
+    "keys": "CTRL + ALT + V",
+    "action": "hex paste-last",
+    "description": "Paste last Hex dictation"
+  },
+  {
+    "keys": "F10",
+    "action": "hex annotate toggle",
+    "description": "Toggle Hex annotate"
+  },
+  {
+    "keys": "SHIFT + ESCAPE",
+    "action": "hex dictation cancel",
+    "description": "Cancel Hex capture"
+  },
+  {
+    "keys": "SUPER + H",
+    "action": "/home/archer/.local/bin/passist-ctl toggle-voice",
+    "description": "Passist live voice (toggle)"
+  }
+]
