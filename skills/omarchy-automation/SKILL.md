@@ -13,9 +13,10 @@ Operate an installed Omarchy desktop using its supported CLI and user configurat
 
 ## Command discovery
 
-Prefer the `omarchy` command router. Discover the available command groups and their current flags before acting:
+Use `omarchy --help` as the first discovery step for every Omarchy-related task or command. It lists the supported top-level groups and actions. Then inspect the relevant command's own help before using it:
 
 ```bash
+omarchy --help
 omarchy commands
 omarchy commands --json
 omarchy <group> --help
@@ -23,6 +24,12 @@ omarchy <group> <action> --help
 ```
 
 Read the relevant user configuration before editing it. Prefer a supported Omarchy command when one directly provides the requested change. Use the narrowest applicable command or edit, then verify the resulting state.
+
+## Avoiding duplicate automation
+
+Omarchy's `omarchy hyprland` group already provides many window-manager, workspace, monitor, layout, and configuration operations. Inspect `omarchy --help` and `omarchy hyprland --help` before adding another script or CLI command for the same behavior.
+
+When an existing automation project overlaps with a supported Omarchy command, prefer delegating to or wrapping that command instead of reimplementing its behavior. Keep one source of truth, preserve the existing interface and safety checks, and format the command's result into concise, structured agent-facing output. Remove a duplicate only after verifying that all of its callers and required behavior are covered; do not delete unrelated user tools.
 
 ## Configuration safety
 
