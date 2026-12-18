@@ -8,4 +8,4 @@ Automate an Omarchy desktop: manage windows with Hyprland, and click, drag, or t
 npx skills add 1bharath-yadav/omarchy-automation
 ```
 
-The skill focuses on live window and pointer/keyboard control. The optional `scripts/omarchy-automation` helper lists and delegates to native Omarchy commands; use `omarchy --help` when an Omarchy-specific command is needed.
+The skill uses `scripts/omarchy-automation` as the primary AXI interface for Omarchy window/workspace commands. It discovers routes from Omarchy and prints compact TOON output; `ydotool` and `wtype` handle pointer and text input. Native `omarchy --help` is a fallback when the wrapper lacks a route.
