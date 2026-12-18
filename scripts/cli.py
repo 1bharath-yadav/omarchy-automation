@@ -128,15 +128,21 @@ def _home(as_json: bool) -> int:
         emit_error(str(exc), as_json=as_json)
         return 1
     groups = Counter(str(command.get("group", "other")) for command in commands if not command.get("hidden"))
+    focus_groups = [
+        {"group": name, "count": groups[name]}
+        for name in ("hyprland", "windows", "launch")
+        if groups.get(name)
+    ]
     emit_home(
         bin_path=Path(sys.argv[0]).resolve(),
         description=DESCRIPTION,
-        data={"commands": len(commands), "groups": [{"group": name, "count": count} for name, count in sorted(groups.items())]},
+        data={
+            "commands": len(commands),
+            "group_count": len(groups),
+            "common_groups": focus_groups,
+        },
         as_json=as_json,
-        helps=[
-            "Run `omarchy-automation commands --group <group>` to list native routes.",
-            "Run `omarchy --help` first for Omarchy's built-in command reference.",
-        ],
+        helps=["Run `omarchy-automation commands --group hyprland` to list window-management routes."],
     )
     return 0
 

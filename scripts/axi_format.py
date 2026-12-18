@@ -66,10 +66,17 @@ def emit_error(message: str, *, as_json: bool = False, help_cmd: str | None = No
     emit_result(payload, root_name="error", as_json=as_json)
 
 
-def emit_home(*, bin_path: str | Path, description: str, data: dict[str, Any], as_json: bool = False) -> None:
+def emit_home(
+    *,
+    bin_path: str | Path,
+    description: str,
+    data: dict[str, Any],
+    as_json: bool = False,
+    helps: list[str] | None = None,
+) -> None:
     path = str(bin_path)
     home = str(Path.home())
     if path == home or path.startswith(home + "/"):
         path = "~" + path[len(home):]
     payload = {"bin": path, "description": description, **data}
-    emit_result(payload, as_json=as_json)
+    emit_result(payload, as_json=as_json, helps=helps)

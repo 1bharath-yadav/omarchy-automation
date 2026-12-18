@@ -15,6 +15,18 @@ from axi_format import to_toon
 
 
 class CliTests(unittest.TestCase):
+    @patch.object(cli, "_registry", return_value=[
+        {"route": "omarchy hyprland window tile", "group": "hyprland", "hidden": False},
+    ])
+    def test_home_view_includes_compact_help(self, _registry):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = cli.main([])
+        self.assertEqual(code, 0)
+        self.assertIn("commands: 1", output.getvalue())
+        self.assertIn("group_count: 1", output.getvalue())
+        self.assertIn("omarchy-automation commands --group hyprland", output.getvalue())
+
     def test_toon_uses_compact_tabular_rows(self):
         rendered = to_toon({"commands": [{"route": "omarchy theme", "summary": "Set a theme"}]})
         self.assertEqual(rendered, "commands[1]{route,summary}:\n  omarchy theme,Set a theme")
