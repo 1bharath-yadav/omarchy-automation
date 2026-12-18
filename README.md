@@ -15,7 +15,7 @@ npx skills add 1bharath-yadav/linux-automation
 For Omarchy desktop customization, install the focused `omarchy-automation` skill:
 
 ```bash
-npx skills add 1bharath-yadav/linux-automation --skill omarchy-automation
+npx skills add 1bharath-yadav/linux-automation --skill omarchy-automation --full-depth
 ```
 
 It covers Omarchy and Hyprland user configuration, window rules, themes, shell, apps, system settings, and supported commands.
