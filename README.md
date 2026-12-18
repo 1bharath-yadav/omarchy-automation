@@ -10,6 +10,16 @@ structured APIs rather than screenshot-based reasoning.
 npx skills add 1bharath-yadav/linux-automation
 ```
 
+## Additional skill: Omarchy Automation
+
+For Omarchy desktop customization, install the focused `omarchy-automation` skill:
+
+```bash
+npx skills add 1bharath-yadav/linux-automation --skill omarchy-automation
+```
+
+It covers Omarchy and Hyprland user configuration, window rules, themes, shell, apps, system settings, and supported commands.
+
 ## The priority ladder
 
 Every GUI interaction has a fastest reliable tier — try the highest first,
