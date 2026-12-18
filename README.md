@@ -1,125 +1,24 @@
-# linux-automation
+# Omarchy Automation
 
-A production-grade Linux desktop automation skill for **Arch Linux + Hyprland
-(Wayland)**. Single source of truth for controlling this workstation through
-structured APIs rather than screenshot-based reasoning.
+An agent skill for configuring an installed Omarchy desktop, plus a small AXI-style command browser that discovers and invokes Omarchy's native CLI instead of duplicating its behavior.
 
-## Install
+## Install the skill
 
-```bash
-npx skills add 1bharath-yadav/linux-automation
+```sh
+npx skills add 1bharath-yadav/omarchy-automation
 ```
 
-## Additional skill: Omarchy Automation
+## Use the command browser
 
-For Omarchy desktop customization, install the focused `omarchy-automation` skill:
+Requires Omarchy and Python 3. Run `scripts/omarchy-automation` from this checkout:
 
-```bash
-npx skills add 1bharath-yadav/linux-automation --skill omarchy-automation --full-depth
+```sh
+scripts/omarchy-automation                 # compact live command/group overview
+scripts/omarchy-automation commands --group hyprland
+scripts/omarchy-automation commands --fields route,summary,args
+scripts/omarchy-automation run "omarchy hyprland window tile"
 ```
 
-It covers Omarchy and Hyprland user configuration, window rules, themes, shell, apps, system settings, and supported commands.
+Use `omarchy --help` for all Omarchy-related command discovery. The browser reads `omarchy commands --json`; native commands remain the source of truth. `--json` selects JSON output; TOON is the default.
 
-## The priority ladder
-
-Every GUI interaction has a fastest reliable tier — try the highest first,
-fall through only when it can't see what you need:
-
-1. **Browser DOM/CDP** (`agent-browser`) — for anything in a browser tab.
-2. **AT-SPI accessibility tree** (`gi.repository.Atspi`) — native app widgets.
-3. **Hyprland IPC** (`hyprctl -j`) — windows, workspaces, monitors, scratchpads.
-4. **OCR** (`tesseract`) — canvases, images, PDFs, games.
-5. **Coordinate input** (`ydotool`) — last resort.
-
-See [`SKILL.md`](SKILL.md) and [`references/a11y.md`](references/a11y.md).
-
-## Quick start
-
-```bash
-# 1. Verify every backend is healthy (never runs sudo)
-linux-automation doctor
-
-# 2. Inspect the accessibility tree of a desktop app (no screenshots!)
-linux-automation a11y apps
-linux-automation a11y find --app firefox --role "push button" --name "Save"
-linux-automation a11y click --path 3,0,2,5
-
-# 3. Drive the browser via CDP
-linux-automation browser open --url https://example.com
-linux-automation browser extract
-
-# 4. Window/workspace/monitor management
-linux-automation window active
-linux-automation workspace toggle_special obsidian
-```
-
-## CLI surface
-
-```
-doctor          health-check all backends
-a11y            AT-SPI accessibility tree & session switch (tier 2)
-browser         Chrome CDP via agent-browser (tier 1)
-window          Hyprland window management (tier 3)
-workspace       workspaces + scratchpads
-monitor         monitors
-screenshot      grim-based capture (-T toplevel & -g crop)
-ocr             tesseract OCR
-clipboard       wl-copy/wl-paste/cliphist
-mouse           hyprctl movecursor + ydotool mouse (tier 5)
-keyboard        wtype/sendshortcut + ydotool keyboard (tier 5)
-wait_for        event-driven Hyprland socket2 waiter
-notify          notify-send
-launch          spawn a command (--background optional)
-learn           rebuild keybindings knowledge cache
-```
-
-Full flags + examples: [`references/cli-reference.md`](references/cli-reference.md).
-
-## Python API
-
-```python
-import sys
-import os
-sys.path.insert(0, os.path.expanduser("~/projects/linux-automation/scripts"))
-import api
-
-api.focus("firefox")
-api.hotkey("ctrl+l")
-api.type_text("example.com")
-api.hotkey("return")
-```
-
-## Architecture
-
-`scripts/cli.py` is the `uv run` entrypoint; it lazily imports one module per
-subcommand. AT-SPI is special: `gi.repository.Atspi` lives in system
-site-packages that `uv`'s isolated venv can't see, so `accessibility.py` is a
-thin client that shells out to `_atspi_worker.py` under `/usr/bin/python3` and
-parses one JSON line of stdout. Every other backend is imported directly under
-`uv run`.
-
-```
-scripts/
-├── linux-automation     # bash shim → uv run cli.py "$@"
-├── cli.py               # argparse dispatcher (lazy per-subcommand imports)
-├── _atspi_worker.py     # AT-SPI engine, runs under system python3
-├── accessibility.py     # thin client → worker
-├── api.py               # composable Python primitives
-├── doctor.py            # backend health checks
-├── hyprland.py input.py screen.py ocr.py clipboard.py browser.py
-└── config_learner.py    # parses ~/.config/hypr/**/*.lua → knowledge/
-knowledge/               # cached keybindings.json + SHA-256 hashes
-references/              # progressive-disclosure docs (a11y, cli, hyprland, browser)
-tests/                   # smoke tests (pytest)
-```
-
-## Dependencies
-
-System (already installed on this machine): `at-spi2-core`, `python-gobject`,
-`wtype`, `ydotool`/`ydotoold`, `hyprctl`, `grim`, `slurp`, `tesseract`,
-`wl-clipboard`, `cliphist`, `google-chrome`, `agent-browser`, `jq`, `libnotify`.
-
-uv-resolved (PEP 723 in `cli.py`): `requests`, `rich`, `pillow`.
-
-`python-pyatspi` is **not** needed — we use the `gi.repository.Atspi` GIR binding
-instead, which is already present. Run `linux-automation doctor` to confirm.
+This project supports end-user customization of Omarchy. It does not replace Omarchy's native commands or cover Omarchy source development.

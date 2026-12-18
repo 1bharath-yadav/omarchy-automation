@@ -1,3 +1,3 @@
-"""Zero-import leaf module holding the CLI version for sub-millisecond ``--version``."""
+"""Version leaf module; intentionally imports no CLI dependencies."""
 
-VERSION = "2.2.0"
+VERSION = "1.0.0"

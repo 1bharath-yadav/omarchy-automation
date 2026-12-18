@@ -1,203 +1,62 @@
 ---
-name: linux-automation
+name: omarchy-automation
 description: >-
-  Single unified Linux workstation automation skill for Arch Linux + Hyprland
-  (Wayland). Use whenever the task involves controlling the local desktop GUI:
-  clicking, typing, reading or interacting with native application windows,
-  managing Hyprland workspaces/windows/monitors/scratchpads, taking screenshots,
-  running OCR, or driving the clipboard. Provides a `linux-automation` CLI and a
-  Python `api` module. Built around a strict interaction priority that minimizes
-  screenshot-based reasoning: (1) Browser DOM/CDP for web content, (2) AT-SPI
-  accessibility tree for native desktop apps (GTK/Qt/Electron), (3) Hyprland IPC
-  `hyprctl -j` for compositor state, (4) OCR (tesseract) for canvases/images,
-  (5) raw coordinate input (ydotool) as a last resort. Prefers structured,
-  machine-readable sources over vision. Run `linux-automation doctor` first on a
-  new machine to verify backends.
-metadata:
-  version: "2.0"
-  author: chizmoi
-  targets:
-    distro: arch
-    compositor: hyprland
-    session: wayland
-  backends:
-    browser: agent-browser (Chrome CDP)
-    accessibility: AT-SPI2 via gi.repository.Atspi (system python3 worker)
-    compositor: hyprctl -j
-    input: wtype / ydotool + hyprctl movecursor
-    screenshot: grim (-T toplevel & -g crop) / slurp
-    ocr: tesseract
-    clipboard: wl-copy / wl-paste / cliphist
+  Configure and automate an installed Omarchy desktop. Use for Omarchy, Hyprland,
+  keybindings, window rules, workspaces, monitors, themes, fonts, wallpapers, bar,
+  dock, plugins, default apps, packages, system settings, power, language, screenshots,
+  screen recording, reminders, and user-facing omarchy commands.
 ---
 
-# linux-automation
+# Omarchy Automation
 
-Control this Arch + Hyprland workstation through structured APIs, not pixels.
+Operate an installed Omarchy desktop using its supported CLI and user configuration. This skill is for end-user customization, not Omarchy source development.
 
-## The priority ladder (the most important thing in this skill)
+## Command discovery
 
-Every GUI interaction has a *fastest reliable tier*. Always try the highest tier
-first and only fall through when it can't see what you need:
+Use `omarchy --help` as the first discovery step for every Omarchy-related task or command. Then inspect the relevant command's own help before using it:
 
-| Tier | Backend | Use for | Command |
-|------|---------|---------|---------|
-| 1 | **Browser DOM/CDP** | anything inside a browser tab | `linux-automation browser ...` |
-| 2 | **AT-SPI accessibility tree** | native app widgets (buttons, fields, menus, text) | `linux-automation a11y ...` |
-| 3 | **Hyprland IPC** | windows, workspaces, monitors, scratchpads, focus | `linux-automation window\|workspace\|monitor ...` |
-| 4 | **OCR (tesseract)** | canvases, images, PDFs, games, remote desktops | `linux-automation ocr ...` |
-| 5 | **Coordinate input (ydotool)** | last resort, or when you only have screen coords | `linux-automation mouse\|keyboard ...` |
-
-Why this order exists and how to choose between tiers is explained in
-[`references/a11y.md`](references/a11y.md). Read it before doing any non-trivial
-desktop-app automation — AT-SPI is dramatically faster and more reliable than
-reading screenshots.
-
-## First run on a new machine
-
-```
-linux-automation doctor
+```bash
+omarchy --help
+omarchy commands
+omarchy commands --json
+omarchy <group> --help
+omarchy <group> <action> --help
 ```
 
-Verifies every backend (at-spi bus, `gi.repository.Atspi`, ydotool socket,
-hyprctl, grim/slurp, tesseract, wl-clipboard, cliphist, agent-browser, chrome).
-It prints green/red per check and the exact non-sudo command to fix each red
-one. **The skill never runs `sudo`/`pacman` itself** — you decide what to install.
+Read the relevant user configuration before editing it. Prefer a supported Omarchy command when one directly provides the requested change. Use the narrowest applicable command or edit, then verify the resulting state.
 
-If `a11y check` reports apps but yours is missing, see the "why an app doesn't
-appear" notes in `references/a11y.md` (Electron needs `--force-renderer-accessibility`,
-Qt needs `QT_ACCESSIBILITY=1`, apps started before the gsetting was enabled must
-be restarted).
+The optional `scripts/omarchy-automation` helper lists routes from `omarchy commands --json` in compact TOON by default, or JSON with `--json`. It is a thin command browser/dispatcher, not a parallel implementation of Omarchy behavior. Use `omarchy <route> --help` for authoritative argument and safety guidance.
 
-## CLI surface
+## Configuration safety
 
-```
-linux-automation doctor                          # health-check all backends
-linux-automation a11y switch|check|apps|tree|find|click|type|read   # AT-SPI (tier 2)
-linux-automation browser status|open|click|type|scroll|extract|screenshot|pdf
-linux-automation window <action> [--target T] [--window ADDR] [--silent]  # Hyprland windows
-linux-automation workspace <action> [target]     # list, focus, movetoworkspace, toggle_special, organize
-linux-automation monitor <action> [target]
-linux-automation rule list|add|remove|enable|disable|reload  # reactive openwindow rules
-linux-automation screenshot [fullscreen|monitor|active|region] [--window W] [--delay S] [--output P]
-linux-automation ocr [region|clipboard|file|active] [--file P] [--boxes]
-linux-automation clipboard copy|paste|history|clear [--text T]
-linux-automation mouse <action> X Y [--to-x X --to-y Y] [--dx DX --dy DY]
-linux-automation keyboard type|hotkey "text" [--window ADDR]
-linux-automation wait_for <event> [--match TEXT] [--timeout S]
-linux-automation notify "summary" ["body"]
-linux-automation launch "cmd" [--workspace W] [--background]  # max 2 per WS
-linux-automation learn                           # rebuild keybindings knowledge cache
-linux-automation setup [--target all|claude|codex|opencode] [--scope user|project] [--check]
+- Make user customizations in `~/.config/` or another documented user-owned location.
+- Never edit `/usr/share/omarchy/`; package updates overwrite it. Reading files there to understand defaults is fine.
+- Before changing a config file, inspect the current contents. Preserve unrelated user settings.
+- Validate Hyprland changes with `hyprctl reload` and `hyprctl configerrors` when safe. Verify shell, theme, and application changes with the relevant `omarchy` status or query command.
+- Do not reset or reinstall configuration, remove user data, reboot, log out, or run other destructive actions without explicit user approval.
+- Do not install packages or change system-wide settings unless the user asked for that change. Use Omarchy's curated installer where applicable.
+- For diagnostics, run `omarchy-debug --no-sudo --print`.
+
+## Common task areas
+
+Use the native command groups and their help for Hyprland windows, workspaces, monitors, shell/bar/dock/plugins, themes/fonts/backgrounds, apps/packages/defaults, system settings, reminders, captures, and automation hooks. Do not add a wrapper script for a behavior Omarchy already provides.
+
+```bash
+omarchy hyprland --help
+omarchy bar --help
+omarchy dock --help
+omarchy theme --help
+omarchy default --help
+omarchy install --help
+omarchy hook --help
 ```
 
-Full flags + examples for every subcommand live in
-[`references/cli-reference.md`](references/cli-reference.md).
+For changes not exposed by a native command, read the relevant user-owned configuration first and preserve unrelated settings. Follow the existing Omarchy Lua/config format rather than assuming generic Hyprland configuration.
 
-## Workspace Planning & Organization (MANDATORY RULE)
+## Resetting and recovery
 
-Organizing workspaces is a **required and mandatory part** of this skill:
+`omarchy refresh <area>` replaces settings with defaults (and may restart a component). Do not run it unless the user explicitly requests a reset. `omarchy reinstall configs` and `omarchy reinstall` have broad effects and require explicit confirmation. Before a requested reset, inspect affected files and retain a backup when the command does not create one.
 
-1. **Workspace Allocation & Max 2 Windows Limit**:
-   - Every workspace MUST have at most **2 mapped applications/windows**.
-   - When launching new applications, they MUST be opened in planned/dedicated workspaces or the first available workspace with fewer than 2 windows.
-   - Standard workspace structure:
-     - **Workspace 1**: Web Browsers / Main Web Workflows (Chrome, ChatGPT)
-     - **Workspace 2**: AI Desktop Apps / Specialized Clients (Claude Desktop)
-     - **Workspace 3**: Terminal / Code Editors / Shell
-     - **Workspace 4**: Docs / Auxiliary Apps / Media
-2. **Application Launching Rule**:
-   - Always launch applications using `nohup`, `gtk-launch`, or desktop entries (or via `Super` key launcher) so applications remain open independently even if the terminal subshell closes.
-   - Example: `nohup claude-desktop >/dev/null 2>&1 &` or `linux-automation launch "claude-desktop" --workspace 2`.
-3. **Workspace Reorganization (`workspace organize`)**:
-   - Always run `linux-automation workspace organize` when launching multiple applications to ensure windows are organized, spaced out cleanly, and capped at 2 windows per workspace.
+## Upstream development
 
-### Common patterns
-
-Find a button by name, then click it directly by name/role or tree path (no coords needed):
-```
-linux-automation a11y find --app firefox --role "push button" --name "Save"
-linux-automation a11y click --app firefox --role "push button" --name "Save"
-# or by exact path from find output:
-linux-automation a11y click --path 0,4,2,1
-```
-
-Organize workspaces to enforce max 2 apps per workspace:
-```
-linux-automation workspace organize
-```
-
-Read what a window says without OCR:
-```
-linux-automation a11y read --path 0,2,0
-```
-
-Toggle a scratchpad, move/position a window without stealing focus, resize:
-```
-linux-automation workspace toggle_special obsidian
-linux-automation window move --target 3 --window 0x55a1... --silent
-linux-automation window move-pixel --target "100 200" --window 0x55a1...
-linux-automation window resize-pixel --target "800 600" --window 0x55a1...
-```
-
-## Python API
-
-The same primitives are importable. The CLI loads modules as flat top-level
-names, so add the `scripts/` dir to `sys.path`:
-
-```python
-import sys
-import os
-sys.path.insert(0, os.path.expanduser("~/projects/linux-automation/scripts"))
-import api
-
-api.focus("firefox")              # Hyprland focus by class
-api.hotkey("ctrl+l")              # address bar
-api.type_text("example.com")
-api.hotkey("return")
-api.copy("some text")
-print(api.paste())
-path = api.capture(mode="active") # screenshot of active window
-print(api.ocr(source="file", file=path))
-```
-
-## Hyprland specifics for this setup
-
-This is an **Omarchy Lua** config (`~/.config/hypr/hyprland.lua` + `bindings.lua`, `rules.lua`, `environment.lua`), not plain `hyprland.conf`. Both `o.bind(...)` / `o.bind_hold(...)` and `hl.bind(...)` / `hl.dsp.*` calls are supported. Scratchpads are special workspaces toggled with `hl.dsp.workspace.toggle_special("<name>")` or `hyprctl dispatch togglespecialworkspace <name>`.
-
-The parsed keybindings from your config are cached in
-`knowledge/keybindings.json` (rebuilt by `linux-automation learn`, which uses
-SHA-256 file hashes to skip work when nothing changed). Full details — monitor
-layout, the scratchpad map, where to add binds — are in
-[`references/hyprland.md`](references/hyprland.md).
-
-## Browser automation
-
-CDP is always preferred over accessibility for browser content (DOM access,
-selectors, JS execution, downloads). Nothing exposes a CDP port by default on
-this machine, so the first browser action launches Chrome with
-`--remote-debugging-port`. See [`references/browser.md`](references/browser.md)
-for the launch recipe and how `browser.py` delegates to the `agent-browser` CLI.
-
-## Architecture (one paragraph)
-
-`scripts/cli.py` is the `uv run`-powered entrypoint; it lazily imports one module
-per subcommand. AT-SPI is special: `gi.repository.Atspi` lives in system
-site-packages that `uv`'s isolated venv can't see, so `accessibility.py` is a
-*thin client* that shells out to `_atspi_worker.py` under `/usr/bin/python3` and
-parses one JSON line of stdout. Every other backend (`hyprland`, `input`,
-`screen`, `ocr`, `clipboard`, `browser`) is imported directly under `uv run`.
-`api.py` re-exports the composable primitives for Python callers.
-
-## Troubleshooting
-
-- **`a11y` says "worker unreachable"** → run `linux-automation doctor`; the
-  `python-gobject` / `at-spi2-core` check is the usual culprit.
-- **App doesn't appear in `a11y apps`** → see `references/a11y.md` §
-  "Why an app doesn't register". Most common: Electron app needs
-  `--force-renderer-accessibility`, or it was started before
-  `toolkit-accessibility` was enabled (restart it).
-- **`hyprctl dispatch <x>` says "unknown dispatcher"** → that's a plain Hyprland
-  keyword; if it's actually a `hl.dsp.*` bind in your config, use
-  `dispatch_lua('hl.dsp.<thing>(...)')` instead.
-- **ydotool does nothing** → `doctor` will flag a missing
-  `/run/user/$UID/.ydotool_socket`; start `ydotoold` (no systemd unit on this setup).
+This skill is for configuring an installed desktop. For Omarchy source changes, follow the project's contribution instructions instead; never treat packaged files as the development checkout.
