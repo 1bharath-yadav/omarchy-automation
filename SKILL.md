@@ -53,5 +53,5 @@ omarchy-automation annotate hide
 ## Grounding & Safety Rules
 
 - Never guess raw `(x, y)` coordinates when `observe` can assign `[ID]` targets (`clickable_text`, `icon` with neighbor hints) or `A1..H8` cells; use `--crop <id|cell>` for a native `512x512` close-up on ambiguous icon clusters.
-- Destructive or consequential actions (`delete`, `remove`, `send`, `submit`, `publish`, `purchase`, `sudo`) trigger a desktop confirmation prompt (`archer.hud`); treat `cancelled_by_user` as final and do not retry without user instruction.
-- Pressing `Esc` twice (`<=400ms`), `SUPER+SHIFT+ESCAPE`, or `omarchy-automation daemon abort` aborts an active run (`aborted_by_user`); physical non-`Esc` input, Stop on `archer.hud`, or `omarchy-automation daemon interrupt` / `steer` interrupts cleanly and returns `interrupted_by_user` + any queued `steering_note`.
+- Destructive actions trigger a visual Wayscriber reticle + `archer.hud` confirmation (`cancelled_by_user` is final); `[gate] deny_apps`/`deny_titles` block privacy zones, active focus drift returns `focus_drift`, and 3 consecutive `0`-change actions trip `circuit_breaker`.
+- Pressing `Esc` twice (`<=400ms`), `SUPER+SHIFT+ESCAPE`, or `omarchy-automation daemon abort` aborts (`aborted_by_user`); physical input, HUD **Stop**, `omarchy-automation daemon interrupt`, or `daemon steer` interrupts (`interrupted_by_user` + `steering_note`).

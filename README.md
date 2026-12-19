@@ -1,33 +1,26 @@
 # Omarchy Automation
 
-Deterministic AXI CLI for Arch Linux + Hyprland (Omarchy): wraps Omarchy's native routes without exposing raw `hyprctl` noise, adds non-AT-SPI screen grounding (`RapidOCR` + OmniParser `icon_detect_v3` via OpenVINO + `dHash` cache + `120×40` ASCII layout + `512×512` zoom crops), enforces desktop confirmation gates for destructive actions, and aborts active runs on double-`Esc` or physical user input.
+AXI CLI for Arch Linux + Hyprland (Omarchy): wraps native `omarchy` routes, provides non-AT-SPI screen grounding (`RapidOCR` + OpenVINO `YOLOv9-E` + `4x` `dirty_crops` + `dHash` icon cache), and enforces safety-gated pointer/key input.
 
 ## Setup
 
 ```sh
-uv sync --group daemon --group dev
-uv run omarchy-automation setup --models    # requires `--group export` if exporting from model.pt
-uv run omarchy-automation setup --systemd   # installs omarchy-automation.service and disables legacy linux-automation.service
+./scripts/setup.sh          # full idempotent setup (deps, bin links, rules.toml, models, systemd, hooks, HUD)
+omarchy-automation setup --check
 ```
 
-For Intel Iris Xe FP16 acceleration via OpenVINO `GPU`, install `intel-compute-runtime` (with `level-zero-loader`); otherwise OpenVINO `AUTO:GPU,CPU` runs on `CPU` with compiled kernel caching in `~/.cache/omarchy-automation/ov_cache`.
+Install `intel-compute-runtime` and `level-zero-loader` for Intel Iris Xe FP16 inference on OpenVINO `GPU` (compiled kernels cached in `~/.cache/omarchy-automation/ov_cache`).
 
-## Agent Integrations
+## Safety, Privacy & Pacing
 
-Install `SessionStart` hooks (Claude Code, Codex, OpenCode) or regenerate/verify `SKILL.md`:
-
-```sh
-omarchy-automation setup            # installs hooks + updates SKILL.md
-omarchy-automation setup --check    # exits 0 if SKILL.md is in sync
-```
-
-## Safety & Abort
-
-- Policy rules live in `~/.config/omarchy-automation/rules.toml` (`[gate] patterns`, `allow_apps`, `strict_exit`, `prompt_timeout_sec`).
-- Destructive prompts use the `archer.safety-prompt` Omarchy shell overlay (`omarchy shell safety-prompt`) with `omarchy menu select` and `zenity` fallbacks.
-- Press `Esc` twice within `400 ms` or move/type physically to abort an active `act`/`annotate` run, or invoke `omarchy-automation daemon abort`.
+- Config: `~/.config/omarchy-automation/rules.toml`
+  - `[gate]`: `patterns`, `allow_apps`, `deny_apps`, `deny_titles`, `strict_exit`, `prompt_timeout_sec`.
+  - `[execution]`: `action_speed` (`fast | balanced | deliberate` — pointer curves, drag segments, and `wtype -d` delay).
+  - `[apps.<name>]`: per-app `action_speed` override and `instructions` surfaced on `observe`.
+- **Guards**: Privacy-zone block before capture/actuation, Wayscriber target reticle during `omarchy-hud` confirmations, pre-actuation Hyprland TOCTOU `focus_drift` check, 3-step `no_change_3x` `circuit_breaker`, and credential scrubbing in `~/.local/state/omarchy-automation/audit.jsonl`.
+- **Interrupts**: Double-`Esc` (`<= 400 ms`) or `SUPER + SHIFT + ESCAPE` aborts (`aborted_by_user`); physical mouse/key input, HUD **Stop**, or `daemon steer` interrupts cleanly (`interrupted_by_user` + `steering_note`).
 
 ## Wayscriber Annotations
 
-- `omarchy-automation annotate run --stdin` draws multi-stroke figures (SVG `<path>`, Beziers, arcs, polygons, polylines, text, sticky notes) using Minimum Jerk human-paced pointer trajectories in transparent click-through mode by default, and automatically cancels/undoes partial strokes (`Escape` + `Ctrl+Z`) if aborted.
-- `omarchy-automation annotate paste --image <path>` copies a rendered PNG/JPEG figure and pastes it via Wayscriber's Command Palette while restoring prior clipboard contents.
+- `omarchy-automation annotate run --stdin` draws SVG paths, Beziers, arcs, polygons, and text in transparent click-through mode using minimum-jerk trajectories with automatic partial-stroke undo on abort.
+- `omarchy-automation annotate paste --image <path>` pastes rendered images via Wayscriber while saving and restoring the Wayland clipboard.
