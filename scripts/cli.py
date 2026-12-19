@@ -77,6 +77,7 @@ def _add_act_target_flags(sub: argparse.ArgumentParser, *, for_act: bool = False
     if for_act:
         sub.add_argument("--observe", action="store_true", help="return fresh observe targets after execution")
         sub.add_argument("--expect-change", action="store_true", help="report no_change if pixels do not change")
+        sub.add_argument("--restore-focus", action="store_true", help="restore previous window focus after execution")
         sub.add_argument("--speed", choices=["fast", "balanced", "deliberate"], help="pointer cadence preset")
     sub.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="emit JSON instead of TOON")
 
@@ -129,6 +130,19 @@ def _parser() -> argparse.ArgumentParser:
     steer_p.add_argument("--no-interrupt", action="store_true", help="queue steering note without interrupting running batch")
     steer_p.add_argument("--ttl-sec", type=float, help="override steering note TTL seconds (default 30)")
     steer_p.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="emit JSON instead of TOON")
+
+    aud = sub.add_parser("audit", help="inspect audit log and compile replay macros", allow_abbrev=False)
+    aud_sub = aud.add_subparsers(dest="audit_cmd", parser_class=AxiParser)
+    aud_tail = aud_sub.add_parser("tail", help="show recent audit entries", allow_abbrev=False)
+    aud_tail.add_argument("--app", help="filter by app class substring")
+    aud_tail.add_argument("--limit", type=int, default=20, help="max entries")
+    aud_tail.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="emit JSON instead of TOON")
+    aud_cmp = aud_sub.add_parser("compile", help="compile recent ok acts into an act run macro", allow_abbrev=False)
+    aud_cmp.add_argument("--app", help="filter by app class substring")
+    aud_cmp.add_argument("--window", help="pin target window address")
+    aud_cmp.add_argument("--last", type=int, default=20, help="max steps to include")
+    aud_cmp.add_argument("--out", help="write compiled macro JSON to file")
+    aud_cmp.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="emit JSON instead of TOON")
 
     setup = sub.add_parser("setup", help="install hooks, models, systemd, Hyprland rule, or verify SKILL.md", allow_abbrev=False)
     for flg, htxt in (
@@ -375,6 +389,34 @@ def _setup(args: argparse.Namespace) -> int:
     return 0
 
 
+def _audit(args: argparse.Namespace) -> int:
+    from audit_macro import compile_audit_macro, read_audit_entries
+
+    if args.audit_cmd == "tail":
+        entries = read_audit_entries(limit=max(1, args.limit * 3))
+        if args.app:
+            entries = [e for e in entries if args.app.lower() in str(e.get("app") or "").lower()]
+        rows = [
+            {k: e.get(k, "") for k in ("ts", "event", "app", "action", "target", "status")}
+            for e in entries[-args.limit :]
+        ]
+        emit_result({"count": len(rows), "entries": rows}, root_name="audit", as_json=args.json)
+        return 0
+    if args.audit_cmd == "compile":
+        entries = read_audit_entries(limit=500)
+        macro = compile_audit_macro(entries, app=args.app, window=args.window, last=args.last)
+        if args.out:
+            out_path = Path(args.out).expanduser()
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps({"window": macro["window"], "steps": macro["steps"]}, indent=2) + "\n", encoding="utf-8")
+            emit_result({"out": str(out_path), "step_count": macro["step_count"], "window": macro["window"]}, root_name="macro", as_json=args.json)
+        else:
+            emit_result(macro, root_name="macro", as_json=args.json)
+        return 0
+    emit_error("audit subcommand required (tail|compile)", as_json=args.json, help_cmd="omarchy-automation audit --help")
+    return 2
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if len(argv) == 1 and argv[0] in ("--version", "-v", "-V"):
@@ -384,7 +426,7 @@ def main(argv: list[str] | None = None) -> int:
     if not argv or argv == ["--json"]:
         return _home(argv == ["--json"])
     args = parser.parse_args(argv)
-    dispatch = {"commands": _list, "run": _run, "windows": _windows, "observe": _observe, "act": _act, "annotate": _annotate, "safety": _safety, "daemon": _daemon, "setup": _setup}
+    dispatch = {"commands": _list, "run": _run, "windows": _windows, "observe": _observe, "act": _act, "annotate": _annotate, "safety": _safety, "daemon": _daemon, "audit": _audit, "setup": _setup}
     handler = dispatch.get(args.command)
     return handler(args) if handler else (parser.print_help(sys.stdout) or 0)
 

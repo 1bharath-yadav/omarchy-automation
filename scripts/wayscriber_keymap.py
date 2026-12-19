@@ -217,10 +217,10 @@ def draw_confirm_reticle(
         bx1, by1, bx2, by2 = target_el.box
         p1 = image_px_to_logical(bx1, by1, snap.window, snap.img_size)
         p2 = image_px_to_logical(bx2, by2, snap.window, snap.img_size)
-        box_from = (max(0, p1[0] - 6), max(0, p1[1] - 6))
+        box_from = (p1[0] - 6, p1[1] - 6)
         box_to = (p2[0] + 6, p2[1] + 6)
     elif target_xy is not None:
-        box_from = (max(0, target_xy[0] - 18), max(0, target_xy[1] - 18))
+        box_from = (target_xy[0] - 18, target_xy[1] - 18)
         box_to = (target_xy[0] + 18, target_xy[1] + 18)
     elif from_xy is not None and to_xy is not None:
         box_from, box_to = from_xy, to_xy
@@ -251,7 +251,7 @@ def build_single_annotate_ops(
     if params.get("color"):
         ops.append({"op": "style", "color": params["color"]})
     if shape == "sticky":
-        pt = xy_point or ((lbox[0], max(0, lbox[1] - 28)) if lbox else None)
+        pt = xy_point or ((lbox[0], lbox[1] - 28) if lbox else None)
         if pt is None:
             raise error_cls("invalid_args", "sticky requires --target, --cell, or --xy")
         ops.append({"op": "sticky", "xy": [pt[0], pt[1]], "text": params.get("text")})
@@ -353,13 +353,13 @@ def execute_annotate_rpc(
     if shape in ("box", "circle", "line", "arrow", "text") and "ops" not in params:
         if shape in ("box", "circle", "line") and from_xy is None and lbox is not None:
             pad = 6 if shape != "line" else 0
-            from_xy = (max(0, lbox[0] - pad), max(0, lbox[1] - pad))
+            from_xy = (lbox[0] - pad, lbox[1] - pad)
             to_xy = (lbox[2] + pad, lbox[3] + pad)
         elif shape == "arrow" and (from_xy is None or to_xy is None) and lbox is not None:
             to_xy = to_xy or (lbox[0], lbox[1])
-            from_xy = from_xy or (max(0, to_xy[0] - 70), max(0, to_xy[1] - 45))
+            from_xy = from_xy or (to_xy[0] - 70, to_xy[1] - 45)
         elif shape == "text" and from_xy is None:
-            from_xy = xy_point or ((lbox[0], max(0, lbox[1] - 28)) if lbox is not None else None)
+            from_xy = xy_point or ((lbox[0], lbox[1] - 28) if lbox is not None else None)
         service.watcher.begin_run(expected_cursor=from_xy)
         try:
             return service.apply_strict(service.executor.annotate_wayscriber(shape, from_xy=from_xy, to_xy=to_xy, text=params.get("text"), abort_event=service.watcher.abort_event))

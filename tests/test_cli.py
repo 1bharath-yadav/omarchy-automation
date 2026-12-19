@@ -200,6 +200,23 @@ class CliTests(unittest.TestCase):
             self.assertEqual(rpc.call_args.args[1]["stable_ms"], 200)
             self.assertEqual(rpc.call_args.args[1]["blink_tiles"], 2)
 
+        with patch.object(cli, "rpc_call", return_value={"status": "ok", "window": "0x2", "restored_focus": "0x1"}) as rpc:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cli.main(["act", "click", "--target", "3", "--restore-focus"]), 0)
+            self.assertTrue(rpc.call_args.args[1]["restore_focus"])
+
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            out_file = Path(td) / "macro.json"
+            sample = [{"event": "act", "app": "foot", "status": "ok", "window": "0x1", "step": {"action": "press", "key": "Return"}}]
+            with patch("audit_macro.read_audit_entries", return_value=sample):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(cli.main(["audit", "compile", "--app", "foot", "--out", str(out_file), "--json"]), 0)
+                self.assertEqual(json.loads(out.getvalue())["step_count"], 1)
+                self.assertEqual(json.loads(out_file.read_text(encoding="utf-8"))["steps"], [{"action": "press", "key": "Return"}])
+
     def test_version_fast_path_ceiling_above_python_floor(self):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):

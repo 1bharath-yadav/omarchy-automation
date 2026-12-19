@@ -18,7 +18,8 @@ Install `intel-compute-runtime` and `level-zero-loader` for Intel Iris Xe FP16 i
   - `[execution]`: `action_speed` (`fast | balanced | deliberate` — pointer curves, drag segments, and `wtype -d` delay).
   - `[apps.<name>]`: per-app `action_speed` override and `instructions` surfaced on `observe`.
 - **Guards**: Privacy-zone block before capture/actuation, Wayscriber target reticle during `omarchy-hud` confirmations, pre-actuation Hyprland TOCTOU `focus_drift` check, 3-step `no_change_3x` `circuit_breaker`, and credential scrubbing in `~/.local/state/omarchy-automation/audit.jsonl`.
-- **Interrupts**: Double-`Esc` (`<= 400 ms`) or `SUPER + SHIFT + ESCAPE` aborts (`aborted_by_user`); physical mouse/key input, HUD **Stop**, or `daemon steer` interrupts cleanly (`interrupted_by_user` + `steering_note`).
+- **Interrupts & Zero-Takeover**: Double-`Esc` (`<= 400 ms`) or `SUPER + SHIFT + ESCAPE` aborts (`aborted_by_user`); physical input, HUD **Stop**, or `daemon steer` (with focused app + primary-selection context) interrupts (`interrupted_by_user` + `steering_note`). Pass `--restore-focus` on `act` to return focus to your active window afterward.
+- **Macro Compilation**: Run `omarchy-automation audit compile --app <name> [--out macro.json]` to turn verified `audit.jsonl` traces into replayable `act run` batches.
 
 ## Wayscriber Annotations
 

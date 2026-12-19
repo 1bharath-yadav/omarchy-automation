@@ -35,7 +35,9 @@ omarchy-automation act press --key "Ctrl+Shift+C"
 omarchy-automation act run --observe --stdin <<'EOF'
 {"steps":[{"action":"click","target":14},{"action":"wait_text","text":"Ready","timeout_ms":1500},{"action":"paste","target":15,"text":"=SUM(A1:A5)"},{"action":"press","key":"Return"}]}
 EOF
+omarchy-automation act click --target 14 --restore-focus
 omarchy-automation daemon steer --text "pick the second column instead"
+omarchy-automation audit compile --app genoffice --out /tmp/macro.json
 omarchy-automation annotate box --target 14
 omarchy-automation annotate arrow --target 14
 omarchy-automation annotate text --target 14 --text "Click here"

@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from audit_macro import build_audit_step
 from compositor import CompositorError, HyprlandCompositor, WindowInfo, image_px_to_logical
 from grounding_layout import DetectedElement, cell_bounds
 from hud_client import HudClient
@@ -357,14 +358,13 @@ class AutomationService:
             except (CompositorError, OSError):
                 pass
         res["window"] = win_addr or ""
+        step_spec = (
+            build_audit_step(action=action, params=params, target_xy=target_xy, from_xy=from_xy, to_xy=to_xy, key_val=key_val, speed=speed)
+            if res.get("status") == "ok" else None
+        )
         self.audit.log(
-            "act",
-            app=app_name,
-            action=action,
-            target=(label or key_val or params.get("cell") or (str(target_xy) if target_xy else None)),
-            status=res.get("status"),
-            speed=speed,
-            window=win_addr or "",
+            "act", app=app_name, action=action, status=res.get("status"), speed=speed, window=win_addr or "",
+            target=(label or key_val or params.get("cell") or (str(target_xy) if target_xy else None)), step=step_spec,
         )
         return self.apply_strict(res)
 
@@ -387,9 +387,17 @@ class AutomationService:
     def _handle_act(self, params: dict[str, Any]) -> dict[str, Any]:
         if not self._act_lock.acquire(blocking=False):
             raise InputExecutionError("daemon_busy", "another act call is already running")
+        restore_addr = ""
+        if params.get("restore_focus") and callable(getattr(self.compositor, "active_window_address", None)):
+            try:
+                restore_addr = str(self.compositor.active_window_address() or "")
+            except (CompositorError, OSError):
+                restore_addr = ""
+        out: dict[str, Any] = {}
         try:
             if str(params.get("action") or "") == "run":
-                return execute_run(self, params)
+                out = execute_run(self, params)
+                return out
             pre_note = self.steering.consume()
             self.hud.banner(state="acting", text=str(params.get("action") or "act"), ttl_ms=2500)
             res = self.execute_step(params, clear_hud=True, manage_watcher=True)
@@ -399,6 +407,12 @@ class AutomationService:
                 out["steering_note"] = note
             return out
         finally:
+            if restore_addr and out.get("window") and restore_addr != out.get("window"):
+                try:
+                    self.compositor.focus_window(restore_addr)
+                    out["restored_focus"] = restore_addr
+                except (CompositorError, OSError):
+                    pass
             self._act_lock.release()
 
     def _handle_annotate(self, params: dict[str, Any]) -> dict[str, Any]:

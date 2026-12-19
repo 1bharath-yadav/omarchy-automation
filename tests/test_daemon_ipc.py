@@ -559,3 +559,89 @@ def test_privacy_block_secret_scrub_toctou_reticle_breaker_and_hud_tasks(tmp_pat
     time.sleep(0.08)
     client.close()
     assert any("taskUpsert" in c for c in hud_cmds) and any("taskRemove" in c for c in hud_cmds)
+
+
+def test_negative_monitor_annotate_restore_focus_and_audit_macro(tmp_path: Path):
+    from audit_macro import compile_audit_macro, read_audit_entries
+    from compositor import MonitorInfo
+    from steering import AuditLogger
+
+    # Multi-monitor with left monitor at negative X (-1920..0)
+    left_win = WindowInfo("0xL", "genoffice", "Sheet", "2", False, -1600, 100, 1000, 750, 1.0)
+    main_win = WindowInfo("0xM", "foot", "Shell", "1", True, 0, 0, 800, 600, 1.0)
+
+    class DualComp:
+        def __init__(self) -> None:
+            self.active = "0xM"
+            self.focused_log: list[str] = []
+
+        def monitors(self):
+            return [MonitorInfo("HDMI-A-1", -1920, 0, 1920, 1080, 1.0, False), MonitorInfo("eDP-1", 0, 0, 1920, 1080, 1.25, True)]
+
+        def active_window_address(self):
+            return self.active
+
+        def focus_window(self, addr: str) -> bool:
+            self.active = addr
+            self.focused_log.append(addr)
+            return False
+
+        def list_windows(self):
+            return [
+                WindowInfo(left_win.address, left_win.app, left_win.title, left_win.workspace, self.active == left_win.address, left_win.x, left_win.y, left_win.w, left_win.h, left_win.scale),
+                WindowInfo(main_win.address, main_win.app, main_win.title, main_win.workspace, self.active == main_win.address, main_win.x, main_win.y, main_win.w, main_win.h, main_win.scale),
+            ]
+
+        def resolve_window(self, address=None):
+            for w in self.list_windows():
+                if (address and w.address == address) or (not address and w.focused):
+                    return w
+            return self.list_windows()[0]
+
+        def capture_window(self, win):
+            return Image.new("RGB", (1000, 750), (20, 20, 20))
+
+        def cursor_pos(self):
+            return (100, 100)
+
+    ann_calls: list[tuple[str, tuple[int, int] | None, tuple[int, int] | None]] = []
+
+    class DualExec:
+        def execute(self, action, **kwargs):
+            return {"status": "ok"}
+
+        def annotate_wayscriber(self, shape, **kwargs):
+            ann_calls.append((shape, kwargs.get("from_xy"), kwargs.get("to_xy")))
+            return {"status": "ok"}
+
+    audit_path = tmp_path / "macro_audit.jsonl"
+    comp = DualComp()
+    svc = AutomationService(
+        compositor=comp,  # type: ignore[arg-type]
+        perception=PerceptionEngine(ocr=FakeOcr(), detector=FakeDetector()),
+        executor=DualExec(),  # type: ignore[arg-type]
+        audit=AuditLogger(audit_path),
+        confirm_fn=lambda **_: True,
+        hud=FakeHud(),  # type: ignore[arg-type]
+    )
+
+    obs = svc.handle("observe", {"window": "0xL"})
+    ann = svc.handle("annotate", {"shape": "box", "target": 2, "frame_id": obs["frame_id"]})
+    assert ann["status"] == "ok"
+    assert ann_calls[0][1] is not None and ann_calls[0][1][0] < 0  # preserved negative left-monitor X!
+
+    # Act on 0xL with restore_focus=True returns focus back to 0xM and logs replayable macro step
+    comp.active = "0xM"
+    res = svc.handle("act", {"action": "click", "target": 2, "window": "0xL", "frame_id": obs["frame_id"], "restore_focus": True})
+    assert res["status"] == "ok"
+    assert res["restored_focus"] == "0xM"
+    assert comp.active == "0xM"
+
+    svc.handle("act", {"action": "type", "text": "hello", "window": "0xL", "restore_focus": True})
+    svc.audit.log("act", app="genoffice", action="type", status="ok", window="0xL", step={"action": "type", "text": "secret=sk-1234567890abcdef"})
+
+    entries = read_audit_entries(audit_path)
+    macro = compile_audit_macro(entries, app="genoffice", window="0xL")
+    assert macro["step_count"] == 2
+    assert [s["action"] for s in macro["steps"]] == ["click", "type"]
+    assert macro["steps"][1]["text"] == "hello"

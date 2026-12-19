@@ -25,7 +25,11 @@ def register_act_parser(
     for flg, htxt in (("--window", "target window address"), ("--frame", "frame_id from observe")):
         drag.add_argument(flg, help=htxt)
     drag.add_argument("--speed", choices=["fast", "balanced", "deliberate"], help="pointer cadence preset")
-    for flg, htxt in (("--observe", "return fresh observe targets"), ("--expect-change", "report no_change if pixels stay unchanged")):
+    for flg, htxt in (
+        ("--observe", "return fresh observe targets"),
+        ("--expect-change", "report no_change if pixels stay unchanged"),
+        ("--restore-focus", "restore previous window focus after action"),
+    ):
         drag.add_argument(flg, action="store_true", help=htxt)
     drag.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="emit JSON instead of TOON")
 
@@ -57,6 +61,7 @@ def register_act_parser(
         act_run.add_argument(flg, help=htxt)
     act_run.add_argument("--speed", choices=["fast", "balanced", "deliberate"], help="default step cadence preset")
     act_run.add_argument("--observe", action="store_true", help="return fresh observe targets after batch")
+    act_run.add_argument("--restore-focus", action="store_true", help="restore previous window focus after batch")
     act_run.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="emit JSON instead of TOON")
 
 
@@ -106,7 +111,7 @@ def handle_act(
         params["dir"], params["steps"] = args.direction, args.steps
     if args.act_action in ("type", "paste"):
         params["text"] = sys.stdin.read() if args.stdin else args.text
-    for attr in ("raw", "observe", "expect_change"):
+    for attr in ("raw", "observe", "expect_change", "restore_focus"):
         if getattr(args, attr, False):
             params[attr] = True
     for attr in ("key", "speed"):
