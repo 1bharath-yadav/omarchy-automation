@@ -196,6 +196,7 @@ class AbortWatcher:
         self._evdev_active = False
         self._fallback_mode = "none"
         self._thread: threading.Thread | None = None
+        self._ignore_rel_names = ("kanata",)
 
     @property
     def evdev_active(self) -> bool:
@@ -219,7 +220,15 @@ class AbortWatcher:
     def trigger_abort(self) -> None:
         self.abort_event.set()
 
-    def process_evdev_event(self, ev_type: int, ev_code: int, ev_value: int, now: float) -> bool:
+    def process_evdev_event(
+        self,
+        ev_type: int,
+        ev_code: int,
+        ev_value: int,
+        now: float,
+        *,
+        device_name: str = "",
+    ) -> bool:
         """Process one non-virtual evdev event; returns True if abort triggered."""
         if ev_type == 1 and ev_code == ESC_CODE and ev_value == 1:
             if self._last_esc_ts and (now - self._last_esc_ts) <= self._esc_window:
@@ -230,8 +239,12 @@ class AbortWatcher:
         if self._active_run.is_set() and ev_type in (1, 2):
             if ev_type == 1 and ev_value == 0:
                 return False
-            if ev_type == 2 and abs(ev_value) < 2:
-                return False
+            if ev_type == 2:
+                if abs(ev_value) < 2:
+                    return False
+                low_name = device_name.lower()
+                if any(tok in low_name for tok in self._ignore_rel_names):
+                    return False
             self.abort_event.set()
             return True
         return False
@@ -295,8 +308,15 @@ class AbortWatcher:
                 for key, _ in sel.select(timeout=0.1):
                     dev = key.fileobj
                     try:
+                        dev_name = getattr(dev, "name", "") or ""
                         for event in dev.read():
-                            self.process_evdev_event(event.type, event.code, event.value, time.monotonic())
+                            self.process_evdev_event(
+                                event.type,
+                                event.code,
+                                event.value,
+                                time.monotonic(),
+                                device_name=dev_name,
+                            )
                     except OSError:
                         continue
         finally:

@@ -300,6 +300,7 @@ def _observe(args: argparse.Namespace) -> int:
         "frame_id": res.get("frame_id"),
         "count": len(elems),
         "total": res.get("total", len(elems)),
+        "changed_tiles": res.get("changed_tiles", 0),
         "cache_hit": res.get("cache_hit", False),
         "elements": [{f: el.get(f) for f in fields if f in el} for el in elems],
     }
