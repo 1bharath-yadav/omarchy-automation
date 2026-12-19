@@ -107,3 +107,21 @@ def test_cursor_delta_fallback_threshold():
     assert watcher.check_cursor_delta((520, 500)) is True
     assert watcher.interrupt_event.is_set() is True
     watcher.end_run()
+
+
+def test_privacy_zones_and_per_app_rules(tmp_path: Path):
+    from safety import match_privacy_zone, resolve_app_rule
+
+    cfg = tmp_path / "rules.toml"
+    cfg.write_text(
+        '[gate]\ndeny_apps = ["keepassxc", "1password"]\ndeny_titles = ["Unlock Keyring", "Bank Login"]\n'
+        '[apps.genoffice]\naction_speed = "deliberate"\ninstructions = "Use F2 for cell edits"\n',
+        encoding="utf-8",
+    )
+    pol = load_policy(cfg)
+    assert match_privacy_zone(pol, app="KeePassXC", title="vault.kdbx") == "app:keepassxc"
+    assert match_privacy_zone(pol, app="chromium", title="ACME Bank Login") == "title:Bank Login"
+    assert match_privacy_zone(pol, app="genoffice", title="Sheet1") is None
+    rule = resolve_app_rule(pol, "genoffice")
+    assert rule is not None and rule.speed == "deliberate"
+    assert rule.instructions == "Use F2 for cell edits"

@@ -280,7 +280,8 @@ def _safety(args: argparse.Namespace) -> int:
         from safety import load_policy
 
         pol = load_policy()
-        emit_result({"rules_path": str(pol.rules_path), "strict_exit": pol.strict_exit, "prompt_timeout_sec": pol.prompt_timeout_sec, "action_speed": pol.action_speed, "patterns": list(pol.patterns), "allow_apps": list(pol.allow_apps)}, root_name="rules", as_json=args.json)
+        apps_summary = {k: {"speed": v.speed, "instructions": v.instructions} for k, v in pol.app_rules.items()}
+        emit_result({"rules_path": str(pol.rules_path), "strict_exit": pol.strict_exit, "prompt_timeout_sec": pol.prompt_timeout_sec, "action_speed": pol.action_speed, "patterns": list(pol.patterns), "allow_apps": list(pol.allow_apps), "deny_apps": list(pol.deny_apps), "deny_titles": list(pol.deny_titles), "app_rules": apps_summary}, root_name="rules", as_json=args.json)
         return 0
     if args.safety_cmd != "status":
         emit_error("safety subcommand required (status|rules)", as_json=args.json, help_cmd="omarchy-automation safety --help")

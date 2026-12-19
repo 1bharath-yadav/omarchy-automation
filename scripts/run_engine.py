@@ -73,6 +73,9 @@ def execute_run(service: Any, params: dict[str, Any]) -> dict[str, Any]:
         service.audit.log("act_run", action="run", status="interrupted_by_user", steps_executed=idx, window=win_addr)
         return out
 
+    no_change_streak = 0
+    if callable(getattr(service.hud, "task_set", None)):
+        service.hud.task_set("act-run", title=f"Run ({total_steps} steps)", state="working", status_text=f"Step 1/{total_steps}")
     service.watcher.begin_run()
     try:
         for idx, step in enumerate(steps):
@@ -161,6 +164,31 @@ def execute_run(service: Any, params: dict[str, Any]) -> dict[str, Any]:
                 res["changed_tiles"] = total_changed
                 return res
             executed += 1
+            if action in ("click", "dblclick", "drag", "scroll", "type", "paste", "press"):
+                delta = res.get("changed_tiles")
+                if delta == 0:
+                    no_change_streak += 1
+                elif delta is not None:
+                    no_change_streak = 0
+                if no_change_streak >= 3:
+                    service.hud.banner(state="paused", text="No UI change (3x) — inspect or steer", ttl_ms=4000)
+                    service.audit.log("circuit_breaker", action="run", steps_executed=executed, window=cur_win_addr)
+                    out: dict[str, Any] = {
+                        "status": "circuit_breaker",
+                        "reason": "no_change_3x",
+                        "steps_executed": executed,
+                        "remaining_steps": steps[idx + 1 :],
+                        "changed_tiles": total_changed,
+                        "window": cur_win_addr,
+                    }
+                    if note := (service.steering.consume() or queued_note):
+                        out["steering_note"] = note
+                    try:
+                        obs = service.observe_snapshot({"window": cur_win_addr or None, "limit": int(params.get("limit") or 180)}, consume_steering=False)
+                        out.update({"frame_id": obs["frame_id"], "count": obs["count"], "total": obs["total"], "elements": _compact_elements(obs["elements"])})
+                    except (CompositorError, InputExecutionError, OSError):
+                        pass
+                    return out
 
         out = service.attach_post_observe(
             {"status": "ok", "steps_executed": executed, "changed_tiles": total_changed, "window": cur_win_addr, "frame_id": cur_frame_id or None},
@@ -174,5 +202,7 @@ def execute_run(service: Any, params: dict[str, Any]) -> dict[str, Any]:
         return out
     finally:
         service.watcher.end_run()
+        if callable(getattr(service.hud, "task_done", None)):
+            service.hud.task_done("act-run")
         if not service.watcher.interrupt_event.is_set():
             service.hud.clear()

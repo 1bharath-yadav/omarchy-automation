@@ -26,10 +26,12 @@ from safety import (
     confirm_desktop_action,
     load_policy,
     match_destructive_pattern,
+    match_privacy_zone,
     normalize_action_speed,
+    resolve_app_rule,
 )
 from steering import AuditLogger, SteeringInbox
-from wayscriber_keymap import execute_annotate_rpc
+from wayscriber_keymap import clear_confirm_reticle, draw_confirm_reticle, execute_annotate_rpc
 
 
 def default_socket_path() -> Path:
@@ -176,6 +178,9 @@ class AutomationService:
         try:
             req_win = params.get("window")
             win = self.compositor.resolve_window(req_win)
+            if deny_rule := match_privacy_zone(self.policy, app=win.app, title=win.title):
+                self.audit.log("privacy_block", app=win.app, action="observe", rule=deny_rule, window=win.address)
+                raise InputExecutionError("denied_privacy_zone", f"blocked by privacy rule {deny_rule!r}")
             if (req_win or not win.focused) and self._ensure_visible_focus(win):
                 win = self.compositor.resolve_window(win.address)
             wait_change = bool(params.get("wait_change", False))
@@ -197,6 +202,8 @@ class AutomationService:
                 self._frames.pop(next(iter(self._frames)), None)
 
             out = build_observe_response(win, frame_id, parsed, params)
+            if (app_rule := resolve_app_rule(self.policy, win.app)) and app_rule.instructions:
+                out["app_instructions"] = app_rule.instructions
             if wait_change or wait_text or until_stable:
                 out["timed_out"] = timed_out
             if consume_steering and (note := self.steering.consume()):
@@ -270,6 +277,10 @@ class AutomationService:
             cur_win = verify_window_bounds(self.compositor.list_windows(), str(win_addr), expected_bounds)
             self._ensure_visible_focus(cur_win)
 
+        if cur_win is not None and (deny_rule := match_privacy_zone(self.policy, app=cur_win.app, title=cur_win.title)):
+            self.audit.log("privacy_block", app=cur_win.app, action=action, rule=deny_rule, window=win_addr or "")
+            return self.apply_strict({"status": "denied_privacy_zone", "window": win_addr or "", "matched_rule": deny_rule})
+
         app_name = cur_win.app if cur_win else (snap.window.app if snap else "")
         label = target_el.label if target_el else ""
         neighbor = target_el.neighbor if target_el else ""
@@ -280,22 +291,33 @@ class AutomationService:
         if matched:
             self.hud.banner(state="waiting_confirm", text=f"Confirm: {matched}", ttl_ms=max(2000, self.policy.prompt_timeout_sec * 1000))
             target_desc = label or neighbor or str(params.get("text") or key_val or matched)
-            approved = self.confirm_fn(app=app_name, action=action, target_desc=target_desc, timeout_sec=self.policy.prompt_timeout_sec)
+            drew_reticle = draw_confirm_reticle(
+                self.executor, self.compositor, snap=snap, target_el=target_el, target_xy=target_xy,
+                from_xy=from_xy, to_xy=to_xy, image_px_to_logical=image_px_to_logical, error_cls=InputExecutionError,
+            )
+            try:
+                approved = self.confirm_fn(app=app_name, action=action, target_desc=target_desc, timeout_sec=self.policy.prompt_timeout_sec)
+            finally:
+                if drew_reticle:
+                    clear_confirm_reticle(self.executor, InputExecutionError)
+                    time.sleep(0.04)
             self.audit.log(
                 "confirm_allow" if approved else "confirm_cancel",
-                app=app_name,
-                action=action,
-                target=target_desc[:120],
-                rule=matched,
-                window=win_addr or "",
+                app=app_name, action=action, target=target_desc[:120], rule=matched, window=win_addr or "",
             )
             if not approved:
                 if clear_hud:
                     self.hud.clear()
                 return self.apply_strict({"status": "cancelled_by_user", "window": win_addr or "", "matched_rule": matched})
 
+        if cur_win is not None and (drift := self._check_focus_drift(cur_win)):
+            self.audit.log("focus_drift", app=cur_win.app, action=action, window=win_addr or "", actual_window=drift["focused_window"])
+            return self.apply_strict({"status": "focus_drift", "window": win_addr or "", **drift})
+
         raw_speed = params.get("speed")
-        speed = normalize_action_speed(raw_speed) if raw_speed is not None else self.policy.action_speed
+        app_rule = resolve_app_rule(self.policy, app_name)
+        default_speed = app_rule.speed if app_rule and app_rule.speed else self.policy.action_speed
+        speed = normalize_action_speed(raw_speed) if raw_speed is not None else default_speed
 
         pre_hashes: list[str] | None = None
         if cur_win is not None:
@@ -345,6 +367,12 @@ class AutomationService:
             window=win_addr or "",
         )
         return self.apply_strict(res)
+
+    def _check_focus_drift(self, expected: WindowInfo) -> dict[str, str] | None:
+        focused = next((w for w in self.compositor.list_windows() if w.focused), None)
+        if focused is not None and focused.address != expected.address:
+            return {"focused_window": focused.address, "focused_app": focused.app}
+        return None
 
     def attach_post_observe(self, res: dict[str, Any], params: dict[str, Any], *, consume_steering: bool = True) -> dict[str, Any]:
         if not params.get("observe") or res.get("status") != "ok":

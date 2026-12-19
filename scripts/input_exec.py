@@ -26,6 +26,8 @@ MODIFIER_ALIASES = {
     "logo": "win",
 }
 
+_WTYPE_DELAY_MS = {"fast": 0, "balanced": 18, "deliberate": 42}
+
 KEY_ALIASES = {
     "enter": "Return",
     "return": "Return",
@@ -389,8 +391,11 @@ class InputExecutor:
                 return {"status": stop}
             if action == "paste" or (not raw and needs_clipboard_paste(text)):
                 return self._paste_text(text, key or "Ctrl+v", env, abort_event, interrupt_event)
-            self._mark_synthetic(synthetic_codes_for_text(text), 0.35)
-            self._exec(["wtype", "--", text], env)
+            delay_ms = _WTYPE_DELAY_MS.get(speed, 0)
+            synth_ttl = max(0.35, (len(text) * delay_ms) / 1000.0 + 0.35)
+            self._mark_synthetic(synthetic_codes_for_text(text), synth_ttl)
+            argv = ["wtype", "-d", str(delay_ms), "--", text] if delay_ms > 0 else ["wtype", "--", text]
+            self._exec(argv, env)
             return {"status": "ok"}
 
         if action == "press":

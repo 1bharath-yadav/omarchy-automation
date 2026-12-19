@@ -260,3 +260,23 @@ def test_action_speed_presets_and_mid_travel_interrupt():
 
     with pytest.raises(InputExecutionError):
         exec_.execute("click", target_xy=(100, 100), speed="warp9")
+
+
+def test_typing_cadence_passes_wtype_delay_and_scales_synthetic_ttl():
+    cmds: list[list[str]] = []
+    ttls: list[float] = []
+
+    exec_ = InputExecutor(
+        run_cmd=lambda argv, _e: cmds.append(list(argv)) or subprocess.CompletedProcess(argv, 0, "", ""),
+        on_synthetic_keys=lambda _codes, ttl: ttls.append(ttl),
+    )
+
+    assert exec_.execute("type", text="hello", speed="fast") == {"status": "ok"}
+    assert cmds[-1] == ["wtype", "--", "hello"]
+
+    assert exec_.execute("type", text="hello", speed="balanced") == {"status": "ok"}
+    assert cmds[-1] == ["wtype", "-d", "18", "--", "hello"]
+
+    assert exec_.execute("type", text="hello world!", speed="deliberate") == {"status": "ok"}
+    assert cmds[-1] == ["wtype", "-d", "42", "--", "hello world!"]
+    assert ttls[-1] > 0.8

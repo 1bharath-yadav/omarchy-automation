@@ -433,3 +433,129 @@ def test_daemon_steer_interrupts_batch_and_surfaces_steering_note(tmp_path: Path
     audit_lines = [json.loads(line) for line in audit_path.read_text(encoding="utf-8").splitlines()]
     events = [entry["event"] for entry in audit_lines]
     assert "steer" in events and "confirm_allow" in events and "act" in events
+
+
+def test_privacy_block_secret_scrub_toctou_reticle_breaker_and_hud_tasks(tmp_path: Path):
+    import pytest
+    from compositor import MonitorInfo
+    from hud_client import HudClient
+    from safety import AppRule, SafetyPolicy
+    from steering import AuditLogger, scrub_secrets
+
+    assert "sk-123" not in scrub_secrets("api_key=sk-1234567890abcdef token=xyz Bearer abcdefghij")
+
+    # 1. Privacy zone blocks observe cleanly without screen capture
+    class SecretComp(FakeCompositor):
+        def __init__(self) -> None:
+            super().__init__(Image.new("RGB", (400, 300)))
+            self.win = WindowInfo("0x9", "keepassxc", "Vault", "1", True, 0, 0, 400, 300, 1.0)
+            self.captured = False
+
+        def capture_window(self, win):
+            self.captured = True
+            return super().capture_window(win)
+
+    comp_priv = SecretComp()
+    svc_priv = AutomationService(
+        compositor=comp_priv,
+        perception=PerceptionEngine(ocr=FakeOcr(), detector=FakeDetector()),
+        audit=AuditLogger(tmp_path / "priv_audit.jsonl"),
+        hud=FakeHud(),  # type: ignore[arg-type]
+    )
+    with pytest.raises(InputExecutionError, match="privacy"):
+        svc_priv.handle("observe", {"window": "0x9"})
+    assert comp_priv.captured is False
+
+    # 2. Per-app instructions, secret scrub, reticle confirm, TOCTOU drift, and circuit breaker
+    class GuardComp(FakeCompositor):
+        def __init__(self) -> None:
+            super().__init__(Image.new("RGB", (1000, 750)))
+            self.drift_to: WindowInfo | None = None
+
+        def monitors(self):
+            return [MonitorInfo("eDP-1", 0, 0, 1920, 1080, 1.25, True)]
+
+        def list_windows(self):
+            if self.drift_to is not None:
+                unfocused = WindowInfo(
+                    self.win.address, self.win.app, self.win.title, self.win.workspace,
+                    False, self.win.x, self.win.y, self.win.w, self.win.h, self.win.scale,
+                )
+                return [unfocused, self.drift_to]
+            return [self.win]
+
+    class ReticleExec:
+        def __init__(self) -> None:
+            self.ann: list[str] = []
+            self.speeds: list[str] = []
+
+        def annotate_wayscriber(self, shape, **kwargs):
+            self.ann.append(shape)
+            return {"status": "ok"}
+
+        def execute(self, action, **kwargs):
+            self.speeds.append(str(kwargs.get("speed")))
+            return {"status": "ok"}
+
+    comp = GuardComp()
+    ex = ReticleExec()
+    audit_path = tmp_path / "audit_full.jsonl"
+    svc = AutomationService(
+        compositor=comp,
+        perception=PerceptionEngine(ocr=FakeOcr(), detector=FakeDetector()),
+        executor=ex,  # type: ignore[arg-type]
+        policy=SafetyPolicy(app_rules={"mail": AppRule(speed="deliberate", instructions="Check subject first")}),
+        audit=AuditLogger(audit_path),
+        confirm_fn=lambda **_: True,
+        hud=FakeHud(),  # type: ignore[arg-type]
+    )
+    obs = svc.handle("observe", {"window": "0x1"})
+    assert obs["app_instructions"] == "Check subject first"
+
+    # Reticle box drawn & cleared during confirm + per-app speed applied
+    res = svc.handle("act", {"action": "click", "target": 1, "window": "0x1", "frame_id": obs["frame_id"]})
+    assert res["status"] == "ok" and ex.speeds[-1] == "deliberate"
+    assert ex.ann == ["box", "clear"]
+
+    # Stuck-loop circuit breaker trips after 3 consecutive 0-change interactive steps
+    breaker = svc.handle(
+        "act",
+        {
+            "action": "run",
+            "window": "0x1",
+            "steps": [
+                {"action": "click", "xy": [50, 50]},
+                {"action": "click", "xy": [50, 50]},
+                {"action": "click", "xy": [50, 50]},
+                {"action": "click", "xy": [50, 50]},
+            ],
+        },
+    )
+    assert breaker["status"] == "circuit_breaker"
+    assert breaker["steps_executed"] == 3 and len(breaker["remaining_steps"]) == 1
+
+    # TOCTOU focus drift mid-confirm aborts before execution without clicking into wrong window
+    def _steal_focus_during_confirm(**_kw):
+        comp.drift_to = WindowInfo("0x2", "foot", "Terminal", "1", True, 0, 0, 500, 500, 1.0)
+        return True
+
+    svc.confirm_fn = _steal_focus_during_confirm
+    calls_before = len(ex.speeds)
+    drift_res = svc.handle("act", {"action": "click", "target": 1, "window": "0x1", "frame_id": obs["frame_id"]})
+    assert drift_res["status"] == "focus_drift" and drift_res["focused_window"] == "0x2"
+    assert len(ex.speeds) == calls_before
+
+    # Audit log scrubs credentials
+    svc.audit.log("act", target="sk-abcdefghijklmnop Bearer tok_123456789")
+    raw_log = audit_path.read_text(encoding="utf-8")
+    assert "sk-abcdefghijklmnop" not in raw_log and "tok_123456789" not in raw_log
+
+    # HudClient queues taskUpsert / taskRemove & banner progress
+    hud_cmds: list[list[str]] = []
+    client = HudClient(runner=lambda argv, **kw: hud_cmds.append(list(argv)))
+    client.task_set("t1", title="Sync", state="working")
+    client.banner(state="acting", text="Step 1", step=1, total=4)
+    client.task_done("t1")
+    time.sleep(0.08)
+    client.close()
+    assert any("taskUpsert" in c for c in hud_cmds) and any("taskRemove" in c for c in hud_cmds)

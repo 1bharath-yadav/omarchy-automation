@@ -197,6 +197,49 @@ def restore_clipboard(snap: ClipboardSnapshot, run_clip: Callable[..., subproces
         return
 
 
+def draw_confirm_reticle(
+    executor: Any,
+    compositor: Any,
+    *,
+    snap: Any,
+    target_el: Any,
+    target_xy: tuple[int, int] | None,
+    from_xy: tuple[int, int] | None,
+    to_xy: tuple[int, int] | None,
+    image_px_to_logical: Any,
+    error_cls: type[Exception],
+) -> bool:
+    if not callable(getattr(executor, "annotate_wayscriber", None)) or not callable(getattr(compositor, "monitors", None)):
+        return False
+    box_from: tuple[int, int] | None = None
+    box_to: tuple[int, int] | None = None
+    if target_el is not None and snap is not None:
+        bx1, by1, bx2, by2 = target_el.box
+        p1 = image_px_to_logical(bx1, by1, snap.window, snap.img_size)
+        p2 = image_px_to_logical(bx2, by2, snap.window, snap.img_size)
+        box_from = (max(0, p1[0] - 6), max(0, p1[1] - 6))
+        box_to = (p2[0] + 6, p2[1] + 6)
+    elif target_xy is not None:
+        box_from = (max(0, target_xy[0] - 18), max(0, target_xy[1] - 18))
+        box_to = (target_xy[0] + 18, target_xy[1] + 18)
+    elif from_xy is not None and to_xy is not None:
+        box_from, box_to = from_xy, to_xy
+    if box_from is None or box_to is None:
+        return False
+    try:
+        executor.annotate_wayscriber("box", from_xy=box_from, to_xy=box_to)
+        return True
+    except (error_cls, OSError):
+        return False
+
+
+def clear_confirm_reticle(executor: Any, error_cls: type[Exception]) -> None:
+    try:
+        executor.annotate_wayscriber("clear")
+    except (error_cls, OSError):
+        pass
+
+
 def build_single_annotate_ops(
     shape: str,
     params: dict[str, Any],

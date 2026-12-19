@@ -4,12 +4,35 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+_SECRET_PATTERNS = (
+    re.compile(r"\b(?:sk|pk)_[A-Za-z0-9_-]{12,}\b"),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{12,}\b"),
+    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}"),
+    re.compile(r"(?i)\b(password|passwd|secret|token|api[_-]?key)\s*([:=])\s*\S+"),
+)
+
+
+def scrub_secrets(value: Any) -> Any:
+    """Redact credential/token substrings before persisting audit records."""
+    if isinstance(value, str):
+        out = value
+        for pat in _SECRET_PATTERNS[:-1]:
+            out = pat.sub("<redacted>", out)
+        return _SECRET_PATTERNS[-1].sub(r"\1\2<redacted>", out)
+    if isinstance(value, dict):
+        return {k: scrub_secrets(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [scrub_secrets(v) for v in value]
+    return value
 
 
 def default_audit_path() -> Path:
@@ -97,7 +120,7 @@ class AuditLogger:
         }
         for key, value in fields.items():
             if value is not None:
-                record[key] = value
+                record[key] = scrub_secrets(value)
         line = json.dumps(record, separators=(",", ":"), default=str) + "\n"
         encoded = line.encode("utf-8")
 

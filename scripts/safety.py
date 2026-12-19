@@ -16,6 +16,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 DEFAULT_PATTERNS = ("delete", "remove", "send", "submit", "publish", "purchase", "sudo", "rm -rf")
+DEFAULT_DENY_APPS = (
+    "1password",
+    "bitwarden",
+    "keepassxc",
+    "polkit-gnome-authentication-agent-1",
+    "org.kde.polkit-kde-authentication-agent-1",
+    "gcr-prompter",
+    "pinentry",
+)
+DEFAULT_DENY_TITLES = ("pinentry", "unlock keyring", "polkit agent")
 ACTION_SPEEDS = ("fast", "balanced", "deliberate")
 VIRTUAL_KEYWORDS = ("ydotool", "uinput", "virtual")
 BUS_VIRTUAL = 0x06
@@ -36,9 +46,18 @@ def normalize_action_speed(value: object, *, default: str = "fast") -> str:
 
 
 @dataclass(frozen=True)
+class AppRule:
+    speed: str | None = None
+    instructions: str = ""
+
+
+@dataclass(frozen=True)
 class SafetyPolicy:
     patterns: tuple[str, ...] = DEFAULT_PATTERNS
     allow_apps: tuple[str, ...] = ()
+    deny_apps: tuple[str, ...] = DEFAULT_DENY_APPS
+    deny_titles: tuple[str, ...] = DEFAULT_DENY_TITLES
+    app_rules: dict[str, AppRule] = field(default_factory=dict)
     strict_exit: bool = False
     prompt_timeout_sec: int = 30
     action_speed: str = "fast"
@@ -53,14 +72,53 @@ def load_policy(path: Path | None = None) -> SafetyPolicy:
     gate = data.get("gate", {})
     execution = data.get("execution", {})
     raw_speed = execution.get("action_speed", gate.get("action_speed", "fast"))
+    apps_raw = data.get("apps", {})
+    app_rules: dict[str, AppRule] = {}
+    if isinstance(apps_raw, dict):
+        for name, cfg in apps_raw.items():
+            if not isinstance(cfg, dict):
+                continue
+            sp = cfg.get("action_speed", cfg.get("speed"))
+            app_rules[str(name).strip().lower()] = AppRule(
+                speed=normalize_action_speed(sp) if sp is not None else None,
+                instructions=" ".join(str(cfg.get("instructions") or "").split()),
+            )
     return SafetyPolicy(
         patterns=tuple(str(p) for p in gate.get("patterns", DEFAULT_PATTERNS)),
         allow_apps=tuple(str(a).lower() for a in gate.get("allow_apps", ())),
+        deny_apps=tuple(str(a).lower() for a in gate.get("deny_apps", DEFAULT_DENY_APPS)),
+        deny_titles=tuple(str(t) for t in gate.get("deny_titles", DEFAULT_DENY_TITLES)),
+        app_rules=app_rules,
         strict_exit=bool(gate.get("strict_exit", False)),
         prompt_timeout_sec=max(1, int(gate.get("prompt_timeout_sec", 30))),
         action_speed=normalize_action_speed(raw_speed),
         rules_path=target,
     )
+
+
+def match_privacy_zone(policy: SafetyPolicy, *, app: str = "", title: str = "") -> str | None:
+    low_app = app.strip().lower()
+    for denied in policy.deny_apps:
+        tok = denied.strip().lower()
+        if tok and (low_app == tok or tok in low_app):
+            return f"app:{denied}"
+    if title:
+        for pat in policy.deny_titles:
+            if pat and re.search(pat, title, flags=re.IGNORECASE):
+                return f"title:{pat}"
+    return None
+
+
+def resolve_app_rule(policy: SafetyPolicy, app: str) -> AppRule | None:
+    low = app.strip().lower()
+    if not low:
+        return None
+    if low in policy.app_rules:
+        return policy.app_rules[low]
+    for key, rule in policy.app_rules.items():
+        if low.startswith(key) or key in low:
+            return rule
+    return None
 
 
 def match_destructive_pattern(
