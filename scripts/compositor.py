@@ -1,0 +1,227 @@
+"""Internal Hyprland IPC, monitor scale mapping, and grim window capture."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import socket
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from PIL import Image
+
+
+class CompositorError(RuntimeError):
+    """Raised when Hyprland IPC or grim capture fails."""
+
+
+@dataclass(frozen=True)
+class MonitorInfo:
+    name: str
+    x: int
+    y: int
+    width: int
+    height: int
+    scale: float
+    focused: bool
+
+
+@dataclass(frozen=True)
+class WindowInfo:
+    address: str
+    app: str
+    title: str
+    workspace: str
+    focused: bool
+    x: int
+    y: int
+    w: int
+    h: int
+    scale: float = 1.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "address": self.address,
+            "app": self.app,
+            "title": self.title,
+            "workspace": self.workspace,
+            "focused": self.focused,
+            "x": self.x,
+            "y": self.y,
+            "w": self.w,
+            "h": self.h,
+            "scale": self.scale,
+        }
+
+
+def hypr_socket_path() -> Path:
+    runtime = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
+    if not sig:
+        hypr_dir = Path(runtime) / "hypr"
+        if hypr_dir.is_dir():
+            candidates = sorted(hypr_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
+            for cand in candidates:
+                sock = cand / ".socket.sock"
+                if sock.exists():
+                    return sock
+        raise CompositorError("HYPRLAND_INSTANCE_SIGNATURE is not set and no socket was found")
+    return Path(runtime) / "hypr" / sig / ".socket.sock"
+
+
+def query_hypr_json(command: str, sock_path: Path | None = None, timeout: float = 2.0) -> Any:
+    """Send a single `j/<cmd>` IPC request to Hyprland's UNIX socket."""
+    target = sock_path or hypr_socket_path()
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(timeout)
+            client.connect(str(target))
+            client.sendall(command.encode("utf-8"))
+            chunks: list[bytes] = []
+            while True:
+                data = client.recv(65536)
+                if not data:
+                    break
+                chunks.append(data)
+    except OSError as exc:
+        raise CompositorError(f"Hyprland socket error for {command}: {exc}") from exc
+
+    raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise CompositorError(f"invalid JSON from Hyprland for {command}") from exc
+
+
+def parse_monitors(raw_monitors: list[dict[str, Any]]) -> list[MonitorInfo]:
+    monitors: list[MonitorInfo] = []
+    for item in raw_monitors:
+        if item.get("disabled"):
+            continue
+        monitors.append(
+            MonitorInfo(
+                name=str(item.get("name", "")),
+                x=int(item.get("x", 0)),
+                y=int(item.get("y", 0)),
+                width=int(item.get("width", 0)),
+                height=int(item.get("height", 0)),
+                scale=float(item.get("scale", 1.0) or 1.0),
+                focused=bool(item.get("focused", False)),
+            )
+        )
+    return monitors
+
+
+def _scale_for_rect(x: int, y: int, w: int, h: int, monitors: list[MonitorInfo]) -> float:
+    cx = x + w / 2.0
+    cy = y + h / 2.0
+    for mon in monitors:
+        lw = mon.width / max(0.1, mon.scale)
+        lh = mon.height / max(0.1, mon.scale)
+        if mon.x <= cx <= mon.x + lw and mon.y <= cy <= mon.y + lh:
+            return mon.scale
+    for mon in monitors:
+        if mon.focused:
+            return mon.scale
+    return monitors[0].scale if monitors else 1.0
+
+
+def parse_windows(
+    raw_clients: list[dict[str, Any]],
+    monitors: list[MonitorInfo],
+    active_addr: str = "",
+) -> list[WindowInfo]:
+    windows: list[WindowInfo] = []
+    for item in raw_clients:
+        if not item.get("mapped", True) or item.get("hidden", False):
+            continue
+        at = item.get("at") or [0, 0]
+        size = item.get("size") or [0, 0]
+        wx, wy = int(at[0]), int(at[1])
+        ww, wh = int(size[0]), int(size[1])
+        addr = str(item.get("address", ""))
+        ws = item.get("workspace") or {}
+        ws_name = str(ws.get("name") or ws.get("id") or "")
+        windows.append(
+            WindowInfo(
+                address=addr,
+                app=str(item.get("class") or item.get("initialClass") or ""),
+                title=str(item.get("title") or ""),
+                workspace=ws_name,
+                focused=bool(active_addr and addr == active_addr),
+                x=wx,
+                y=wy,
+                w=ww,
+                h=wh,
+                scale=_scale_for_rect(wx, wy, ww, wh, monitors),
+            )
+        )
+    return windows
+
+
+def logical_to_image_px(lx: float, ly: float, win: WindowInfo) -> tuple[int, int]:
+    return (round((lx - win.x) * win.scale), round((ly - win.y) * win.scale))
+
+
+def image_px_to_logical(px: float, py: float, win: WindowInfo, img_size: tuple[int, int] | None = None) -> tuple[int, int]:
+    if img_size and img_size[0] > 0 and img_size[1] > 0:
+        lx = win.x + (px / img_size[0]) * win.w
+        ly = win.y + (py / img_size[1]) * win.h
+    else:
+        lx = win.x + px / max(0.1, win.scale)
+        ly = win.y + py / max(0.1, win.scale)
+    return (round(lx), round(ly))
+
+
+class HyprlandCompositor:
+    """Adapter around Hyprland IPC socket and grim capture."""
+
+    def __init__(self, sock_path: Path | None = None) -> None:
+        self.sock_path = sock_path
+
+    def monitors(self) -> list[MonitorInfo]:
+        return parse_monitors(query_hypr_json("j/monitors", self.sock_path))
+
+    def active_window_address(self) -> str:
+        payload = query_hypr_json("j/activewindow", self.sock_path)
+        return str(payload.get("address", "")) if isinstance(payload, dict) else ""
+
+    def list_windows(self) -> list[WindowInfo]:
+        mons = self.monitors()
+        active = self.active_window_address()
+        clients = query_hypr_json("j/clients", self.sock_path)
+        return parse_windows(clients, mons, active_addr=active)
+
+    def resolve_window(self, address: str | None = None) -> WindowInfo:
+        windows = self.list_windows()
+        if address:
+            for win in windows:
+                if win.address == address:
+                    return win
+            raise CompositorError(f"window {address!r} not found")
+        for win in windows:
+            if win.focused:
+                return win
+        if windows:
+            return windows[0]
+        raise CompositorError("no mapped windows found")
+
+    def cursor_pos(self) -> tuple[int, int]:
+        payload = query_hypr_json("j/cursorpos", self.sock_path)
+        return (int(payload.get("x", 0)), int(payload.get("y", 0)))
+
+    def capture_window(self, win: WindowInfo) -> Image.Image:
+        from PIL import Image
+
+        if win.w <= 0 or win.h <= 0:
+            raise CompositorError(f"window {win.address!r} has non-positive size {win.w}x{win.h}")
+        geom = f"{win.x},{win.y} {win.w}x{win.h}"
+        proc = subprocess.run(["grim", "-g", geom, "-"], capture_output=True, check=False)
+        if proc.returncode != 0 or not proc.stdout:
+            msg = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise CompositorError(f"grim capture failed: {msg or proc.returncode}")
+        return Image.open(io.BytesIO(proc.stdout)).convert("RGB")

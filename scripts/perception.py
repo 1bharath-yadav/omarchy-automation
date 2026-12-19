@@ -1,0 +1,344 @@
+"""Non-AT-SPI perception engine: tile diffing, RapidOCR, OpenVINO YOLOv9-E, and dHash."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Protocol
+
+import numpy as np
+import xxhash
+from grounding_layout import (
+    DetectedElement,
+    cell_bounds,
+    enrich_neighbors,
+    merge_ocr_and_icons,
+    render_ascii_map,
+    save_crop,
+    sort_reading_order,
+)
+from icon_cache import IconCache, compute_dhash
+from models import default_cache_dir, default_models_dir, verify_manifest
+from PIL import Image
+
+
+class OcrBackend(Protocol):
+    def detect(self, image: Image.Image) -> list[tuple[tuple[int, int, int, int], str, float]]: ...
+
+
+class IconDetectorBackend(Protocol):
+    def detect(self, image: Image.Image) -> list[tuple[tuple[int, int, int, int], float]]: ...
+
+
+def tile_hashes(image: Image.Image, cols: int = 16, rows: int = 9) -> list[str]:
+    """Compute xxhash64 digests for a cols x rows grid of image tiles."""
+    rgb = image.convert("RGB")
+    arr = np.asarray(rgb)
+    h, w, _ = arr.shape
+    tw = max(1, w // cols)
+    th = max(1, h // rows)
+    digests: list[str] = []
+    for r in range(rows):
+        y1 = r * th
+        y2 = h if r == rows - 1 else (r + 1) * th
+        for c in range(cols):
+            x1 = c * tw
+            x2 = w if c == cols - 1 else (c + 1) * tw
+            tile = np.ascontiguousarray(arr[y1:y2, x1:x2])
+            digests.append(xxhash.xxh64(tile.tobytes()).hexdigest())
+    return digests
+
+
+def dirty_tiles(prev: list[str] | None, curr: list[str]) -> list[int]:
+    if prev is None or len(prev) != len(curr):
+        return list(range(len(curr)))
+    return [idx for idx, (a, b) in enumerate(zip(prev, curr)) if a != b]
+
+
+def letterbox_image(image: Image.Image, target_size: int = 640) -> tuple[np.ndarray, float, tuple[int, int]]:
+    """Resize preserving aspect ratio into a target_size x target_size NCHW float32 tensor."""
+    rgb = image.convert("RGB")
+    w, h = rgb.size
+    scale = min(target_size / max(1, w), target_size / max(1, h))
+    nw = max(1, round(w * scale))
+    nh = max(1, round(h * scale))
+    resized = rgb.resize((nw, nh), Image.Resampling.BILINEAR)
+    canvas = np.full((target_size, target_size, 3), 114, dtype=np.uint8)
+    pad_x = (target_size - nw) // 2
+    pad_y = (target_size - nh) // 2
+    canvas[pad_y : pad_y + nh, pad_x : pad_x + nw] = np.asarray(resized)
+    chw = canvas.transpose(2, 0, 1).astype(np.float32) / 255.0
+    return np.expand_dims(chw, axis=0), scale, (pad_x, pad_y)
+
+
+def _nms(boxes: np.ndarray, scores: np.ndarray, iou_thresh: float) -> list[int]:
+    if len(boxes) == 0:
+        return []
+    x1, y1, x2, y2 = boxes[:, 0], boxes[:, 1], boxes[:, 2], boxes[:, 3]
+    areas = np.maximum(0.0, x2 - x1) * np.maximum(0.0, y2 - y1)
+    order = scores.argsort()[::-1]
+    keep: list[int] = []
+    while order.size > 0:
+        i = int(order[0])
+        keep.append(i)
+        if order.size == 1:
+            break
+        xx1 = np.maximum(x1[i], x1[order[1:]])
+        yy1 = np.maximum(y1[i], y1[order[1:]])
+        xx2 = np.minimum(x2[i], x2[order[1:]])
+        yy2 = np.minimum(y2[i], y2[order[1:]])
+        inter = np.maximum(0.0, xx2 - xx1) * np.maximum(0.0, yy2 - yy1)
+        iou = inter / np.maximum(1e-6, areas[i] + areas[order[1:]] - inter)
+        order = order[1:][iou <= iou_thresh]
+    return keep
+
+
+def decode_yolov9_output(
+    tensor: np.ndarray,
+    *,
+    conf_thresh: float = 0.15,
+    iou_thresh: float = 0.5,
+    scale: float,
+    pad: tuple[int, int],
+    img_size: tuple[int, int],
+) -> list[tuple[tuple[int, int, int, int], float]]:
+    """Decode single-class YOLOv9-E [1, 5, N] output tensor into clipped image boxes."""
+    arr = np.asarray(tensor, dtype=np.float32)
+    if arr.ndim == 3:
+        arr = arr[0]
+    if arr.shape[0] == 5 and arr.shape[1] != 5:
+        arr = arr.T
+    if arr.ndim != 2 or arr.shape[1] < 5:
+        return []
+
+    scores = arr[:, 4]
+    mask = scores >= conf_thresh
+    if not np.any(mask):
+        return []
+    filtered = arr[mask]
+    scores = scores[mask]
+
+    cx, cy, bw, bh = filtered[:, 0], filtered[:, 1], filtered[:, 2], filtered[:, 3]
+    pad_x, pad_y = pad
+    x1 = (cx - bw / 2.0 - pad_x) / scale
+    y1 = (cy - bh / 2.0 - pad_y) / scale
+    x2 = (cx + bw / 2.0 - pad_x) / scale
+    y2 = (cy + bh / 2.0 - pad_y) / scale
+
+    w, h = img_size
+    boxes = np.stack(
+        [
+            np.clip(x1, 0, w),
+            np.clip(y1, 0, h),
+            np.clip(x2, 0, w),
+            np.clip(y2, 0, h),
+        ],
+        axis=1,
+    )
+    valid = (boxes[:, 2] > boxes[:, 0]) & (boxes[:, 3] > boxes[:, 1])
+    boxes, scores = boxes[valid], scores[valid]
+    keep = _nms(boxes, scores, iou_thresh)
+    return [((int(boxes[i, 0]), int(boxes[i, 1]), int(boxes[i, 2]), int(boxes[i, 3])), float(scores[i])) for i in keep]
+
+
+def decode_yolov9_heads(
+    outputs: list[np.ndarray],
+    *,
+    conf_thresh: float = 0.15,
+    iou_thresh: float = 0.5,
+    scale: float,
+    pad: tuple[int, int],
+    img_size: tuple[int, int],
+    input_size: int = 640,
+) -> list[tuple[tuple[int, int, int, int], float]]:
+    """Decode TorchScript/OpenVINO multi-scale [(1,1,H,W), (1,4,H,W), ...] heads."""
+    by_hw: dict[tuple[int, int], dict[int, np.ndarray]] = {}
+    for raw in outputs:
+        arr = np.asarray(raw, dtype=np.float32)
+        if arr.ndim != 4:
+            continue
+        _, ch, gh, gw = arr.shape
+        by_hw.setdefault((gh, gw), {})[ch] = arr[0]
+
+    all_boxes: list[np.ndarray] = []
+    all_scores: list[np.ndarray] = []
+    pad_x, pad_y = pad
+    w, h = img_size
+
+    for (gh, gw), pair in sorted(by_hw.items(), key=lambda item: item[0][0], reverse=True):
+        if 1 not in pair or 4 not in pair:
+            continue
+        stride = input_size // max(1, gw)
+        logits = pair[1][0].reshape(-1)
+        probs = 1.0 / (1.0 + np.exp(-np.clip(logits, -30.0, 30.0)))
+        mask = probs >= conf_thresh
+        if not np.any(mask):
+            continue
+
+        shift = stride // 2
+        xs = np.arange(0, input_size, stride, dtype=np.float32)[:gw] + shift
+        ys = np.arange(0, input_size, stride, dtype=np.float32)[:gh] + shift
+        grid_y, grid_x = np.meshgrid(ys, xs, indexing="ij")
+        ax = grid_x.reshape(-1)[mask]
+        ay = grid_y.reshape(-1)[mask]
+
+        ltrb = pair[4].reshape(4, -1)[:, mask] * float(stride)
+        x1 = (ax - ltrb[0] - pad_x) / scale
+        y1 = (ay - ltrb[1] - pad_y) / scale
+        x2 = (ax + ltrb[2] - pad_x) / scale
+        y2 = (ay + ltrb[3] - pad_y) / scale
+        boxes = np.stack([np.clip(x1, 0, w), np.clip(y1, 0, h), np.clip(x2, 0, w), np.clip(y2, 0, h)], axis=1)
+        valid = (boxes[:, 2] > boxes[:, 0]) & (boxes[:, 3] > boxes[:, 1])
+        if np.any(valid):
+            all_boxes.append(boxes[valid])
+            all_scores.append(probs[mask][valid])
+
+    if not all_boxes:
+        return []
+    merged_boxes = np.concatenate(all_boxes, axis=0)
+    merged_scores = np.concatenate(all_scores, axis=0)
+    keep = _nms(merged_boxes, merged_scores, iou_thresh)
+    return [((int(merged_boxes[i, 0]), int(merged_boxes[i, 1]), int(merged_boxes[i, 2]), int(merged_boxes[i, 3])), float(merged_scores[i])) for i in keep]
+
+
+class RapidOcrBackend:
+    """PP-OCRv4 via rapidocr-onnxruntime."""
+
+    def __init__(self) -> None:
+        from rapidocr_onnxruntime import RapidOCR
+
+        self._ocr = RapidOCR(use_cls=False)
+
+    def detect(self, image: Image.Image) -> list[tuple[tuple[int, int, int, int], str, float]]:
+        result, _ = self._ocr(np.asarray(image.convert("RGB")))
+        if not result:
+            return []
+        items: list[tuple[tuple[int, int, int, int], str, float]] = []
+        for quad, text, conf in result:
+            xs = [int(pt[0]) for pt in quad]
+            ys = [int(pt[1]) for pt in quad]
+            items.append(((min(xs), min(ys), max(xs), max(ys)), str(text), float(conf)))
+        return items
+
+
+class OpenVinoIconDetector:
+    """YOLOv9-E icon_detect_v3 running on OpenVINO AUTO:GPU,CPU with CACHE_DIR."""
+
+    def __init__(self, model_dir: Path | None = None, cache_dir: Path | None = None) -> None:
+        import openvino as ov
+
+        target_dir = model_dir or default_models_dir()
+        verify_manifest(target_dir)
+        cache = cache_dir or default_cache_dir()
+        cache.mkdir(parents=True, exist_ok=True, mode=0o700)
+        core = ov.Core()
+        core.set_property({"CACHE_DIR": str(cache)})
+        device = os.environ.get("OMARCHY_AUTOMATION_OV_DEVICE", "AUTO:GPU,CPU")
+        self._compiled = core.compile_model(str(target_dir / "model.xml"), device)
+        self._outputs = list(self._compiled.outputs)
+
+    def detect(self, image: Image.Image) -> list[tuple[tuple[int, int, int, int], float]]:
+        inp, scale, pad = letterbox_image(image, 640)
+        res = self._compiled([inp])
+        tensors = [res[out] for out in self._outputs]
+        if len(tensors) == 1:
+            return decode_yolov9_output(tensors[0], scale=scale, pad=pad, img_size=image.size)
+        return decode_yolov9_heads(tensors, scale=scale, pad=pad, img_size=image.size)
+
+
+@dataclass
+class ParseResult:
+    elements: list[DetectedElement]
+    changed_tiles: int
+    cache_hit: bool
+    ascii_map: str | None = None
+    crop_path: str | None = None
+
+
+class PerceptionEngine:
+    """Tile-diffed RapidOCR + icon_detect_v3 + dHash + spatial-neighbor grounding."""
+
+    def __init__(
+        self,
+        *,
+        ocr: OcrBackend | None = None,
+        detector: IconDetectorBackend | None = None,
+        icon_cache: IconCache | None = None,
+    ) -> None:
+        self._ocr = ocr
+        self._detector = detector
+        self._icon_cache = icon_cache or IconCache()
+        self._prev_hashes: dict[str, list[str]] = {}
+        self._prev_elements: dict[str, list[DetectedElement]] = {}
+
+    def _get_ocr(self) -> OcrBackend:
+        if self._ocr is None:
+            self._ocr = RapidOcrBackend()
+        return self._ocr
+
+    def _get_detector(self) -> IconDetectorBackend:
+        if self._detector is None:
+            self._detector = OpenVinoIconDetector()
+        return self._detector
+
+    def unload(self) -> None:
+        self._ocr = None
+        self._detector = None
+
+    def parse(
+        self,
+        image: Image.Image,
+        *,
+        window_key: str = "desktop",
+        app_class: str = "unknown",
+        include_ascii: bool = False,
+        crop_spec: str | None = None,
+        crops_dir: Path | None = None,
+    ) -> ParseResult:
+        hashes = tile_hashes(image)
+        dirty = dirty_tiles(self._prev_hashes.get(window_key), hashes)
+        if not dirty and window_key in self._prev_elements:
+            elements = self._prev_elements[window_key]
+            cache_hit = True
+        else:
+            ocr_items = self._get_ocr().detect(image)
+            icon_boxes = self._get_detector().detect(image)
+            elements = merge_ocr_and_icons(ocr_items, icon_boxes)
+            for el in elements:
+                if el.kind == "icon":
+                    el.dhash = compute_dhash(image, el.box)
+                    cached_label = self._icon_cache.lookup(el.dhash, app_class)
+                    if cached_label:
+                        el.label = cached_label
+            enrich_neighbors(elements)
+            elements = sort_reading_order(elements, *image.size)
+            self._prev_hashes[window_key] = hashes
+            self._prev_elements[window_key] = elements
+            cache_hit = False
+
+        ascii_map = render_ascii_map(elements, *image.size) if include_ascii else None
+        crop_path: str | None = None
+        if crop_spec:
+            center = self._resolve_crop_center(crop_spec, elements, *image.size)
+            saved = save_crop(image, center, out_path=(crops_dir / f"crop_{center[0]}_{center[1]}.png") if crops_dir else None)
+            crop_path = str(saved)
+        return ParseResult(
+            elements=elements,
+            changed_tiles=len(dirty),
+            cache_hit=cache_hit,
+            ascii_map=ascii_map,
+            crop_path=crop_path,
+        )
+
+    @staticmethod
+    def _resolve_crop_center(spec: str, elements: list[DetectedElement], img_w: int, img_h: int) -> tuple[int, int]:
+        token = spec.strip()
+        if token.isdigit():
+            target_id = int(token)
+            match = next((el for el in elements if el.id == target_id), None)
+            if match is None:
+                raise ValueError(f"unknown element id {target_id}")
+            return ((match.box[0] + match.box[2]) // 2, (match.box[1] + match.box[3]) // 2)
+        bx1, by1, bx2, by2 = cell_bounds(token, img_w, img_h)
+        return ((bx1 + bx2) // 2, (by1 + by2) // 2)

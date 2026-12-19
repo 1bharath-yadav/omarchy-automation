@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -25,12 +24,12 @@ def _scalar(value: Any) -> str:
 
 def to_toon(data: Any, root_name: str = "data") -> str:
     if isinstance(data, dict):
-        lines = []
+        lines: list[str] = []
         for key, value in data.items():
             if isinstance(value, list) and not value:
                 lines.append(f"{key}: []")
             elif isinstance(value, list) and all(isinstance(row, dict) for row in value):
-                fields = list(dict.fromkeys(key for row in value for key in row))
+                fields = list(dict.fromkeys(k for row in value for k in row))
                 lines.append(f"{key}[{len(value)}]{{{','.join(fields)}}}:")
                 for row in value:
                     lines.append("  " + ",".join(_scalar(row.get(field)) for field in fields))
@@ -40,6 +39,9 @@ def to_toon(data: Any, root_name: str = "data") -> str:
             elif isinstance(value, dict):
                 lines.append(f"{key}:")
                 lines.extend(f"  {child}: {_scalar(item)}" for child, item in value.items())
+            elif isinstance(value, str) and "\n" in value:
+                lines.append(f"{key}: |")
+                lines.extend(f"  {line}" for line in value.splitlines())
             else:
                 lines.append(f"{key}: {_scalar(value)}")
         return "\n".join(lines)
@@ -59,8 +61,8 @@ def emit_result(data: Any, *, root_name: str = "data", as_json: bool = False, he
     print(rendered)
 
 
-def emit_error(message: str, *, as_json: bool = False, help_cmd: str | None = None, code: str = "error", exit_code: int = 1) -> None:
-    payload = {"error": message, "code": code}
+def emit_error(message: str, *, as_json: bool = False, help_cmd: str | None = None, code: str = "error") -> None:
+    payload: dict[str, Any] = {"error": message, "code": code}
     if help_cmd:
         payload["help"] = help_cmd
     emit_result(payload, root_name="error", as_json=as_json)

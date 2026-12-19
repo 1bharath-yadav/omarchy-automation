@@ -1,0 +1,107 @@
+from __future__ import annotations
+
+import subprocess
+import threading
+
+import pytest
+from compositor import (
+    WindowInfo,
+    image_px_to_logical,
+    logical_to_image_px,
+    parse_monitors,
+    parse_windows,
+)
+from input_exec import (
+    InputExecutionError,
+    InputExecutor,
+    translate_wtype_chord,
+    verify_window_bounds,
+    ydotool_env,
+)
+
+
+def test_monitor_scale_conversion_for_fractional_hidpi():
+    mons = parse_monitors([{"name": "eDP-1", "x": 0, "y": 0, "width": 1920, "height": 1080, "scale": 1.25, "focused": True}])
+    wins = parse_windows(
+        [{"address": "0xabc", "class": "kitty", "title": "zsh", "workspace": {"name": "1"}, "at": [100, 50], "size": [800, 600], "mapped": True}],
+        mons,
+        active_addr="0xabc",
+    )
+    assert len(wins) == 1
+    win = wins[0]
+    assert win.scale == 1.25
+    assert win.focused is True
+
+    # Captured grim image for 800x600 logical window at 1.25 scale is 1000x750 px.
+    lx, ly = image_px_to_logical(500, 375, win, img_size=(1000, 750))
+    assert (lx, ly) == (500, 350)
+    assert logical_to_image_px(500, 350, win) == (500, 375)
+
+
+def test_verify_window_bounds_tolerance_and_stale_error():
+    win = WindowInfo("0x1", "kitty", "zsh", "1", True, 100, 100, 800, 600, 1.25)
+    assert verify_window_bounds([win], "0x1", (102, 98, 800, 600), tolerance_px=4) == win
+    with pytest.raises(InputExecutionError) as exc:
+        verify_window_bounds([win], "0x1", (120, 100, 800, 600), tolerance_px=4)
+    assert exc.value.code == "stale_window"
+    with pytest.raises(InputExecutionError):
+        verify_window_bounds([win], "0xmissing", None)
+
+
+def test_translate_wtype_chord():
+    assert translate_wtype_chord("Ctrl+Shift+C") == ["wtype", "-M", "ctrl", "-M", "shift", "-k", "c", "-m", "shift", "-m", "ctrl"]
+    assert translate_wtype_chord("Super+Enter") == ["wtype", "-M", "win", "-k", "Return", "-m", "win"]
+    assert translate_wtype_chord("Escape") == ["wtype", "-k", "Escape"]
+    with pytest.raises(ValueError):
+        translate_wtype_chord("Ctrl+Shift")
+
+
+def test_ydotool_scroll_uses_mousemove_wheel_and_socket_env(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("YDOTOOL_SOCKET", raising=False)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/1000")
+    assert ydotool_env()["YDOTOOL_SOCKET"] == "/run/user/1000/.ydotool_socket"
+
+    calls: list[list[str]] = []
+
+    def fake_run(argv, env):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    exec_ = InputExecutor(run_cmd=fake_run)
+    res = exec_.execute("scroll", target_xy=(200, 300), direction="down", steps=5)
+    assert res == {"status": "ok"}
+    assert calls == [
+        ["ydotool", "mousemove", "--absolute", "--", "200", "300"],
+        ["ydotool", "mousemove", "-w", "--", "0", "-5"],
+    ]
+
+
+def test_drag_abort_always_releases_mouse_button():
+    calls: list[list[str]] = []
+    abort = threading.Event()
+
+    def fake_run(argv, env):
+        calls.append(argv)
+        if argv == ["ydotool", "click", "0x40"]:
+            abort.set()
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    exec_ = InputExecutor(run_cmd=fake_run)
+    res = exec_.execute("drag", from_xy=(10, 10), to_xy=(200, 200), abort_event=abort)
+    assert res == {"status": "aborted_by_user"}
+    assert calls[-1] == ["ydotool", "click", "0x80"]
+
+
+def test_drag_failure_still_attempts_button_release():
+    calls: list[list[str]] = []
+
+    def fake_run(argv, env):
+        calls.append(argv)
+        if len(calls) == 3:  # first mid-drag mousemove fails
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="boom")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    exec_ = InputExecutor(run_cmd=fake_run)
+    with pytest.raises(InputExecutionError):
+        exec_.execute("drag", from_xy=(10, 10), to_xy=(200, 200))
+    assert calls[-1] == ["ydotool", "click", "0x80"]

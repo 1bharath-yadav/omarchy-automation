@@ -1,0 +1,350 @@
+"""Local user daemon (omarchy-automationd) over $XDG_RUNTIME_DIR/omarchy-automation.sock."""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import socket
+import socketserver
+import threading
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from compositor import CompositorError, HyprlandCompositor, WindowInfo, image_px_to_logical
+from grounding_layout import DetectedElement, cell_bounds
+from input_exec import InputExecutionError, InputExecutor, verify_window_bounds
+from perception import PerceptionEngine
+from safety import (
+    AbortWatcher,
+    SafetyPolicy,
+    confirm_desktop_action,
+    load_policy,
+    match_destructive_pattern,
+)
+
+
+def default_socket_path() -> Path:
+    runtime = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    return Path(runtime) / "omarchy-automation.sock"
+
+
+def default_omaviz_socket_path() -> Path:
+    runtime = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    return Path(runtime) / "omaviz.sock"
+
+
+@dataclass
+class FrameSnapshot:
+    frame_id: str
+    window: WindowInfo
+    img_size: tuple[int, int]
+    elements: list[DetectedElement]
+
+
+def emit_omaviz_event(event: dict[str, Any], sock_path: Path | None = None) -> None:
+    """Best-effort non-blocking overlay event emission to omaviz.sock."""
+    target = sock_path or default_omaviz_socket_path()
+    if not target.exists():
+        return
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(0.1)
+            client.connect(str(target))
+            client.sendall((json.dumps(event, separators=(",", ":")) + "\n").encode("utf-8"))
+    except OSError:
+        return
+
+
+class AutomationService:
+    """Stateful handler for daemon RPC methods, frame snapshots, TTL unload, and safety."""
+
+    def __init__(
+        self,
+        *,
+        compositor: HyprlandCompositor | None = None,
+        perception: PerceptionEngine | None = None,
+        executor: InputExecutor | None = None,
+        policy: SafetyPolicy | None = None,
+        watcher: AbortWatcher | None = None,
+        omaviz_sock: Path | None = None,
+        confirm_fn=confirm_desktop_action,
+        model_ttl_sec: float | None = None,
+    ) -> None:
+        self.compositor = compositor or HyprlandCompositor()
+        self.perception = perception or PerceptionEngine()
+        self.policy = policy or load_policy()
+        self.watcher = watcher or AbortWatcher(cursor_fn=self.compositor.cursor_pos)
+        self.executor = executor or InputExecutor(on_cursor_move=self.watcher.set_expected_cursor)
+        self.omaviz_sock = omaviz_sock
+        self.confirm_fn = confirm_fn
+        self.model_ttl_sec = (
+            float(os.environ.get("OMARCHY_AUTOMATION_MODEL_TTL", "300"))
+            if model_ttl_sec is None
+            else model_ttl_sec
+        )
+        self._act_lock = threading.Lock()
+        self._frames: dict[str, FrameSnapshot] = {}
+        self._last_frame_id: str | None = None
+        self._last_observe_ts = 0.0
+
+    def maybe_unload_models(self, now: float | None = None) -> bool:
+        cur = time.monotonic() if now is None else now
+        if self._last_observe_ts and (cur - self._last_observe_ts) >= self.model_ttl_sec:
+            self.perception.unload()
+            self._last_observe_ts = 0.0
+            return True
+        return False
+
+    def handle(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method == "windows":
+            return self._handle_windows()
+        if method == "observe":
+            return self._handle_observe(params)
+        if method == "act":
+            return self._handle_act(params)
+        if method == "safety_status":
+            return {
+                "evdev_active": self.watcher.evdev_active,
+                "fallback_mode": self.watcher.fallback_mode,
+                "rules_path": str(self.policy.rules_path),
+                "pattern_count": len(self.policy.patterns),
+                "strict_exit": self.policy.strict_exit,
+            }
+        if method == "abort":
+            was_busy = self._act_lock.locked()
+            self.watcher.trigger_abort()
+            emit_omaviz_event({"event": "clear"}, self.omaviz_sock)
+            return {"aborted": True, "had_active_run": was_busy}
+        raise InputExecutionError("unknown_method", f"unknown RPC method {method!r}")
+
+    def _handle_windows(self) -> dict[str, Any]:
+        wins = [w.to_dict() for w in self.compositor.list_windows()]
+        return {"count": len(wins), "total": len(wins), "windows": wins}
+
+    def _handle_observe(self, params: dict[str, Any]) -> dict[str, Any]:
+        emit_omaviz_event({"event": "status", "state": "observing", "text": "observing"}, self.omaviz_sock)
+        win = self.compositor.resolve_window(params.get("window"))
+        img = self.compositor.capture_window(win)
+        parsed = self.perception.parse(
+            img,
+            window_key=win.address,
+            app_class=win.app,
+            include_ascii=bool(params.get("ascii", False)),
+            crop_spec=params.get("crop"),
+        )
+        self._last_observe_ts = time.monotonic()
+        frame_id = uuid.uuid4().hex[:12]
+        self._frames[frame_id] = FrameSnapshot(frame_id=frame_id, window=win, img_size=img.size, elements=parsed.elements)
+        self._last_frame_id = frame_id
+        if len(self._frames) > 8:
+            oldest = next(iter(self._frames))
+            self._frames.pop(oldest, None)
+
+        limit = int(params.get("limit") or len(parsed.elements) or 100)
+        rows = [el.to_dict() for el in parsed.elements[:limit]]
+        out: dict[str, Any] = {
+            "window": win.to_dict(),
+            "frame_id": frame_id,
+            "count": len(rows),
+            "total": len(parsed.elements),
+            "changed_tiles": parsed.changed_tiles,
+            "cache_hit": parsed.cache_hit,
+            "elements": rows,
+        }
+        if parsed.ascii_map is not None:
+            out["ascii_map"] = parsed.ascii_map
+        if parsed.crop_path is not None:
+            out["crop_path"] = parsed.crop_path
+        emit_omaviz_event({"event": "status", "state": "idle", "text": f"{len(parsed.elements)} targets"}, self.omaviz_sock)
+        return out
+
+    def _resolve_spec(
+        self,
+        *,
+        snap: FrameSnapshot | None,
+        target: int | None = None,
+        cell: str | None = None,
+        xy: list[int] | tuple[int, int] | None = None,
+        spec: str | None = None,
+    ) -> tuple[tuple[int, int] | None, DetectedElement | None]:
+        if spec:
+            if spec.startswith("id:"):
+                target = int(spec[3:])
+            elif spec.startswith("cell:"):
+                cell = spec[5:]
+            elif spec.startswith("xy:"):
+                parts = spec[3:].split(",")
+                xy = (int(parts[0]), int(parts[1]))
+            else:
+                raise InputExecutionError("invalid_args", f"invalid coordinate spec {spec!r}")
+
+        if xy is not None:
+            return (int(xy[0]), int(xy[1])), None
+        if target is not None:
+            if snap is None:
+                raise InputExecutionError("unknown_target", "no observe frame available; run observe first")
+            el = next((item for item in snap.elements if item.id == int(target)), None)
+            if el is None:
+                raise InputExecutionError("unknown_target", f"target {target} not found in frame {snap.frame_id}")
+            cx = (el.box[0] + el.box[2]) / 2.0
+            cy = (el.box[1] + el.box[3]) / 2.0
+            return image_px_to_logical(cx, cy, snap.window, snap.img_size), el
+        if cell is not None:
+            if snap is None:
+                raise InputExecutionError("unknown_target", "no observe frame available; run observe first")
+            bx1, by1, bx2, by2 = cell_bounds(cell, *snap.img_size)
+            return image_px_to_logical((bx1 + bx2) / 2.0, (by1 + by2) / 2.0, snap.window, snap.img_size), None
+        return None, None
+
+    def _handle_act(self, params: dict[str, Any]) -> dict[str, Any]:
+        if not self._act_lock.acquire(blocking=False):
+            raise InputExecutionError("daemon_busy", "another act call is already running")
+        try:
+            action = str(params.get("action") or "")
+            fid = params.get("frame_id") or self._last_frame_id
+            snap = self._frames.get(str(fid)) if fid else None
+            win_addr = params.get("window") or (snap.window.address if snap else None)
+
+            target_xy, target_el = self._resolve_spec(
+                snap=snap,
+                target=params.get("target"),
+                cell=params.get("cell"),
+                xy=params.get("xy"),
+            )
+            from_xy, _ = self._resolve_spec(snap=snap, spec=params.get("from"))
+            to_xy, _ = self._resolve_spec(snap=snap, spec=params.get("to"))
+
+            if snap is not None and win_addr == snap.window.address and any(
+                params.get(k) is not None for k in ("target", "cell", "from", "to")
+            ):
+                verify_window_bounds(
+                    self.compositor.list_windows(),
+                    snap.window.address,
+                    (snap.window.x, snap.window.y, snap.window.w, snap.window.h),
+                )
+
+            app_name = snap.window.app if snap else ""
+            label = target_el.label if target_el else ""
+            neighbor = target_el.neighbor if target_el else ""
+            matched = match_destructive_pattern(
+                self.policy,
+                app=app_name,
+                label=label,
+                neighbor=neighbor,
+                text=str(params.get("text") or ""),
+                key=str(params.get("key") or ""),
+            )
+            if matched:
+                emit_omaviz_event({"event": "status", "state": "waiting_confirm", "text": matched}, self.omaviz_sock)
+                target_desc = label or neighbor or str(params.get("text") or params.get("key") or matched)
+                approved = self.confirm_fn(
+                    app=app_name,
+                    action=action,
+                    target_desc=target_desc,
+                    timeout_sec=self.policy.prompt_timeout_sec,
+                )
+                if not approved:
+                    emit_omaviz_event({"event": "clear"}, self.omaviz_sock)
+                    return {"status": "cancelled_by_user", "window": win_addr or "", "matched_rule": matched}
+
+            if target_el is not None and snap is not None:
+                lx, ly = image_px_to_logical(target_el.box[0], target_el.box[1], snap.window, snap.img_size)
+                rx, ry = image_px_to_logical(target_el.box[2], target_el.box[3], snap.window, snap.img_size)
+                emit_omaviz_event(
+                    {"event": "highlight", "x": lx, "y": ly, "w": max(1, rx - lx), "h": max(1, ry - ly), "label": label or neighbor, "action": action},
+                    self.omaviz_sock,
+                )
+
+            self.watcher.begin_run(expected_cursor=target_xy or from_xy)
+            try:
+                res = self.executor.execute(
+                    action,
+                    target_xy=target_xy,
+                    from_xy=from_xy,
+                    to_xy=to_xy,
+                    direction=str(params.get("dir") or "down"),
+                    steps=int(params.get("steps") or 3),
+                    text=params.get("text"),
+                    key=params.get("key"),
+                    abort_event=self.watcher.abort_event,
+                )
+            finally:
+                self.watcher.end_run()
+                emit_omaviz_event({"event": "clear"}, self.omaviz_sock)
+
+            res["window"] = win_addr or ""
+            return res
+        finally:
+            self._act_lock.release()
+
+
+class _UnixRpcServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+    def __init__(self, sock_path: Path, service: AutomationService) -> None:
+        self.service = service
+        super().__init__(str(sock_path), _RpcHandler)
+
+
+class _RpcHandler(socketserver.StreamRequestHandler):
+    def handle(self) -> None:
+        while True:
+            raw = self.rfile.readline()
+            if not raw:
+                break
+            req_id = ""
+            try:
+                req = json.loads(raw.decode("utf-8"))
+                req_id = str(req.get("id") or "")
+                method = str(req.get("method") or "")
+                params = req.get("params") or {}
+                result = self.server.service.handle(method, params)  # type: ignore[attr-defined]
+                resp = {"id": req_id, "ok": True, "result": result}
+            except (CompositorError, InputExecutionError, ValueError, json.JSONDecodeError) as exc:
+                code = getattr(exc, "code", "error")
+                resp = {"id": req_id, "ok": False, "error": {"code": code, "message": str(exc)}}
+            self.wfile.write((json.dumps(resp, separators=(",", ":")) + "\n").encode("utf-8"))
+            self.wfile.flush()
+
+
+def serve_forever(sock_path: Path | None = None, service: AutomationService | None = None) -> None:
+    target = sock_path or default_socket_path()
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if target.exists():
+        target.unlink()
+    svc = service or AutomationService()
+    svc.watcher.start()
+    server = _UnixRpcServer(target, svc)
+    os.chmod(target, 0o600)
+
+    stop_event = threading.Event()
+
+    def _ttl_loop() -> None:
+        while not stop_event.wait(15.0):
+            svc.maybe_unload_models()
+
+    ttl_thread = threading.Thread(target=_ttl_loop, daemon=True)
+    ttl_thread.start()
+
+    def _shutdown(_signum: int, _frame: Any) -> None:
+        stop_event.set()
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+    try:
+        server.serve_forever(poll_interval=0.25)
+    finally:
+        stop_event.set()
+        svc.watcher.stop()
+        server.server_close()
+        if target.exists():
+            target.unlink()
+
+
+if __name__ == "__main__":
+    serve_forever()

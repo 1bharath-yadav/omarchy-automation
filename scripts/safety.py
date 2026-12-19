@@ -1,0 +1,317 @@
+"""Safety policy gate (rules.toml + desktop confirm) and Escx2 / input override watcher."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import selectors
+import subprocess
+import threading
+import time
+import tomllib
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+
+DEFAULT_PATTERNS = ("delete", "remove", "send", "submit", "publish", "purchase", "sudo", "rm -rf")
+VIRTUAL_KEYWORDS = ("ydotool", "uinput", "virtual")
+BUS_VIRTUAL = 0x06
+ESC_CODE = 1
+
+
+def default_rules_path() -> Path:
+    cfg = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    return cfg / "omarchy-automation" / "rules.toml"
+
+
+@dataclass(frozen=True)
+class SafetyPolicy:
+    patterns: tuple[str, ...] = DEFAULT_PATTERNS
+    allow_apps: tuple[str, ...] = ()
+    strict_exit: bool = False
+    prompt_timeout_sec: int = 30
+    rules_path: Path = field(default_factory=default_rules_path)
+
+
+def load_policy(path: Path | None = None) -> SafetyPolicy:
+    target = path or default_rules_path()
+    if not target.is_file():
+        return SafetyPolicy(rules_path=target)
+    data = tomllib.loads(target.read_text(encoding="utf-8"))
+    gate = data.get("gate", {})
+    return SafetyPolicy(
+        patterns=tuple(str(p) for p in gate.get("patterns", DEFAULT_PATTERNS)),
+        allow_apps=tuple(str(a).lower() for a in gate.get("allow_apps", ())),
+        strict_exit=bool(gate.get("strict_exit", False)),
+        prompt_timeout_sec=max(1, int(gate.get("prompt_timeout_sec", 30))),
+        rules_path=target,
+    )
+
+
+def match_destructive_pattern(
+    policy: SafetyPolicy,
+    *,
+    app: str = "",
+    label: str = "",
+    neighbor: str = "",
+    text: str = "",
+    key: str = "",
+) -> str | None:
+    if app.lower() in policy.allow_apps:
+        return None
+    haystack = " ".join(part for part in (label, neighbor, text, key) if part)
+    if not haystack:
+        return None
+    for pat in policy.patterns:
+        if re.search(rf"(?i)(?<!\w){re.escape(pat)}(?!\w)", haystack):
+            return pat
+    return None
+
+
+def _confirm_via_shell_plugin(
+    *,
+    app: str,
+    action: str,
+    target_desc: str,
+    timeout_sec: int,
+) -> bool | None:
+    """Use the archer.safety-prompt Omarchy shell overlay if loaded; None on fallback."""
+    req_id = uuid.uuid4().hex[:12]
+    payload = {
+        "id": req_id,
+        "subtitle": app or "On your laptop",
+        "title": f"Allow {action} on {target_desc or 'target'}?",
+        "timeoutMs": timeout_sec * 1000,
+    }
+    try:
+        proc = subprocess.run(
+            ["omarchy", "shell", "safety-prompt", "prompt", json.dumps(payload, separators=(",", ":"))],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        info = json.loads(proc.stdout)
+        result_file = Path(str(info["resultFile"]))
+    except (json.JSONDecodeError, KeyError, TypeError):
+        return None
+
+    deadline = time.monotonic() + timeout_sec + 1.5
+    while time.monotonic() < deadline:
+        if result_file.is_file():
+            try:
+                res = json.loads(result_file.read_text(encoding="utf-8"))
+                decision = res.get("decision")
+                if decision in ("allow", "cancel", "timeout"):
+                    result_file.unlink(missing_ok=True)
+                    return decision == "allow"
+            except (json.JSONDecodeError, OSError):
+                pass
+        time.sleep(0.05)
+    subprocess.run(["omarchy", "shell", "safety-prompt", "cancel", req_id], capture_output=True, check=False)
+    result_file.unlink(missing_ok=True)
+    return False
+
+
+def confirm_desktop_action(
+    *,
+    app: str,
+    action: str,
+    target_desc: str,
+    timeout_sec: int = 30,
+) -> bool:
+    """Prompt via archer.safety-prompt shell overlay, falling back to menu select / zenity."""
+    plugin_res = _confirm_via_shell_plugin(
+        app=app,
+        action=action,
+        target_desc=target_desc,
+        timeout_sec=timeout_sec,
+    )
+    if plugin_res is not None:
+        return plugin_res
+
+    prompt = f"{app or 'desktop'}: {action} on {target_desc or 'target'}?"
+    try:
+        proc = subprocess.run(
+            ["omarchy", "menu", "select", prompt, "Approve", "Cancel"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip() == "Approve":
+            return True
+        if proc.returncode == 0:
+            return False
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        pass
+
+    try:
+        zen = subprocess.run(
+            ["zenity", "--question", "--title=omarchy-automation safety gate", f"--text={prompt}", f"--timeout={timeout_sec}"],
+            capture_output=True,
+            timeout=timeout_sec + 2,
+            check=False,
+        )
+        return zen.returncode == 0
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return False
+
+
+def is_virtual_input_device(name: str, bustype: int | None = None, phys: str = "") -> bool:
+    """Filter out ydotool / uinput virtual devices so injected inputs never self-abort."""
+    if bustype == BUS_VIRTUAL:
+        return True
+    blob = f"{name} {phys}".lower()
+    return any(tok in blob for tok in VIRTUAL_KEYWORDS)
+
+
+class AbortWatcher:
+    """Watches for double-Esc (<=400ms) or physical user input during an active run."""
+
+    def __init__(
+        self,
+        *,
+        cursor_fn: Callable[[], tuple[int, int]] | None = None,
+        esc_window_sec: float = 0.40,
+        cursor_delta_px: int = 12,
+        poll_interval_sec: float = 0.05,
+    ) -> None:
+        self.abort_event = threading.Event()
+        self._active_run = threading.Event()
+        self._stop = threading.Event()
+        self._cursor_fn = cursor_fn
+        self._esc_window = esc_window_sec
+        self._cursor_delta = cursor_delta_px
+        self._poll_interval = poll_interval_sec
+        self._last_esc_ts = 0.0
+        self._expected_cursor: tuple[int, int] | None = None
+        self._evdev_active = False
+        self._fallback_mode = "none"
+        self._thread: threading.Thread | None = None
+
+    @property
+    def evdev_active(self) -> bool:
+        return self._evdev_active
+
+    @property
+    def fallback_mode(self) -> str:
+        return self._fallback_mode
+
+    def begin_run(self, expected_cursor: tuple[int, int] | None = None) -> None:
+        self.abort_event.clear()
+        self._expected_cursor = expected_cursor
+        self._active_run.set()
+
+    def set_expected_cursor(self, pos: tuple[int, int]) -> None:
+        self._expected_cursor = pos
+
+    def end_run(self) -> None:
+        self._active_run.clear()
+
+    def trigger_abort(self) -> None:
+        self.abort_event.set()
+
+    def process_evdev_event(self, ev_type: int, ev_code: int, ev_value: int, now: float) -> bool:
+        """Process one non-virtual evdev event; returns True if abort triggered."""
+        if ev_type == 1 and ev_code == ESC_CODE and ev_value == 1:
+            if self._last_esc_ts and (now - self._last_esc_ts) <= self._esc_window:
+                self._last_esc_ts = 0.0
+                self.abort_event.set()
+                return True
+            self._last_esc_ts = now
+        if self._active_run.is_set() and ev_type in (1, 2):
+            if ev_type == 1 and ev_value == 0:
+                return False
+            if ev_type == 2 and abs(ev_value) < 2:
+                return False
+            self.abort_event.set()
+            return True
+        return False
+
+    def check_cursor_delta(self, current: tuple[int, int]) -> bool:
+        if not self._active_run.is_set() or self._expected_cursor is None:
+            return False
+        dx = abs(current[0] - self._expected_cursor[0])
+        dy = abs(current[1] - self._expected_cursor[1])
+        if dx > self._cursor_delta or dy > self._cursor_delta:
+            self.abort_event.set()
+            return True
+        return False
+
+    def start(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop.clear()
+        devices = self._open_physical_evdev_devices()
+        if devices:
+            self._evdev_active = True
+            self._fallback_mode = "none"
+            self._thread = threading.Thread(target=self._run_evdev, args=(devices,), daemon=True)
+        else:
+            self._evdev_active = False
+            self._fallback_mode = "cursor_delta"
+            self._thread = threading.Thread(target=self._run_cursor_poll, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._active_run.clear()
+        if self._thread:
+            self._thread.join(timeout=1.0)
+
+    def _open_physical_evdev_devices(self) -> list[object]:
+        try:
+            import evdev
+        except ImportError:
+            return []
+        opened: list[object] = []
+        for path in evdev.list_devices():
+            try:
+                dev = evdev.InputDevice(path)
+                info = getattr(dev, "info", None)
+                bustype = getattr(info, "bustype", None)
+                if is_virtual_input_device(dev.name or "", bustype=bustype, phys=dev.phys or ""):
+                    dev.close()
+                    continue
+                opened.append(dev)
+            except OSError:
+                continue
+        return opened
+
+    def _run_evdev(self, devices: list[object]) -> None:
+        sel = selectors.DefaultSelector()
+        for dev in devices:
+            sel.register(dev, selectors.EVENT_READ)
+        try:
+            while not self._stop.is_set():
+                for key, _ in sel.select(timeout=0.1):
+                    dev = key.fileobj
+                    try:
+                        for event in dev.read():
+                            self.process_evdev_event(event.type, event.code, event.value, time.monotonic())
+                    except OSError:
+                        continue
+        finally:
+            sel.close()
+            for dev in devices:
+                try:
+                    dev.close()
+                except OSError:
+                    pass
+
+    def _run_cursor_poll(self) -> None:
+        while not self._stop.is_set():
+            if self._active_run.is_set() and self._cursor_fn is not None:
+                try:
+                    self.check_cursor_delta(self._cursor_fn())
+                except OSError:
+                    break
+            time.sleep(self._poll_interval)

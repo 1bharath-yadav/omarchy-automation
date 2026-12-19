@@ -3,11 +3,12 @@ from __future__ import annotations
 import contextlib
 import io
 import json
-import unittest
-from unittest.mock import patch
-
+import subprocess
 import sys
+import time
+import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import cli
@@ -27,9 +28,11 @@ class CliTests(unittest.TestCase):
         self.assertIn("group_count: 1", output.getvalue())
         self.assertIn("omarchy-automation commands --group hyprland", output.getvalue())
 
-    def test_toon_uses_compact_tabular_rows(self):
+    def test_toon_uses_compact_tabular_rows_and_multiline_blocks(self):
         rendered = to_toon({"commands": [{"route": "omarchy theme", "summary": "Set a theme"}]})
         self.assertEqual(rendered, "commands[1]{route,summary}:\n  omarchy theme,Set a theme")
+        ascii_rendered = to_toon({"ascii_map": "+--+\n|  |\n+--+"})
+        self.assertIn("ascii_map: |\n  +--+\n  |  |\n  +--+", ascii_rendered)
 
     @patch.object(cli, "_registry", return_value=[
         {"route": "omarchy hyprland window tile", "summary": "Tile windows", "group": "hyprland", "hidden": False},
@@ -61,12 +64,59 @@ class CliTests(unittest.TestCase):
         self.assertIn("unknown_route", output.getvalue())
         call.assert_not_called()
 
-    def test_version_fast_path_stays_bare(self):
+    def test_invalid_flag_emits_json_when_requested(self):
+        output = io.StringIO()
+        with (
+            patch.object(sys, "argv", ["omarchy-automation", "windows", "--json", "--bogus"]),
+            contextlib.redirect_stdout(output),
+            self.assertRaises(SystemExit) as ctx,
+        ):
+            cli.main(["windows", "--json", "--bogus"])
+        self.assertEqual(ctx.exception.code, 2)
+        err = json.loads(output.getvalue())
+        self.assertEqual(err["code"], "usage_error")
+
+    def test_windows_observe_act_safety_rpc_routing(self):
+        with patch.object(cli, "rpc_call", return_value={"count": 1, "total": 1, "windows": [{"address": "0x1", "app": "kitty", "title": "zsh", "workspace": "1", "focused": True}]}) as rpc:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cli.main(["windows"]), 0)
+            rpc.assert_called_once_with("windows")
+            self.assertIn("kitty", out.getvalue())
+
+        with patch.object(cli, "rpc_call", return_value={"frame_id": "f1", "count": 1, "total": 1, "cache_hit": False, "elements": [{"id": 1, "kind": "icon", "label": "", "cell": "A1", "neighbor": 'left of "Go"'}], "ascii_map": "+-+\n|1|\n+-+"}) as rpc:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cli.main(["observe", "--ascii"]), 0)
+            self.assertIn("ascii_map: |", out.getvalue())
+
+        with patch.object(cli, "rpc_call", return_value={"status": "ok", "window": "0x1"}) as rpc:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cli.main(["act", "click", "--target", "1"]), 0)
+            rpc.assert_called_once_with("act", {"action": "click", "window": None, "frame_id": None, "target": 1}, timeout=60.0)
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cli.main(["safety", "rules", "--json"]), 0)
+        self.assertIn("patterns", json.loads(out.getvalue()))
+
+    def test_version_fast_path_ceiling_above_python_floor(self):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             code = cli.main(["--version"])
         self.assertEqual(code, 0)
         self.assertEqual(output.getvalue().strip(), cli.VERSION)
+
+        entry = str(Path(__file__).resolve().parents[1] / "scripts" / "omarchy-automation")
+        t0 = time.monotonic()
+        subprocess.run([sys.executable, "-c", "print(1)"], check=True, capture_output=True)
+        floor = time.monotonic() - t0
+        t1 = time.monotonic()
+        proc = subprocess.run([sys.executable, entry, "--version"], check=True, capture_output=True, text=True)
+        elapsed = time.monotonic() - t1
+        self.assertEqual(proc.stdout.strip(), cli.VERSION)
+        self.assertLess(elapsed - floor, 0.05)
 
 
 if __name__ == "__main__":

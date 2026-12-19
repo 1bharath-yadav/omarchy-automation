@@ -1,0 +1,17 @@
+[Unit]
+Description=Omarchy Workstation Automation Daemon (omarchy-automationd)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/projects/omarchy-automation
+Environment=HOME=%h
+Environment=PATH=%h/.local/bin:%h/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/projects/omarchy-automation/.venv/bin/python %h/projects/omarchy-automation/scripts/daemon.py
+Restart=on-failure
+RestartSec=2
+PassEnvironment=HYPRLAND_INSTANCE_SIGNATURE WAYLAND_DISPLAY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS YDOTOOL_SOCKET
+
+[Install]
+WantedBy=graphical-session.target
