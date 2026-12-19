@@ -121,6 +121,7 @@ class InputExecutor:
         move_cursor: Callable[[int, int], None] | None = None,
         on_synthetic_keys: Callable[[list[int], float], None] | None = None,
         is_overlay_active: Callable[[], bool] | None = None,
+        overlay_mode_fn: Callable[[], str] | None = None,
     ) -> None:
         self._run_cmd = run_cmd or self._default_run
         self._on_cursor_move = on_cursor_move
@@ -135,6 +136,7 @@ class InputExecutor:
             env_fn=ydotool_env,
             error_cls=InputExecutionError,
             is_overlay_active=self._is_overlay_active,
+            overlay_mode_fn=overlay_mode_fn,
         )
 
     @staticmethod

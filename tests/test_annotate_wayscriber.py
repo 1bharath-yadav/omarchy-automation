@@ -142,3 +142,33 @@ def test_paste_restores_clipboard_and_whiteboard_keeps_focus(tmp_path: Path):
     # Clipboard backed up, replaced with image/png bytes, then restored cleanly
     assert clip_calls[2][0] == ["wl-copy", "--type", "image/png"]
     assert clip_calls[3] == (["wl-copy", "--type", "text/plain;charset=utf-8"], b"saved clipboard text")
+
+
+def test_paste_from_existing_light_passthrough_transitions_via_light_toggle(tmp_path: Path):
+    img_path = tmp_path / "fig.png"
+    Image.new("RGB", (60, 40), (10, 20, 30)).save(img_path)
+    calls: list[list[str]] = []
+    mode = ["light"]
+
+    def run_cmd(argv: list[str], _env: dict[str, str]) -> None:
+        calls.append(argv)
+        if argv == ["wayscriber", "--light-toggle"]:
+            mode[0] = "full" if mode[0] == "light" else "light"
+
+    ctrl = WayscriberController(
+        exec_cmd=run_cmd,
+        move_abs=lambda _x, _y, _env: None,
+        click_btn=lambda *_a, **_kw: None,
+        mark_synthetic=lambda _codes, _ttl: None,
+        env_fn=dict,
+        error_cls=InputExecutionError,
+        overlay_mode_fn=lambda: mode[0],
+        sleep_fn=lambda _dt: None,
+        clipboard_runner=lambda argv, **_kw: subprocess.CompletedProcess(argv, 1, stdout=b"", stderr=b""),
+    )
+    res = ctrl.run_batch(ops=[{"op": "paste", "image": str(img_path), "xy": [300, 300]}])
+    assert res["status"] == "ok"
+    assert calls[0] == ["wayscriber", "--light-draw-off"]
+    assert calls[1] == ["wayscriber", "--light-toggle"]
+    assert ["wtype", "--", "Paste"] in calls
+    assert calls[-1] == ["wayscriber", "--light-draw-off"]

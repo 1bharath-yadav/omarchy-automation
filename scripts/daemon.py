@@ -79,11 +79,13 @@ class AutomationService:
         self.policy = policy or load_policy()
         self.watcher = watcher or AbortWatcher(cursor_fn=self.compositor.cursor_pos)
         has_layer_fn = getattr(self.compositor, "has_layer", None)
+        mode_fn = (lambda: "hidden" if not has_layer_fn("wayscriber") else ("full" if has_layer_fn("wayscriber-toolbar-top") else "light")) if callable(has_layer_fn) else None
         self.executor = executor or InputExecutor(
             on_cursor_move=self.watcher.set_expected_cursor,
             move_cursor=getattr(self.compositor, "move_cursor", None),
             on_synthetic_keys=self.watcher.expect_synthetic_keys,
             is_overlay_active=(lambda: has_layer_fn("wayscriber")) if callable(has_layer_fn) else None,
+            overlay_mode_fn=mode_fn,
         )
         self.omaviz_sock = omaviz_sock
         self.confirm_fn = confirm_fn
@@ -411,14 +413,13 @@ class AutomationService:
             ops = list(params["ops"]) if "ops" in params else self._build_single_annotate_ops(shape, params, lbox, xy_point)
             self.watcher.begin_run()
             try:
+                j_raw = params.get("jitter_px")
                 return self.executor.annotate_batch(
-                    ops=ops,
-                    anchor_box=anchor_box,
-                    win=snap.window if snap else cur_win,
+                    ops=ops, anchor_box=anchor_box, win=snap.window if snap else cur_win,
                     img_size=snap.img_size if snap else None,
                     coord_space=str(params.get("coord_space") or "screen_logical"),
                     speed=str(params.get("speed") or "fast"),
-                    jitter_px=float(params.get("jitter_px") if params.get("jitter_px") is not None else 0.6),
+                    jitter_px=float(j_raw if j_raw is not None else 0.6),
                     board=str(params.get("board") or "transparent"),
                     abort_event=self.watcher.abort_event,
                 )
