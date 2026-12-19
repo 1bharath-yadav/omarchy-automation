@@ -62,7 +62,13 @@ omarchy-automation act press --key "Ctrl+Shift+C"
 omarchy-automation annotate box --target 14
 omarchy-automation annotate arrow --target 14
 omarchy-automation annotate text --target 14 --text "Click here"
+omarchy-automation annotate path --d "M 0 0 C 40 0 60 60 100 60" --target 14
+omarchy-automation annotate paste --image /tmp/chart.png --cell D4
+omarchy-automation annotate run --stdin <<'EOF'
+{"coord_space":"norm","anchor":"cell:C3","ops":[{"op":"style","color":"yellow"},{"op":"poly","center":[0.5,0.5],"radius":0.35,"sides":6},{"op":"text","xy":[0.5,0.9],"text":"Label"}]}
+EOF
 omarchy-automation annotate clear
+omarchy-automation annotate hide
 ```
 
 ## Grounding & Safety Rules

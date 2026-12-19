@@ -1,0 +1,196 @@
+"""Wayscriber keybindings, palette labels, config loader, and Wayland clipboard guard."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import tomllib
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+TOOL_DEFAULT_CHORDS: dict[str, str] = {
+    "pen": "f",
+    "shape_pen": "s",
+    "marker": "h",
+    "laser": "l",
+    "eraser": "d",
+    "select": "v",
+    "text": "t",
+    "sticky": "n",
+}
+
+TOOL_CONFIG_KEYS: dict[str, str] = {
+    "pen": "select_pen_tool",
+    "shape_pen": "select_live_shape_tool",
+    "marker": "select_marker_tool",
+    "laser": "select_laser_tool",
+    "eraser": "select_eraser_tool",
+    "select": "select_selection_tool",
+    "text": "enter_text_mode",
+    "sticky": "enter_sticky_note_mode",
+    "spotlight": "select_spotlight_tool",
+    "blur": "select_blur_tool",
+    "step_marker": "select_step_marker_tool",
+    "arrow_style": "cycle_arrow_style",
+    "blur_style": "cycle_blur_style",
+    "reset_step_markers": "reset_step_markers",
+    "reset_arrow_labels": "reset_arrow_labels",
+    "font_picker": "open_font_picker",
+    "clear": "clear_canvas",
+    "paste": "paste_selection",
+}
+
+PALETTE_LABELS: dict[str, str] = {
+    "spotlight": "Spotlight Tool",
+    "blur": "Blur Tool",
+    "step_marker": "Step Marker Tool",
+    "arrow_style": "Cycle Arrow Style",
+    "blur_style": "Cycle Blur Style",
+    "reset_step_markers": "Reset Step Markers",
+    "reset_arrow_labels": "Reset Arrow Labels",
+    "font_picker": "Font Picker",
+    "paste": "Paste",
+    "clear": "Clear Canvas",
+}
+
+COLOR_KEYS: dict[str, str] = {
+    "red": "r",
+    "r": "r",
+    "green": "g",
+    "g": "g",
+    "blue": "b",
+    "b": "b",
+    "yellow": "y",
+    "y": "y",
+    "orange": "o",
+    "o": "o",
+    "pink": "p",
+    "p": "p",
+    "white": "w",
+    "w": "w",
+    "black": "k",
+    "k": "k",
+}
+
+DRAG_MOD_CODES: dict[str, list[int]] = {
+    "box": [29],
+    "circle": [15],
+    "line": [42],
+    "arrow": [29, 42],
+}
+
+BOARD_CHORDS: dict[str, list[str]] = {
+    "transparent": ["wtype", "-M", "ctrl", "-M", "shift", "-k", "t", "-m", "shift", "-m", "ctrl"],
+    "whiteboard": ["wtype", "-M", "ctrl", "-k", "w", "-m", "ctrl"],
+    "blackboard": ["wtype", "-M", "ctrl", "-k", "b", "-m", "ctrl"],
+}
+
+VIEW_CHORDS: dict[str, list[str]] = {
+    "undo": ["wtype", "-M", "ctrl", "-k", "z", "-m", "ctrl"],
+    "redo": ["wtype", "-M", "ctrl", "-k", "y", "-m", "ctrl"],
+    "clear": ["wtype", "-k", "e"],
+    "freeze": ["wtype", "-M", "ctrl", "-M", "shift", "-k", "f", "-m", "shift", "-m", "ctrl"],
+    "zoom_in": ["wtype", "-M", "ctrl", "-M", "alt", "-k", "plus", "-m", "alt", "-m", "ctrl"],
+    "zoom_out": ["wtype", "-M", "ctrl", "-M", "alt", "-k", "minus", "-m", "alt", "-m", "ctrl"],
+    "zoom_reset": ["wtype", "-M", "ctrl", "-M", "alt", "-k", "0", "-m", "alt", "-m", "ctrl"],
+    "zoom_lock": ["wtype", "-M", "ctrl", "-M", "alt", "-k", "l", "-m", "alt", "-m", "ctrl"],
+    "page_prev": ["wtype", "-M", "ctrl", "-M", "alt", "-k", "Left", "-m", "alt", "-m", "ctrl"],
+    "page_next": ["wtype", "-M", "ctrl", "-M", "alt", "-k", "Right", "-m", "alt", "-m", "ctrl"],
+    "page_new": ["wtype", "-M", "ctrl", "-M", "alt", "-k", "n", "-m", "alt", "-m", "ctrl"],
+    "page_dup": ["wtype", "-M", "ctrl", "-M", "alt", "-k", "d", "-m", "alt", "-m", "ctrl"],
+    "page_delete": ["wtype", "-M", "ctrl", "-M", "alt", "-k", "Delete", "-m", "alt", "-m", "ctrl"],
+}
+
+_SKIP_MIME = {"TARGETS", "MULTIPLE", "TIMESTAMP", "SAVE_TARGETS", "DELETE"}
+_MIME_PRIORITY = ("image/png", "image/jpeg", "text/html", "text/uri-list", "text/plain;charset=utf-8", "text/plain", "UTF8_STRING")
+
+
+@dataclass(frozen=True)
+class ClipboardSnapshot:
+    empty: bool
+    mime: str = ""
+    data: bytes = b""
+
+
+def load_wayscriber_keybindings(config_path: Path | None = None) -> dict[str, list[str]]:
+    cfg_dir = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "wayscriber"
+    target = config_path or (cfg_dir / "config.toml")
+    if not target.is_file():
+        return {}
+    try:
+        raw = tomllib.loads(target.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return {}
+    out: dict[str, list[str]] = {}
+    kb = raw.get("keybindings")
+    if isinstance(kb, dict):
+        for k, v in kb.items():
+            if isinstance(v, list):
+                out[str(k)] = [str(x) for x in v if str(x)]
+            elif isinstance(v, dict):
+                for sk, sv in v.items():
+                    if isinstance(sv, list):
+                        out[str(sk)] = [str(x) for x in sv if str(x)]
+    return out
+
+
+def chord_to_wtype(chord: str) -> list[str]:
+    low_map = {"ctrl": "ctrl", "control": "ctrl", "shift": "shift", "alt": "alt", "super": "win", "meta": "win", "win": "win"}
+    key_map = {"enter": "Return", "return": "Return", "esc": "Escape", "escape": "Escape", "space": "space", "tab": "Tab", "+": "plus", "-": "minus", "=": "equal"}
+    if chord in ("+", "-", "="):
+        return ["wtype", "-k", key_map[chord]]
+    parts = [p.strip() for p in chord.split("+") if p.strip()]
+    if chord.endswith("++"):
+        parts.append("+")
+    mods: list[str] = []
+    keys: list[str] = []
+    for p in parts:
+        lp = p.lower()
+        if lp in low_map:
+            if low_map[lp] not in mods:
+                mods.append(low_map[lp])
+        else:
+            keys.append(key_map.get(lp, p if len(p) > 1 else lp))
+    if not keys:
+        raise ValueError(f"invalid chord {chord!r}")
+    argv = ["wtype"]
+    for m in mods:
+        argv.extend(["-M", m])
+    for k in keys:
+        argv.extend(["-k", k])
+    for m in reversed(mods):
+        argv.extend(["-m", m])
+    return argv
+
+
+def snapshot_clipboard(run_clip: Callable[..., subprocess.CompletedProcess[bytes]] | None = None) -> ClipboardSnapshot:
+    runner = run_clip or (lambda argv, **kw: subprocess.run(argv, capture_output=True, check=False, **kw))
+    try:
+        listed = runner(["wl-paste", "--list-types"], timeout=0.5)
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return ClipboardSnapshot(empty=True)
+    if listed.returncode != 0:
+        return ClipboardSnapshot(empty=True)
+    types = [t.strip() for t in listed.stdout.decode("utf-8", errors="ignore").splitlines() if t.strip() and t.strip() not in _SKIP_MIME]
+    if not types:
+        return ClipboardSnapshot(empty=True)
+    mime = next((m for m in _MIME_PRIORITY if m in types), types[0])
+    try:
+        val = runner(["wl-paste", "--no-newline", "--type", mime], timeout=0.5)
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return ClipboardSnapshot(empty=True)
+    if val.returncode != 0:
+        return ClipboardSnapshot(empty=True)
+    return ClipboardSnapshot(empty=False, mime=mime, data=bytes(val.stdout))
+
+
+def restore_clipboard(snap: ClipboardSnapshot, run_clip: Callable[..., subprocess.CompletedProcess[bytes]] | None = None) -> None:
+    runner = run_clip or (lambda argv, **kw: subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, **kw))
+    try:
+        if snap.empty or not snap.mime:
+            runner(["wl-copy", "--clear"], timeout=0.5)
+        else:
+            runner(["wl-copy", "--type", snap.mime], input=snap.data, timeout=0.5)
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return

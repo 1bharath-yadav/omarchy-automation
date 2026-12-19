@@ -9,6 +9,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from annotate_wayscriber import WayscriberController
 from compositor import WindowInfo
 
 MODIFIER_ALIASES = {
@@ -126,6 +127,15 @@ class InputExecutor:
         self._move_cursor = move_cursor
         self._on_synthetic_keys = on_synthetic_keys
         self._is_overlay_active = is_overlay_active
+        self._wayscriber = WayscriberController(
+            exec_cmd=self._exec,
+            move_abs=lambda x, y, env: self._move_abs(x, y, env),
+            click_btn=self._click_btn,
+            mark_synthetic=self._mark_synthetic,
+            env_fn=ydotool_env,
+            error_cls=InputExecutionError,
+            is_overlay_active=self._is_overlay_active,
+        )
 
     @staticmethod
     def _default_run(argv: list[str], env: dict[str, str] | None) -> subprocess.CompletedProcess[str]:
@@ -261,6 +271,31 @@ class InputExecutor:
 
         raise InputExecutionError("invalid_args", f"unknown action {action!r}")
 
+    def annotate_batch(
+        self,
+        *,
+        ops: list[dict[str, Any]],
+        anchor_box: tuple[int, int, int, int] = (0, 0, 1536, 864),
+        win: Any = None,
+        img_size: tuple[int, int] | None = None,
+        coord_space: str = "screen_logical",
+        speed: str = "fast",
+        jitter_px: float = 0.6,
+        board: str = "transparent",
+        abort_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        return self._wayscriber.run_batch(
+            ops=ops,
+            anchor_box=anchor_box,
+            win=win,
+            img_size=img_size,
+            coord_space=coord_space,
+            speed=speed,
+            jitter_px=jitter_px,
+            board=board,
+            abort_event=abort_event,
+        )
+
     def annotate_wayscriber(
         self,
         shape: str,
@@ -270,72 +305,21 @@ class InputExecutor:
         text: str | None = None,
         abort_event: threading.Event | None = None,
     ) -> dict[str, Any]:
-        """Drive wayscriber light-passthrough overlay with grounded coordinates."""
-        env = ydotool_env()
-        if self._aborted(abort_event):
-            return {"status": "aborted_by_user"}
-        if shape == "hide":
-            self._exec(["wayscriber", "--light-draw-off"], env)
-            if self._is_overlay_active is None or self._is_overlay_active():
-                self._exec(["wayscriber", "--daemon-toggle"], env)
-            return {"status": "ok", "shape": "hide"}
-
-        self._exec(["wayscriber", "--light-draw-on"], env)
-        time.sleep(0.08)
-        mod_codes: list[int] = []
-        button_held = False
-        try:
-            if shape == "clear":
-                self._exec(["wtype", "-k", "e"], env)
-                return {"status": "ok", "shape": "clear"}
-
-            if shape == "text":
-                if from_xy is None or not text:
-                    raise InputExecutionError("invalid_args", "annotate text requires target coordinates and --text")
-                self._exec(["wtype", "-k", "t"], env)
-                time.sleep(0.04)
-                self._move_abs(from_xy[0], from_xy[1], env)
-                time.sleep(0.015)
-                self._click_btn("0xC0", env)
-                time.sleep(0.04)
-                self._exec(["wtype", "--", text], env)
-                self._exec(["wtype", "-k", "Return"], env)
-                return {"status": "ok", "shape": "text"}
-
-            drag_mods = {"box": [29], "circle": [15], "line": [42], "arrow": [29, 42]}
-            if shape not in drag_mods or from_xy is None or to_xy is None:
+        """Drive wayscriber overlay for single-shape or control commands."""
+        op: dict[str, Any] = {"op": shape}
+        if shape == "text":
+            if from_xy is None or not text:
+                raise InputExecutionError("invalid_args", "annotate text requires target coordinates and --text")
+            op["xy"] = [from_xy[0], from_xy[1]]
+            op["text"] = text
+        elif shape in ("box", "circle", "line", "arrow"):
+            if from_xy is None or to_xy is None:
                 raise InputExecutionError("invalid_args", f"unsupported or incomplete annotate shape {shape!r}")
-            mod_codes = drag_mods[shape]
-            self._mark_synthetic([272, *mod_codes], 1.5)
-            self._exec(["ydotool", "key", *[f"{c}:1" for c in mod_codes]], env)
-            time.sleep(0.02)
-            self._move_abs(from_xy[0], from_xy[1], env)
-            time.sleep(0.015)
-            self._click_btn("0x40", env, ttl_sec=1.2)
-            button_held = True
-            for step in range(1, 7):
-                if self._aborted(abort_event):
-                    return {"status": "aborted_by_user"}
-                nx = round(from_xy[0] + (to_xy[0] - from_xy[0]) * (step / 6))
-                ny = round(from_xy[1] + (to_xy[1] - from_xy[1]) * (step / 6))
-                self._move_abs(nx, ny, env)
-                time.sleep(0.01)
-            self._click_btn("0x80", env)
-            button_held = False
+            op["from"] = [from_xy[0], from_xy[1]]
+            op["to"] = [to_xy[0], to_xy[1]]
+        elif shape not in ("clear", "hide"):
+            raise InputExecutionError("invalid_args", f"unsupported annotate shape {shape!r}")
+        res = self._wayscriber.run_batch(ops=[op], abort_event=abort_event)
+        if res.get("status") == "ok":
             return {"status": "ok", "shape": shape}
-        finally:
-            if button_held:
-                try:
-                    self._click_btn("0x80", env)
-                except InputExecutionError:
-                    pass
-            if mod_codes:
-                try:
-                    self._mark_synthetic(mod_codes, 0.45)
-                    self._exec(["ydotool", "key", *[f"{c}:0" for c in reversed(mod_codes)]], env)
-                except InputExecutionError:
-                    pass
-            try:
-                self._exec(["wayscriber", "--light-draw-off"], env)
-            except InputExecutionError:
-                pass
+        return res

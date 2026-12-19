@@ -25,4 +25,9 @@ omarchy-automation setup --check    # exits 0 if SKILL.md is in sync
 
 - Policy rules live in `~/.config/omarchy-automation/rules.toml` (`[gate] patterns`, `allow_apps`, `strict_exit`, `prompt_timeout_sec`).
 - Destructive prompts use the `archer.safety-prompt` Omarchy shell overlay (`omarchy shell safety-prompt`) with `omarchy menu select` and `zenity` fallbacks.
-- Press `Esc` twice within `400 ms` or move/type physically to abort an active `act` run, or invoke `omarchy-automation daemon abort`.
+- Press `Esc` twice within `400 ms` or move/type physically to abort an active `act`/`annotate` run, or invoke `omarchy-automation daemon abort`.
+
+## Wayscriber Annotations
+
+- `omarchy-automation annotate run --stdin` draws multi-stroke figures (SVG `<path>`, Beziers, arcs, polygons, polylines, text, sticky notes) using Minimum Jerk human-paced pointer trajectories in transparent click-through mode by default, and automatically cancels/undoes partial strokes (`Escape` + `Ctrl+Z`) if aborted.
+- `omarchy-automation annotate paste --image <path>` copies a rendered PNG/JPEG figure and pastes it via Wayscriber's Command Palette while restoring prior clipboard contents.

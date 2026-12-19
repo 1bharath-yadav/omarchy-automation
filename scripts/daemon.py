@@ -322,12 +322,51 @@ class AutomationService:
         lx2, ly2 = image_px_to_logical(bx2, by2, snap.window, snap.img_size)
         return (lx1, ly1, lx2, ly2)
 
+    def _default_screen_box(self) -> tuple[int, int, int, int]:
+        mons_fn = getattr(self.compositor, "monitors", None)
+        if callable(mons_fn):
+            mons = mons_fn()
+            if mons:
+                m = next((item for item in mons if item.focused), mons[0])
+                return (m.x, m.y, m.x + round(m.width / max(0.1, m.scale)), m.y + round(m.height / max(0.1, m.scale)))
+        return (0, 0, 1536, 864)
+
+    def _build_single_annotate_ops(self, shape: str, params: dict[str, Any], lbox: tuple[int, int, int, int] | None, xy_point: tuple[int, int] | None) -> list[dict[str, Any]]:
+        ops: list[dict[str, Any]] = []
+        if params.get("color"):
+            ops.append({"op": "style", "color": params["color"]})
+        if shape == "sticky":
+            pt = xy_point or ((lbox[0], max(0, lbox[1] - 28)) if lbox else None)
+            if pt is None:
+                raise InputExecutionError("invalid_args", "sticky requires --target, --cell, or --xy")
+            ops.append({"op": "sticky", "xy": [pt[0], pt[1]], "text": params.get("text")})
+        elif shape == "paste":
+            pt = xy_point or (((lbox[0] + lbox[2]) // 2, (lbox[1] + lbox[3]) // 2) if lbox else None)
+            op: dict[str, Any] = {"op": "paste", "image": params.get("image")}
+            if pt is not None:
+                op["xy"] = [pt[0], pt[1]]
+            ops.append(op)
+        elif shape == "style":
+            ops.append({"op": "style", **{k: params[k] for k in ("color", "thickness", "font_size", "preset") if k in params}})
+        elif shape == "board":
+            ops.append({"op": "board", "board": params.get("board", "transparent")})
+        elif shape in ("freeze", "undo", "redo"):
+            ops.append({"op": shape, **({"steps": params["steps"]} if "steps" in params else {})})
+        elif shape in ("path", "poly", "pen", "marker", "laser", "eraser"):
+            op = {"op": shape, **{k: v for k, v in params.items() if k in ("d", "fit_box", "smooth_iters", "points", "center", "sides", "radius", "coord_space", "speed")}}
+            if shape == "path" and lbox is not None and "fit_box" not in op and params.get("coord_space", "screen_logical") == "screen_logical":
+                op["fit_box"] = list(lbox)
+            ops.append(op)
+        else:
+            raise InputExecutionError("invalid_args", f"unsupported annotate shape {shape!r}")
+        return ops
+
     def _handle_annotate(self, params: dict[str, Any]) -> dict[str, Any]:
         if not self._act_lock.acquire(blocking=False):
             raise InputExecutionError("daemon_busy", "another act or annotate call is already running")
         try:
             shape = str(params.get("shape") or "")
-            if shape in ("clear", "hide"):
+            if shape in ("clear", "hide") and "ops" not in params:
                 self.watcher.begin_run()
                 try:
                     return self.executor.annotate_wayscriber(shape, abort_event=self.watcher.abort_event)
@@ -337,6 +376,7 @@ class AutomationService:
             fid = params.get("frame_id") or self._last_frame_id
             snap = self._frames.get(str(fid)) if fid else None
             win_addr = params.get("window") or (snap.window.address if snap else None)
+            cur_win = snap.window if snap else None
             if win_addr:
                 cur_win = verify_window_bounds(self.compositor.list_windows(), str(win_addr), None)
                 self._ensure_visible_focus(cur_win)
@@ -344,28 +384,42 @@ class AutomationService:
             from_xy, _ = self._resolve_spec(snap=snap, spec=params.get("from"))
             to_xy, _ = self._resolve_spec(snap=snap, spec=params.get("to"))
             xy_point, _ = self._resolve_spec(snap=snap, xy=params.get("xy"))
-            lbox = self._resolve_box_logical(snap=snap, target=params.get("target"), cell=params.get("cell"))
+            anchor_spec = params.get("anchor")
+            anchor_target = int(anchor_spec[3:]) if isinstance(anchor_spec, str) and anchor_spec.startswith("id:") else params.get("target")
+            anchor_cell = anchor_spec[5:] if isinstance(anchor_spec, str) and anchor_spec.startswith("cell:") else params.get("cell")
+            lbox = self._resolve_box_logical(snap=snap, target=anchor_target, cell=anchor_cell)
 
-            if shape in ("box", "circle", "line") and from_xy is None and lbox is not None:
-                pad = 6 if shape != "line" else 0
-                from_xy = (max(0, lbox[0] - pad), max(0, lbox[1] - pad))
-                to_xy = (lbox[2] + pad, lbox[3] + pad)
-            elif shape == "arrow" and (from_xy is None or to_xy is None) and lbox is not None:
-                to_xy = to_xy or (lbox[0], lbox[1])
-                from_xy = from_xy or (max(0, to_xy[0] - 70), max(0, to_xy[1] - 45))
-            elif shape == "text" and from_xy is None:
-                if xy_point is not None:
-                    from_xy = xy_point
-                elif lbox is not None:
-                    from_xy = (lbox[0], max(0, lbox[1] - 28))
+            if shape in ("box", "circle", "line", "arrow", "text") and "ops" not in params:
+                if shape in ("box", "circle", "line") and from_xy is None and lbox is not None:
+                    pad = 6 if shape != "line" else 0
+                    from_xy = (max(0, lbox[0] - pad), max(0, lbox[1] - pad))
+                    to_xy = (lbox[2] + pad, lbox[3] + pad)
+                elif shape == "arrow" and (from_xy is None or to_xy is None) and lbox is not None:
+                    to_xy = to_xy or (lbox[0], lbox[1])
+                    from_xy = from_xy or (max(0, to_xy[0] - 70), max(0, to_xy[1] - 45))
+                elif shape == "text" and from_xy is None:
+                    from_xy = xy_point or ((lbox[0], max(0, lbox[1] - 28)) if lbox is not None else None)
+                self.watcher.begin_run(expected_cursor=from_xy)
+                try:
+                    return self.executor.annotate_wayscriber(
+                        shape, from_xy=from_xy, to_xy=to_xy, text=params.get("text"), abort_event=self.watcher.abort_event
+                    )
+                finally:
+                    self.watcher.end_run()
 
-            self.watcher.begin_run(expected_cursor=from_xy)
+            anchor_box = lbox or ((cur_win.x, cur_win.y, cur_win.x + cur_win.w, cur_win.y + cur_win.h) if cur_win else self._default_screen_box())
+            ops = list(params["ops"]) if "ops" in params else self._build_single_annotate_ops(shape, params, lbox, xy_point)
+            self.watcher.begin_run()
             try:
-                return self.executor.annotate_wayscriber(
-                    shape,
-                    from_xy=from_xy,
-                    to_xy=to_xy,
-                    text=params.get("text"),
+                return self.executor.annotate_batch(
+                    ops=ops,
+                    anchor_box=anchor_box,
+                    win=snap.window if snap else cur_win,
+                    img_size=snap.img_size if snap else None,
+                    coord_space=str(params.get("coord_space") or "screen_logical"),
+                    speed=str(params.get("speed") or "fast"),
+                    jitter_px=float(params.get("jitter_px") if params.get("jitter_px") is not None else 0.6),
+                    board=str(params.get("board") or "transparent"),
                     abort_event=self.watcher.abort_event,
                 )
             finally:

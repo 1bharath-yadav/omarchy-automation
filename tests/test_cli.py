@@ -102,6 +102,22 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(cli.main(["annotate", "arrow", "--target", "1"]), 0)
             rpc.assert_called_once_with("annotate", {"shape": "arrow", "window": None, "frame_id": None, "target": 1}, timeout=30.0)
 
+        with patch.object(cli, "rpc_call", return_value={"status": "ok", "ops_executed": 1}) as rpc:
+            out = io.StringIO()
+            with (
+                patch.object(sys, "stdin", io.StringIO('{"ops": [{"op": "path", "d": "M 0 0 L 10 10"}]}')),
+                contextlib.redirect_stdout(out),
+            ):
+                self.assertEqual(cli.main(["annotate", "run", "--stdin", "--speed", "normal"]), 0)
+            self.assertEqual(rpc.call_args.args[0], "annotate")
+            self.assertEqual(rpc.call_args.args[1]["speed"], "normal")
+            self.assertEqual(rpc.call_args.kwargs["timeout"], 120.0)
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cli.main(["annotate", "paste", "--image", "/nonexistent/missing.png"]), 2)
+        self.assertIn("usage_error", out.getvalue())
+
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.assertEqual(cli.main(["safety", "rules", "--json"]), 0)

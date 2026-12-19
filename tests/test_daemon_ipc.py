@@ -82,6 +82,7 @@ def test_daemon_socket_roundtrip_observe_act_cancel_and_omaviz_events(tmp_path: 
     executed: list[tuple[str, tuple[int, int] | None]] = []
 
     annotated: list[tuple[str, tuple[int, int] | None, tuple[int, int] | None, str | None]] = []
+    batches: list[dict] = []
 
     class FakeExec:
         def execute(self, action, **kwargs):
@@ -91,6 +92,10 @@ def test_daemon_socket_roundtrip_observe_act_cancel_and_omaviz_events(tmp_path: 
         def annotate_wayscriber(self, shape, **kwargs):
             annotated.append((shape, kwargs.get("from_xy"), kwargs.get("to_xy"), kwargs.get("text")))
             return {"status": "ok", "shape": shape}
+
+        def annotate_batch(self, **kwargs):
+            batches.append(kwargs)
+            return {"status": "ok", "ops_executed": len(kwargs.get("ops") or []), "committed_undos": 1, "board": kwargs.get("board", "transparent")}
 
     comp = FakeCompositor(img, focused=False)
     svc = AutomationService(
@@ -120,6 +125,12 @@ def test_daemon_socket_roundtrip_observe_act_cancel_and_omaviz_events(tmp_path: 
         assert ann_resp["ok"] is True
         assert annotated[0][0] == "box"
         assert annotated[0][1] is not None and annotated[0][2] is not None
+
+        batch_resp = _rpc_call(daemon_sock, "annotate", {"shape": "run", "frame_id": frame_id, "anchor": "id:2", "coord_space": "norm", "ops": [{"op": "path", "d": "M 0 0 L 1 1"}]})
+        assert batch_resp["ok"] is True
+        assert batch_resp["result"]["status"] == "ok"
+        assert batches[0]["anchor_box"] == (340, 180, 420, 212)
+        assert batches[0]["coord_space"] == "norm"
 
         # Element 1 is "Send" -> gated and cancelled by fake confirm_fn
         cancel_resp = _rpc_call(daemon_sock, "act", {"action": "click", "target": 1, "frame_id": frame_id})
