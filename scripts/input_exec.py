@@ -9,6 +9,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from annotate_geom import sample_minimum_jerk
 from annotate_wayscriber import WayscriberController
 from compositor import WindowInfo
 from wayscriber_keymap import restore_clipboard, snapshot_clipboard
@@ -170,6 +171,7 @@ class InputExecutor:
         clipboard_runner: Callable[..., subprocess.CompletedProcess[bytes]] | None = None,
         on_cursor_move: Callable[[tuple[int, int]], None] | None = None,
         move_cursor: Callable[[int, int], None] | None = None,
+        cursor_fn: Callable[[], tuple[int, int]] | None = None,
         on_synthetic_keys: Callable[[list[int], float], None] | None = None,
         is_overlay_active: Callable[[], bool] | None = None,
     ) -> None:
@@ -177,6 +179,8 @@ class InputExecutor:
         self._clipboard_runner = clipboard_runner
         self._on_cursor_move = on_cursor_move
         self._move_cursor = move_cursor
+        self._cursor_fn = cursor_fn
+        self._last_xy: tuple[int, int] | None = None
         self._on_synthetic_keys = on_synthetic_keys
         self._is_overlay_active = is_overlay_active
         self._wayscriber = WayscriberController(
@@ -233,8 +237,38 @@ class InputExecutor:
             self._move_cursor(x, y)
         else:
             self._exec(["ydotool", "mousemove", "--absolute", "--", str(x), str(y)], env)
+        self._last_xy = (x, y)
         if self._on_cursor_move:
             self._on_cursor_move((x, y))
+
+    def _travel_to(
+        self,
+        tx: int,
+        ty: int,
+        env: dict[str, str],
+        *,
+        speed: str = "fast",
+        abort_event: threading.Event | None = None,
+        interrupt_event: threading.Event | None = None,
+    ) -> str | None:
+        if speed == "fast":
+            self._move_abs(tx, ty, env)
+            return None
+        start = self._cursor_fn() if self._cursor_fn is not None else self._last_xy
+        if start is None or abs(tx - start[0]) + abs(ty - start[1]) < 8:
+            self._move_abs(tx, ty, env)
+            return None
+        geom_speed, hz, jitter = ("normal", 90, 0.5) if speed == "balanced" else ("slow", 90, 0.8)
+        pts = sample_minimum_jerk([start, (tx, ty)], speed=geom_speed, hz=hz, jitter_px=jitter)
+        for pt in pts:
+            if stop := self._stop_status(abort_event, interrupt_event):
+                return stop
+            if pt.dt > 0:
+                time.sleep(min(0.05, pt.dt))
+            self._move_abs(pt.x, pt.y, env)
+        if (tx, ty) != self._last_xy:
+            self._move_abs(tx, ty, env)
+        return None
 
     def _mark_synthetic(self, codes: list[int], ttl_sec: float = 0.45) -> None:
         if self._on_synthetic_keys is not None:
@@ -268,9 +302,12 @@ class InputExecutor:
         text: str | None = None,
         key: str | None = None,
         raw: bool = False,
+        speed: str = "fast",
         abort_event: threading.Event | None = None,
         interrupt_event: threading.Event | None = None,
     ) -> dict[str, Any]:
+        if speed not in ("fast", "balanced", "deliberate"):
+            raise InputExecutionError("invalid_args", f"unsupported speed {speed!r}; expected fast|balanced|deliberate")
         env = ydotool_env()
         if stop := self._stop_status(abort_event, interrupt_event):
             return {"status": stop}
@@ -278,7 +315,8 @@ class InputExecutor:
         if action in ("click", "dblclick"):
             if target_xy is None:
                 raise InputExecutionError("invalid_args", f"{action} requires target coordinates")
-            self._move_abs(target_xy[0], target_xy[1], env)
+            if stop := self._travel_to(target_xy[0], target_xy[1], env, speed=speed, abort_event=abort_event, interrupt_event=interrupt_event):
+                return {"status": stop}
             time.sleep(0.015)
             if stop := self._stop_status(abort_event, interrupt_event):
                 return {"status": stop}
@@ -288,21 +326,32 @@ class InputExecutor:
         if action == "drag":
             if from_xy is None or to_xy is None:
                 raise InputExecutionError("invalid_args", "drag requires from_xy and to_xy")
-            self._move_abs(from_xy[0], from_xy[1], env)
+            if stop := self._travel_to(from_xy[0], from_xy[1], env, speed=speed, abort_event=abort_event, interrupt_event=interrupt_event):
+                return {"status": stop}
             if stop := self._stop_status(abort_event, interrupt_event):
                 return {"status": stop}
             button_held = False
             try:
-                self._click_btn("0x40", env, ttl_sec=1.2)
+                self._click_btn("0x40", env, ttl_sec=2.0)
                 button_held = True
-                segments = 8
-                for step in range(1, segments + 1):
-                    if stop := self._stop_status(abort_event, interrupt_event):
-                        return {"status": stop}
-                    nx = round(from_xy[0] + (to_xy[0] - from_xy[0]) * (step / segments))
-                    ny = round(from_xy[1] + (to_xy[1] - from_xy[1]) * (step / segments))
-                    self._move_abs(nx, ny, env)
-                    time.sleep(0.01)
+                if speed == "fast":
+                    segments = 8
+                    for step in range(1, segments + 1):
+                        if stop := self._stop_status(abort_event, interrupt_event):
+                            return {"status": stop}
+                        nx = round(from_xy[0] + (to_xy[0] - from_xy[0]) * (step / segments))
+                        ny = round(from_xy[1] + (to_xy[1] - from_xy[1]) * (step / segments))
+                        self._move_abs(nx, ny, env)
+                        time.sleep(0.01)
+                else:
+                    geom_speed, hz = ("normal", 130) if speed == "balanced" else ("slow", 160)
+                    for pt in sample_minimum_jerk([from_xy, to_xy], speed=geom_speed, hz=hz, jitter_px=0.5)[1:]:
+                        if stop := self._stop_status(abort_event, interrupt_event):
+                            return {"status": stop}
+                        if pt.dt > 0:
+                            time.sleep(min(0.05, pt.dt))
+                        self._move_abs(pt.x, pt.y, env)
+                    self._move_abs(to_xy[0], to_xy[1], env)
                 self._click_btn("0x80", env)
                 button_held = False
                 return {"status": "ok"}
@@ -314,8 +363,10 @@ class InputExecutor:
                         pass
 
         if action == "scroll":
-            if target_xy is not None:
-                self._move_abs(target_xy[0], target_xy[1], env)
+            if target_xy is not None and (
+                stop := self._travel_to(target_xy[0], target_xy[1], env, speed=speed, abort_event=abort_event, interrupt_event=interrupt_event)
+            ):
+                return {"status": stop}
             if stop := self._stop_status(abort_event, interrupt_event):
                 return {"status": stop}
             deltas = {"up": (0, steps), "down": (0, -steps), "left": (-steps, 0), "right": (steps, 0)}
@@ -329,7 +380,8 @@ class InputExecutor:
             if text is None:
                 raise InputExecutionError("invalid_args", f"{action} requires text")
             if target_xy is not None:
-                self._move_abs(target_xy[0], target_xy[1], env)
+                if stop := self._travel_to(target_xy[0], target_xy[1], env, speed=speed, abort_event=abort_event, interrupt_event=interrupt_event):
+                    return {"status": stop}
                 if stop := self._stop_status(abort_event, interrupt_event):
                     return {"status": stop}
                 self._click_btn("0xC0", env)
@@ -345,7 +397,8 @@ class InputExecutor:
             if not key:
                 raise InputExecutionError("invalid_args", "press requires key")
             if target_xy is not None:
-                self._move_abs(target_xy[0], target_xy[1], env)
+                if stop := self._travel_to(target_xy[0], target_xy[1], env, speed=speed, abort_event=abort_event, interrupt_event=interrupt_event):
+                    return {"status": stop}
                 if stop := self._stop_status(abort_event, interrupt_event):
                     return {"status": stop}
                 self._click_btn("0xC0", env)

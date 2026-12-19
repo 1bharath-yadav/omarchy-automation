@@ -150,7 +150,7 @@ class CliTests(unittest.TestCase):
             self.assertTrue(rpc.call_args.args[1]["expect_change"])
             self.assertIn("frame_id: f2", out.getvalue())
 
-        with patch.object(cli, "rpc_call", return_value={"frame_id": "f3", "count": 1, "total": 5, "changed_tiles": 3, "cache_hit": False, "timed_out": False, "elements": [{"id": 4, "kind": "clickable_text", "label": "Chart", "cell": "C3", "neighbor": ""}]}) as rpc:
+        with patch.object(cli, "rpc_call", return_value={"frame_id": "f3", "count": 1, "total": 5, "changed_tiles": 3, "cache_hit": False, "timed_out": False, "steering_note": "use col C", "crop_count": 1, "elements": [{"id": 4, "kind": "clickable_text", "label": "Chart", "cell": "C3", "neighbor": ""}]}) as rpc:
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 self.assertEqual(cli.main(["observe", "--find", "Chart", "--region", "C2:D4", "--wait-change", "--timeout-ms", "500"]), 0)
@@ -159,6 +159,24 @@ class CliTests(unittest.TestCase):
             self.assertTrue(rpc.call_args.args[1]["wait_change"])
             self.assertEqual(rpc.call_args.args[1]["timeout_ms"], 500)
             self.assertIn("timed_out: false", out.getvalue())
+            self.assertIn("steering_note: use col C", out.getvalue())
+
+        with patch.object(cli, "rpc_call", return_value={"status": "ok", "window": "0x1"}) as rpc:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cli.main(["act", "click", "--target", "2", "--speed", "balanced"]), 0)
+            self.assertEqual(rpc.call_args.args[1]["speed"], "balanced")
+
+        with patch.object(cli, "rpc_call", return_value={"steered": True, "interrupted": True, "text": "fix B2", "seq": 1, "ttl_sec": 30.0}) as rpc:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cli.main(["daemon", "steer", "--text", "fix B2"]), 0)
+            rpc.assert_called_once_with("steer", {"text": "fix B2", "interrupt": True}, timeout=1.5)
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cli.main(["safety", "rules", "--json"]), 0)
+        self.assertIn("action_speed", json.loads(out.getvalue()))
 
         from setup_integrations import render_skill_md
         skill = render_skill_md()

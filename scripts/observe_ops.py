@@ -156,4 +156,6 @@ def build_observe_response(win: Any, frame_id: str, parsed: ParseResult, params:
         out["ascii_map"] = parsed.ascii_map
     if parsed.crop_path is not None:
         out["crop_path"] = parsed.crop_path
+    if parsed.crop_count > 0:
+        out["crop_count"] = parsed.crop_count
     return out

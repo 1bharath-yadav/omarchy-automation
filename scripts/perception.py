@@ -10,6 +10,7 @@ from typing import Any, Protocol
 
 import numpy as np
 import xxhash
+from dirty_crops import extract_padded_dirty_crops, merge_crop_detections
 from grounding_layout import (
     DetectedElement,
     cell_bounds,
@@ -254,6 +255,7 @@ class ParseResult:
     cache_hit: bool
     ascii_map: str | None = None
     crop_path: str | None = None
+    crop_count: int = 0
 
 
 class PerceptionEngine:
@@ -274,6 +276,7 @@ class PerceptionEngine:
         self._lock = threading.RLock()
         self._prev_hashes: dict[str, list[str]] = {}
         self._prev_elements: dict[str, list[DetectedElement]] = {}
+        self._prev_rgb: dict[str, np.ndarray] = {}
 
     def _get_ocr(self) -> OcrBackend:
         with self._lock:
@@ -292,6 +295,34 @@ class PerceptionEngine:
             self._ocr = None
             self._detector = None
 
+    def _detect_full_frame(self, pil_img: Image.Image, app_class: str) -> list[DetectedElement]:
+        ocr_items = self._get_ocr().detect(pil_img)
+        icon_boxes = self._get_detector().detect(pil_img)
+        elements = merge_ocr_and_icons(ocr_items, icon_boxes)
+        for el in elements:
+            if el.kind == "icon":
+                el.dhash = compute_dhash(pil_img, el.box)
+                cached_label = self._icon_cache.lookup(el.dhash, app_class)
+                if cached_label:
+                    el.label = cached_label
+        enrich_neighbors(elements)
+        return sort_reading_order(elements, *pil_img.size)
+
+    def _refresh_cache_lru(
+        self, window_key: str, hashes: list[str], elements: list[DetectedElement], curr_rgb: np.ndarray
+    ) -> None:
+        self._prev_hashes.pop(window_key, None)
+        self._prev_elements.pop(window_key, None)
+        self._prev_rgb.pop(window_key, None)
+        self._prev_hashes[window_key] = hashes
+        self._prev_elements[window_key] = elements
+        self._prev_rgb[window_key] = curr_rgb
+        while len(self._prev_elements) > self._max_windows:
+            oldest = next(iter(self._prev_elements))
+            self._prev_elements.pop(oldest, None)
+            self._prev_hashes.pop(oldest, None)
+            self._prev_rgb.pop(oldest, None)
+
     def parse(
         self,
         image: Any,
@@ -303,34 +334,47 @@ class PerceptionEngine:
         crops_dir: Path | None = None,
     ) -> ParseResult:
         pil_img = image if isinstance(image, Image.Image) else Image.fromarray(image, mode="RGB")
+        curr_rgb = np.ascontiguousarray(image if isinstance(image, np.ndarray) else np.asarray(pil_img.convert("RGB")))
         with self._lock:
-            hashes = tile_hashes(image)
+            hashes = tile_hashes(curr_rgb)
             dirty = dirty_tiles(self._prev_hashes.get(window_key), hashes)
+            crop_count = 0
             if not dirty and window_key in self._prev_elements:
                 elements = self._prev_elements.pop(window_key)
                 self._prev_elements[window_key] = elements
                 self._prev_hashes[window_key] = self._prev_hashes.pop(window_key)
+                if window_key in self._prev_rgb:
+                    self._prev_rgb[window_key] = self._prev_rgb.pop(window_key)
                 cache_hit = True
             else:
-                ocr_items = self._get_ocr().detect(pil_img)
-                icon_boxes = self._get_detector().detect(pil_img)
-                elements = merge_ocr_and_icons(ocr_items, icon_boxes)
-                for el in elements:
-                    if el.kind == "icon":
-                        el.dhash = compute_dhash(pil_img, el.box)
-                        cached_label = self._icon_cache.lookup(el.dhash, app_class)
-                        if cached_label:
-                            el.label = cached_label
-                enrich_neighbors(elements)
-                elements = sort_reading_order(elements, *pil_img.size)
-                self._prev_hashes.pop(window_key, None)
-                self._prev_elements.pop(window_key, None)
-                self._prev_hashes[window_key] = hashes
-                self._prev_elements[window_key] = elements
-                while len(self._prev_elements) > self._max_windows:
-                    oldest = next(iter(self._prev_elements))
-                    self._prev_elements.pop(oldest, None)
-                    self._prev_hashes.pop(oldest, None)
+                prev_rgb = self._prev_rgb.get(window_key)
+                cached_els = self._prev_elements.get(window_key)
+                max_dirty_tiles = max(1, int(0.35 * len(hashes)))
+                crops = (
+                    extract_padded_dirty_crops(prev_rgb, curr_rgb)
+                    if prev_rgb is not None and cached_els is not None and 0 < len(dirty) <= max_dirty_tiles
+                    else None
+                )
+                if crops:
+                    crop_results = []
+                    ocr = self._get_ocr()
+                    detector = self._get_detector()
+                    for crop_box in crops:
+                        sub_img = pil_img.crop(crop_box)
+                        crop_results.append((crop_box, ocr.detect(sub_img), detector.detect(sub_img)))
+                    elements = merge_crop_detections(cached_els or [], crop_results, pil_img.size)
+                    for el in elements:
+                        if el.kind == "icon" and not el.dhash:
+                            el.dhash = compute_dhash(pil_img, el.box)
+                            cached_label = self._icon_cache.lookup(el.dhash, app_class)
+                            if cached_label:
+                                el.label = cached_label
+                    enrich_neighbors(elements)
+                    elements = sort_reading_order(elements, *pil_img.size)
+                    crop_count = len(crops)
+                else:
+                    elements = self._detect_full_frame(pil_img, app_class)
+                self._refresh_cache_lru(window_key, hashes, elements, curr_rgb)
                 cache_hit = False
 
             ascii_map = render_ascii_map(elements, *pil_img.size) if include_ascii else None
@@ -345,6 +389,7 @@ class PerceptionEngine:
                 cache_hit=cache_hit,
                 ascii_map=ascii_map,
                 crop_path=crop_path,
+                crop_count=crop_count,
             )
 
     @staticmethod

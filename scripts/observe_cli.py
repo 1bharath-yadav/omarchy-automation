@@ -85,8 +85,8 @@ def handle_observe(
         "cache_hit": res.get("cache_hit", False),
         "elements": [{f: el.get(f) for f in fields if f in el} for el in elems],
     }
-    for extra in ("timed_out", "matched", "ascii_map", "crop_path"):
-        if extra in res:
+    for extra in ("timed_out", "matched", "ascii_map", "crop_path", "crop_count", "steering_note"):
+        if res.get(extra) or (extra in res and extra in ("timed_out", "matched", "ascii_map", "crop_path")):
             payload[extra] = res[extra]
     helps = []
     if res.get("total", len(elems)) > len(elems):

@@ -200,3 +200,69 @@ def test_ppm_decode_and_until_stable_ignores_blink_tile(tmp_path: Path):
     assert timed_out is False
     assert parsed.elements[0].label == "Prompt"
     cache.close()
+
+
+def test_dirty_crops_extraction_and_full_frame_fallback():
+    from dirty_crops import extract_padded_dirty_crops
+
+    base = np.full((720, 1280, 3), 24, dtype=np.uint8)
+    assert extract_padded_dirty_crops(base, base.copy()) == []
+
+    small_change = base.copy()
+    small_change[340:370, 700:820] = (230, 230, 230)
+    crops = extract_padded_dirty_crops(base, small_change)
+    assert crops is not None and len(crops) == 1
+    x1, y1, x2, y2 = crops[0]
+    assert x1 <= 700 - 64 and y1 <= 340 - 32
+    assert x2 >= 820 + 64 and y2 >= 370 + 32
+
+    huge_change = base.copy()
+    huge_change[40:680, 80:1200] = (200, 200, 200)
+    assert extract_padded_dirty_crops(base, huge_change) is None
+
+
+def test_perception_engine_cropped_inference_and_core_border_filtering(tmp_path: Path):
+    base = _synthetic_ui(1280, 720)
+    updated = base.copy()
+    ImageDraw.Draw(updated).rectangle([700, 340, 820, 372], fill=(210, 210, 210))
+
+    class CropAwareOcr:
+        def __init__(self) -> None:
+            self.sizes: list[tuple[int, int]] = []
+
+        def detect(self, image: Image.Image):
+            self.sizes.append(image.size)
+            if image.size == (1280, 720):
+                return [
+                    ((40, 20, 120, 52), "Save", 0.99),
+                    ((700, 340, 820, 372), "OldLabel", 0.95),
+                ]
+            # Inside localized crop: return an inner detection + a sliced 12px border fragment that must drop
+            w, h = image.size
+            return [
+                ((64, 32, min(w - 20, 184), min(h - 20, 64)), "NewLabel", 0.98),
+                ((1, 20, 10, 40), "BorderClip", 0.80),
+            ]
+
+    ocr = CropAwareOcr()
+    det = FakeDetector([])
+    cache = IconCache(tmp_path / "icons.db")
+    eng = PerceptionEngine(ocr=ocr, detector=det, icon_cache=cache)
+
+    first = eng.parse(base, window_key="w1")
+    assert first.crop_count == 0
+    assert sorted(el.label for el in first.elements) == ["OldLabel", "Save"]
+
+    second = eng.parse(updated, window_key="w1")
+    assert second.cache_hit is False
+    assert second.crop_count == 1
+    assert ocr.sizes[1] != (1280, 720)
+    labels = sorted(el.label for el in second.elements)
+    assert labels == ["NewLabel", "Save"]
+
+    # Full-screen repaint (>50% area) falls back cleanly to full-frame inference
+    full_repaint = Image.new("RGB", (1280, 720), (240, 240, 240))
+    third = eng.parse(full_repaint, window_key="w1")
+    assert third.crop_count == 0
+    assert ocr.sizes[2] == (1280, 720)
+    cache.close()

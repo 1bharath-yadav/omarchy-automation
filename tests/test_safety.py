@@ -19,16 +19,24 @@ from safety import (
 def test_rules_toml_loading_and_pattern_matching(tmp_path: Path):
     cfg = tmp_path / "rules.toml"
     cfg.write_text(
-        '[gate]\npatterns = ["delete", "send", "nuke"]\nallow_apps = ["safe_app"]\nstrict_exit = true\nprompt_timeout_sec = 12\n',
+        '[gate]\npatterns = ["delete", "send", "nuke"]\nallow_apps = ["safe_app"]\nstrict_exit = true\nprompt_timeout_sec = 12\n\n[execution]\naction_speed = "balanced"\n',
         encoding="utf-8",
     )
     policy = load_policy(cfg)
     assert policy.strict_exit is True
     assert policy.prompt_timeout_sec == 12
+    assert policy.action_speed == "balanced"
     assert match_destructive_pattern(policy, app="thunderbird", label="Send Now") == "send"
     assert match_destructive_pattern(policy, app="kitty", neighbor='left of "Delete"') == "delete"
     assert match_destructive_pattern(policy, app="safe_app", label="Delete All") is None
     assert match_destructive_pattern(SafetyPolicy(), app="kitty", label="Settings") is None
+
+    import pytest
+
+    bad_cfg = tmp_path / "bad_rules.toml"
+    bad_cfg.write_text('[execution]\naction_speed = "ludicrous"\n', encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_policy(bad_cfg)
 
 
 def test_confirm_desktop_action_uses_shell_plugin_and_fallbacks(tmp_path: Path):

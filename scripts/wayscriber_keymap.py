@@ -232,3 +232,107 @@ def build_single_annotate_ops(
     else:
         raise error_cls("invalid_args", f"unsupported annotate shape {shape!r}")
     return ops
+
+
+def _resolve_box_logical(
+    service: Any,
+    *,
+    snap: Any,
+    target: int | None = None,
+    cell: str | None = None,
+    image_px_to_logical: Any,
+    cell_bounds: Any,
+    error_cls: type[Exception],
+) -> tuple[int, int, int, int] | None:
+    if target is None and cell is None:
+        return None
+    if snap is None:
+        raise error_cls("unknown_target", "no observe frame available; run observe first")
+    if target is not None:
+        el = next((item for item in snap.elements if item.id == int(target)), None)
+        if el is None:
+            raise error_cls("unknown_target", f"target {target} not found in frame {snap.frame_id}")
+        bx1, by1, bx2, by2 = el.box
+    else:
+        bx1, by1, bx2, by2 = cell_bounds(str(cell), *snap.img_size)
+    return (
+        *image_px_to_logical(bx1, by1, snap.window, snap.img_size),
+        *image_px_to_logical(bx2, by2, snap.window, snap.img_size),
+    )
+
+
+def _default_screen_box(compositor: Any) -> tuple[int, int, int, int]:
+    mons_fn = getattr(compositor, "monitors", None)
+    if callable(mons_fn):
+        mons = mons_fn()
+        if mons:
+            m = next((item for item in mons if item.focused), mons[0])
+            return (m.x, m.y, m.x + round(m.width / max(0.1, m.scale)), m.y + round(m.height / max(0.1, m.scale)))
+    return (0, 0, 1536, 864)
+
+
+def execute_annotate_rpc(
+    service: Any,
+    params: dict[str, Any],
+    *,
+    verify_window_bounds: Any,
+    image_px_to_logical: Any,
+    cell_bounds: Any,
+    error_cls: type[Exception],
+) -> dict[str, Any]:
+    shape = str(params.get("shape") or "")
+    if shape in ("clear", "hide") and "ops" not in params:
+        service.watcher.begin_run()
+        try:
+            return service.apply_strict(service.executor.annotate_wayscriber(shape, abort_event=service.watcher.abort_event))
+        finally:
+            service.watcher.end_run()
+
+    fid = params.get("frame_id") or service._last_frame_id
+    snap = service._frames.get(str(fid)) if fid else None
+    win_addr = params.get("window") or (snap.window.address if snap else None)
+    cur_win = snap.window if snap else None
+    if win_addr:
+        cur_win = verify_window_bounds(service.compositor.list_windows(), str(win_addr), None)
+        service._ensure_visible_focus(cur_win)
+
+    from_xy, _ = service._resolve_spec(snap=snap, spec=params.get("from"))
+    to_xy, _ = service._resolve_spec(snap=snap, spec=params.get("to"))
+    xy_point, _ = service._resolve_spec(snap=snap, xy=params.get("xy"))
+    anchor_spec = params.get("anchor")
+    anchor_target = int(anchor_spec[3:]) if isinstance(anchor_spec, str) and anchor_spec.startswith("id:") else params.get("target")
+    anchor_cell = anchor_spec[5:] if isinstance(anchor_spec, str) and anchor_spec.startswith("cell:") else params.get("cell")
+    lbox = _resolve_box_logical(
+        service, snap=snap, target=anchor_target, cell=anchor_cell,
+        image_px_to_logical=image_px_to_logical, cell_bounds=cell_bounds, error_cls=error_cls,
+    )
+
+    if shape in ("box", "circle", "line", "arrow", "text") and "ops" not in params:
+        if shape in ("box", "circle", "line") and from_xy is None and lbox is not None:
+            pad = 6 if shape != "line" else 0
+            from_xy = (max(0, lbox[0] - pad), max(0, lbox[1] - pad))
+            to_xy = (lbox[2] + pad, lbox[3] + pad)
+        elif shape == "arrow" and (from_xy is None or to_xy is None) and lbox is not None:
+            to_xy = to_xy or (lbox[0], lbox[1])
+            from_xy = from_xy or (max(0, to_xy[0] - 70), max(0, to_xy[1] - 45))
+        elif shape == "text" and from_xy is None:
+            from_xy = xy_point or ((lbox[0], max(0, lbox[1] - 28)) if lbox is not None else None)
+        service.watcher.begin_run(expected_cursor=from_xy)
+        try:
+            return service.apply_strict(service.executor.annotate_wayscriber(shape, from_xy=from_xy, to_xy=to_xy, text=params.get("text"), abort_event=service.watcher.abort_event))
+        finally:
+            service.watcher.end_run()
+
+    anchor_box = lbox or ((cur_win.x, cur_win.y, cur_win.x + cur_win.w, cur_win.y + cur_win.h) if cur_win else _default_screen_box(service.compositor))
+    ops = list(params["ops"]) if "ops" in params else build_single_annotate_ops(shape, params, lbox, xy_point, error_cls)
+    service.watcher.begin_run()
+    try:
+        j_raw = params.get("jitter_px")
+        return service.apply_strict(service.executor.annotate_batch(
+            ops=ops, anchor_box=anchor_box, win=snap.window if snap else cur_win, img_size=snap.img_size if snap else None,
+            coord_space=str(params.get("coord_space") or "screen_logical"), speed=str(params.get("speed") or "fast"),
+            jitter_px=float(j_raw if j_raw is not None else 0.6), board=str(params.get("board") or "transparent"),
+            abort_event=service.watcher.abort_event,
+        ))
+    finally:
+        service.watcher.end_run()

@@ -77,6 +77,7 @@ def _add_act_target_flags(sub: argparse.ArgumentParser, *, for_act: bool = False
     if for_act:
         sub.add_argument("--observe", action="store_true", help="return fresh observe targets after execution")
         sub.add_argument("--expect-change", action="store_true", help="report no_change if pixels do not change")
+        sub.add_argument("--speed", choices=["fast", "balanced", "deliberate"], help="pointer cadence preset")
     sub.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="emit JSON instead of TOON")
 
 
@@ -121,6 +122,13 @@ def _parser() -> argparse.ArgumentParser:
     for name in ("stop", "status", "abort", "interrupt"):
         p = dmn_sub.add_parser(name, help=f"{name} daemon", allow_abbrev=False)
         p.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="emit JSON instead of TOON")
+    steer_p = dmn_sub.add_parser("steer", help="queue steering note for active or next task", allow_abbrev=False)
+    sgrp = steer_p.add_mutually_exclusive_group(required=True)
+    sgrp.add_argument("--text", help="steering instruction text")
+    sgrp.add_argument("--stdin", action="store_true", help="read steering text from stdin")
+    steer_p.add_argument("--no-interrupt", action="store_true", help="queue steering note without interrupting running batch")
+    steer_p.add_argument("--ttl-sec", type=float, help="override steering note TTL seconds (default 30)")
+    steer_p.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="emit JSON instead of TOON")
 
     setup = sub.add_parser("setup", help="install hooks, models, systemd, Hyprland rule, or verify SKILL.md", allow_abbrev=False)
     for flg, htxt in (
@@ -272,7 +280,7 @@ def _safety(args: argparse.Namespace) -> int:
         from safety import load_policy
 
         pol = load_policy()
-        emit_result({"rules_path": str(pol.rules_path), "strict_exit": pol.strict_exit, "prompt_timeout_sec": pol.prompt_timeout_sec, "patterns": list(pol.patterns), "allow_apps": list(pol.allow_apps)}, root_name="rules", as_json=args.json)
+        emit_result({"rules_path": str(pol.rules_path), "strict_exit": pol.strict_exit, "prompt_timeout_sec": pol.prompt_timeout_sec, "action_speed": pol.action_speed, "patterns": list(pol.patterns), "allow_apps": list(pol.allow_apps)}, root_name="rules", as_json=args.json)
         return 0
     if args.safety_cmd != "status":
         emit_error("safety subcommand required (status|rules)", as_json=args.json, help_cmd="omarchy-automation safety --help")
@@ -306,6 +314,19 @@ def _daemon(args: argparse.Namespace) -> int:
         except DaemonUnavailableError:
             key = "aborted" if cmd == "abort" else "interrupted"
             payload = {key: False, "had_active_run": False, "note": "daemon stopped (no-op)"}
+    elif cmd == "steer":
+        text = sys.stdin.read() if args.stdin else args.text
+        steer_params: dict[str, Any] = {"text": text, "interrupt": not args.no_interrupt}
+        if args.ttl_sec is not None:
+            steer_params["ttl_sec"] = args.ttl_sec
+        try:
+            payload = rpc_call("steer", steer_params, timeout=1.5)
+        except DaemonUnavailableError as exc:
+            emit_error(str(exc), as_json=args.json, help_cmd="Run `omarchy-automation daemon start`")
+            return 1
+        except RpcCallError as exc:
+            emit_error(str(exc), as_json=args.json, code=exc.code, help_cmd=exc.help_cmd)
+            return 1
     elif cmd == "stop":
         sock = daemon_socket_path()
         if sock.exists():
@@ -314,7 +335,7 @@ def _daemon(args: argparse.Namespace) -> int:
         else:
             payload = {"stopped": True, "note": "already stopped (no-op)"}
     else:
-        emit_error("daemon subcommand required (start|stop|status|abort|interrupt)", as_json=args.json, help_cmd="omarchy-automation daemon --help")
+        emit_error("daemon subcommand required (start|stop|status|abort|interrupt|steer)", as_json=args.json, help_cmd="omarchy-automation daemon --help")
         return 2
     emit_result(payload, root_name="daemon", as_json=args.json)
     return 0

@@ -24,6 +24,7 @@ def register_act_parser(
     drag.add_argument("--to", dest="to_spec", required=True, help="dest spec: id:<n>|cell:<A1>|xy:<x,y>")
     for flg, htxt in (("--window", "target window address"), ("--frame", "frame_id from observe")):
         drag.add_argument(flg, help=htxt)
+    drag.add_argument("--speed", choices=["fast", "balanced", "deliberate"], help="pointer cadence preset")
     for flg, htxt in (("--observe", "return fresh observe targets"), ("--expect-change", "report no_change if pixels stay unchanged")):
         drag.add_argument(flg, action="store_true", help=htxt)
     drag.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="emit JSON instead of TOON")
@@ -54,6 +55,7 @@ def register_act_parser(
     ar_grp.add_argument("--file", help="read steps JSON from file")
     for flg, htxt in (("--window", "target window address"), ("--frame", "frame_id from observe")):
         act_run.add_argument(flg, help=htxt)
+    act_run.add_argument("--speed", choices=["fast", "balanced", "deliberate"], help="default step cadence preset")
     act_run.add_argument("--observe", action="store_true", help="return fresh observe targets after batch")
     act_run.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="emit JSON instead of TOON")
 
@@ -107,8 +109,9 @@ def handle_act(
     for attr in ("raw", "observe", "expect_change"):
         if getattr(args, attr, False):
             params[attr] = True
-    if getattr(args, "key", None) is not None:
-        params["key"] = args.key
+    for attr in ("key", "speed"):
+        if getattr(args, attr, None) is not None:
+            params[attr] = getattr(args, attr)
 
     try:
         res = rpc_call_fn("act", params, timeout=timeout)

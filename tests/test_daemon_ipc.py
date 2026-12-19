@@ -175,7 +175,7 @@ def test_observe_wait_filter_and_act_expect_change_and_post_observe(tmp_path: Pa
 
     img1 = Image.new("RGB", (1000, 750), (30, 30, 30))
     img2 = img1.copy()
-    ImageDraw.Draw(img2).rectangle([300, 100, 420, 160], fill=(200, 200, 200))
+    ImageDraw.Draw(img2).rectangle([300, 220, 420, 260], fill=(200, 200, 200))
 
     class SteppingCompositor(FakeCompositor):
         def __init__(self) -> None:
@@ -191,9 +191,16 @@ def test_observe_wait_filter_and_act_expect_change_and_post_observe(tmp_path: Pa
 
     class MultiOcr:
         def detect(self, image):
+            import numpy as np
+
+            arr = np.asarray(image)
+            ys, xs = np.where(arr[:, :, 0] > 100)
+            if image.size != (1000, 750):
+                if len(xs) == 0:
+                    return []
+                return [((int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1), "Ready", 0.99)]
             base = [((100, 100, 200, 140), "Send", 0.99), ((300, 100, 400, 140), "Save", 0.99)]
-            px = image.getpixel((350, 120))
-            if px[0] > 100:
+            if len(xs) > 0:
                 base.append(((300, 220, 420, 260), "Ready", 0.99))
             return base
 
@@ -339,3 +346,90 @@ def test_numpy_rgb_compositor_cell_resolution_and_img_size(tmp_path: Path):
     res = svc.handle("act", {"action": "click", "cell": "D4", "window": "0x1", "frame_id": obs["frame_id"]})
     assert res["status"] == "ok"
     assert executed[0][0] == "click" and executed[0][1] is not None
+
+
+def test_steering_inbox_ttl_and_audit_logger_rotation(tmp_path: Path):
+    from steering import AuditLogger, SteeringInbox
+
+    inbox = SteeringInbox(ttl_sec=1.0)
+    assert inbox.consume() is None
+    pushed = inbox.push("  pick   second   column  ")
+    assert pushed["text"] == "pick second column"
+    assert inbox.peek() == "pick second column"
+    assert inbox.consume() == "pick second column"
+    assert inbox.consume() is None
+
+    # Expired note must not be delivered
+    inbox.push("stale instruction", ttl_sec=1.0)
+    inbox._note.expires_at -= 10.0  # type: ignore[union-attr]
+    assert inbox.consume() is None
+
+    audit_path = tmp_path / "audit.jsonl"
+    logger = AuditLogger(audit_path, max_bytes=1024)
+    for i in range(30):
+        logger.log("act", app="calc", action="click", target=f"Button_{i}_" + ("x" * 40), status="ok")
+    assert audit_path.exists()
+    assert audit_path.with_name("audit.jsonl.1").exists()
+
+
+def test_daemon_steer_interrupts_batch_and_surfaces_steering_note(tmp_path: Path):
+    from safety import SafetyPolicy
+    from steering import AuditLogger
+
+    recorded_speeds: list[str] = []
+
+    class RecordingExec:
+        def execute(self, action, **kwargs):
+            recorded_speeds.append(str(kwargs.get("speed")))
+            return {"status": "ok"}
+
+    audit_path = tmp_path / "audit.jsonl"
+    svc = AutomationService(
+        compositor=FakeCompositor(Image.new("RGB", (1000, 750))),
+        perception=PerceptionEngine(ocr=FakeOcr(), detector=FakeDetector()),
+        executor=RecordingExec(),  # type: ignore[arg-type]
+        policy=SafetyPolicy(action_speed="balanced"),
+        audit=AuditLogger(audit_path),
+        confirm_fn=lambda **_: True,
+        hud=FakeHud(),  # type: ignore[arg-type]
+    )
+
+    # 1. Non-interrupting steer surfaces on immediate next act and records speed
+    svc.handle("steer", {"text": "use deliberate here", "interrupt": False})
+    act_res = svc.handle("act", {"action": "click", "xy": [100, 100], "speed": "deliberate"})
+    assert act_res["steering_note"] == "use deliberate here"
+    assert recorded_speeds == ["deliberate"]
+
+    # Subsequent observe should NOT see consumed steering_note, while default policy speed applies
+    svc.handle("act", {"action": "click", "xy": [120, 120]})
+    assert recorded_speeds[-1] == "balanced"
+    assert "steering_note" not in svc.handle("observe", {"window": "0x1"})
+
+    # 2. Interrupting steer mid-run surfaces note on interrupted result AND immediate next observe
+    steps = [{"action": "wait", "ms": 200}, {"action": "wait", "ms": 200}]
+    run_out: dict[str, object] = {}
+
+    def _run_batch() -> None:
+        run_out.update(svc.handle("act", {"action": "run", "steps": steps}))
+
+    t = threading.Thread(target=_run_batch)
+    t.start()
+    time.sleep(0.06)
+    steer_res = svc.handle("steer", {"text": "switch to chart tab"})
+    assert steer_res["steered"] is True
+    assert steer_res["interrupted"] is True
+    t.join(timeout=2.0)
+
+    assert run_out["status"] == "interrupted_by_user"
+    assert run_out["steering_note"] == "switch to chart tab"
+
+    follow = svc.handle("observe", {"window": "0x1"})
+    assert follow["steering_note"] == "switch to chart tab"
+    assert "steering_note" not in svc.handle("observe", {"window": "0x1"})
+
+    # Destructive confirm decision gets logged to audit.jsonl
+    obs = svc.handle("observe", {"window": "0x1"})
+    svc.handle("act", {"action": "click", "target": 1, "window": "0x1", "frame_id": obs["frame_id"]})
+    audit_lines = [json.loads(line) for line in audit_path.read_text(encoding="utf-8").splitlines()]
+    events = [entry["event"] for entry in audit_lines]
+    assert "steer" in events and "confirm_allow" in events and "act" in events

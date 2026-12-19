@@ -205,3 +205,58 @@ def test_drag_interrupt_releases_button_and_marks_post_move_synthetic():
     synth_codes = [c for kind, payload in events if kind == "synth" for c in payload]
     assert 35 in synth_codes and 23 in synth_codes  # h=35, i=23
     assert 37 not in synth_codes  # 'k' stays unmasked
+
+
+def test_action_speed_presets_and_mid_travel_interrupt():
+    import pytest
+    from input_exec import InputExecutionError
+
+    moves: list[tuple[int, int]] = []
+    cmds: list[list[str]] = []
+
+    def fake_run(argv, _env):
+        cmds.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    exec_ = InputExecutor(
+        run_cmd=fake_run,
+        move_cursor=lambda x, y: moves.append((x, y)),
+        cursor_fn=lambda: (20, 20),
+    )
+
+    assert exec_.execute("click", target_xy=(400, 300), speed="fast") == {"status": "ok"}
+    assert moves == [(400, 300)]
+
+    moves.clear()
+    assert exec_.execute("click", target_xy=(500, 320), speed="balanced") == {"status": "ok"}
+    assert len(moves) >= 8
+    assert moves[-1] == (500, 320)
+
+    moves.clear()
+    cmds.clear()
+    assert exec_.execute("drag", from_xy=(100, 100), to_xy=(420, 220), speed="deliberate") == {"status": "ok"}
+    assert len(moves) >= 20
+    assert moves[-1] == (420, 220)
+    assert ["ydotool", "click", "0x40"] in cmds and ["ydotool", "click", "0x80"] in cmds
+
+    # Interrupt mid-drag must release mouse button cleanly
+    interrupt_ev = threading.Event()
+    cmds.clear()
+    moves.clear()
+
+    def abort_after_drag_steps(x: int, y: int) -> None:
+        moves.append((x, y))
+        if ["ydotool", "click", "0x40"] in cmds and len(moves) >= 4:
+            interrupt_ev.set()
+
+    exec_int = InputExecutor(
+        run_cmd=fake_run,
+        move_cursor=abort_after_drag_steps,
+        cursor_fn=lambda: (100, 100),
+    )
+    res = exec_int.execute("drag", from_xy=(100, 100), to_xy=(420, 220), speed="deliberate", interrupt_event=interrupt_ev)
+    assert res == {"status": "interrupted_by_user"}
+    assert ["ydotool", "click", "0x40"] in cmds and ["ydotool", "click", "0x80"] in cmds
+
+    with pytest.raises(InputExecutionError):
+        exec_.execute("click", target_xy=(100, 100), speed="warp9")

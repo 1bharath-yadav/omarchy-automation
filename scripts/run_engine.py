@@ -44,6 +44,8 @@ def execute_run(service: Any, params: dict[str, Any]) -> dict[str, Any]:
 
     cur_win_addr = str(params.get("window") or "")
     cur_frame_id = str(params.get("frame_id") or "")
+    default_speed = params.get("speed")
+    queued_note = service.steering.consume()
     total_steps = len(steps)
     executed = 0
     total_changed = 0
@@ -57,11 +59,18 @@ def execute_run(service: Any, params: dict[str, Any]) -> dict[str, Any]:
             "changed_tiles": total_changed,
             "window": win_addr,
         }
+        note = service.steering.peek() or queued_note
+        if note:
+            out["steering_note"] = note
         try:
-            obs = service.observe_snapshot({"window": win_addr or None, "limit": int(params.get("limit") or 180)})
+            obs = service.observe_snapshot(
+                {"window": win_addr or None, "limit": int(params.get("limit") or 180)},
+                consume_steering=False,
+            )
             out.update({"frame_id": obs["frame_id"], "count": obs["count"], "total": obs["total"], "elements": _compact_elements(obs["elements"])})
         except (CompositorError, InputExecutionError, OSError):
             pass
+        service.audit.log("act_run", action="run", status="interrupted_by_user", steps_executed=idx, window=win_addr)
         return out
 
     service.watcher.begin_run()
@@ -107,7 +116,12 @@ def execute_run(service: Any, params: dict[str, Any]) -> dict[str, Any]:
                     if not txt:
                         raise InputExecutionError("invalid_args", "wait_text step requires 'text'")
                     obs_req["wait_text"] = txt
-                obs = service.observe_snapshot(obs_req, abort_event=service.watcher.abort_event, interrupt_event=service.watcher.interrupt_event)
+                obs = service.observe_snapshot(
+                    obs_req,
+                    abort_event=service.watcher.abort_event,
+                    interrupt_event=service.watcher.interrupt_event,
+                    consume_steering=False,
+                )
                 if service.watcher.abort_event.is_set():
                     return service.apply_strict({"status": "aborted_by_user", "steps_executed": executed, "changed_tiles": total_changed, "window": eff_win})
                 if service.watcher.interrupt_event.is_set():
@@ -127,7 +141,12 @@ def execute_run(service: Any, params: dict[str, Any]) -> dict[str, Any]:
                 executed += 1
                 continue
 
-            merged = {**({"window": eff_win} if eff_win else {}), **({"frame_id": eff_fid} if eff_fid else {}), **step}
+            merged = {
+                **({"window": eff_win} if eff_win else {}),
+                **({"frame_id": eff_fid} if eff_fid else {}),
+                **({"speed": default_speed} if default_speed is not None else {}),
+                **step,
+            }
             res = service.execute_step(merged, clear_hud=False, manage_watcher=False)
             cur_win_addr = str(res.get("window") or eff_win)
             total_changed += int(res.get("changed_tiles") or 0)
@@ -143,10 +162,16 @@ def execute_run(service: Any, params: dict[str, Any]) -> dict[str, Any]:
                 return res
             executed += 1
 
-        return service.attach_post_observe(
+        out = service.attach_post_observe(
             {"status": "ok", "steps_executed": executed, "changed_tiles": total_changed, "window": cur_win_addr, "frame_id": cur_frame_id or None},
             params,
+            consume_steering=False,
         )
+        note = service.steering.consume() or queued_note
+        if note:
+            out["steering_note"] = note
+        service.audit.log("act_run", action="run", status=out.get("status"), steps_executed=executed, window=cur_win_addr)
+        return out
     finally:
         service.watcher.end_run()
         if not service.watcher.interrupt_event.is_set():

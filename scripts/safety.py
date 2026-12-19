@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 DEFAULT_PATTERNS = ("delete", "remove", "send", "submit", "publish", "purchase", "sudo", "rm -rf")
+ACTION_SPEEDS = ("fast", "balanced", "deliberate")
 VIRTUAL_KEYWORDS = ("ydotool", "uinput", "virtual")
 BUS_VIRTUAL = 0x06
 ESC_CODE = 1
@@ -26,12 +27,21 @@ def default_rules_path() -> Path:
     return cfg / "omarchy-automation" / "rules.toml"
 
 
+def normalize_action_speed(value: object, *, default: str = "fast") -> str:
+    speed = str(value or default).strip().lower()
+    if speed not in ACTION_SPEEDS:
+        allowed = "|".join(ACTION_SPEEDS)
+        raise ValueError(f"unsupported action_speed {value!r}; expected {allowed}")
+    return speed
+
+
 @dataclass(frozen=True)
 class SafetyPolicy:
     patterns: tuple[str, ...] = DEFAULT_PATTERNS
     allow_apps: tuple[str, ...] = ()
     strict_exit: bool = False
     prompt_timeout_sec: int = 30
+    action_speed: str = "fast"
     rules_path: Path = field(default_factory=default_rules_path)
 
 
@@ -41,11 +51,14 @@ def load_policy(path: Path | None = None) -> SafetyPolicy:
         return SafetyPolicy(rules_path=target)
     data = tomllib.loads(target.read_text(encoding="utf-8"))
     gate = data.get("gate", {})
+    execution = data.get("execution", {})
+    raw_speed = execution.get("action_speed", gate.get("action_speed", "fast"))
     return SafetyPolicy(
         patterns=tuple(str(p) for p in gate.get("patterns", DEFAULT_PATTERNS)),
         allow_apps=tuple(str(a).lower() for a in gate.get("allow_apps", ())),
         strict_exit=bool(gate.get("strict_exit", False)),
         prompt_timeout_sec=max(1, int(gate.get("prompt_timeout_sec", 30))),
+        action_speed=normalize_action_speed(raw_speed),
         rules_path=target,
     )
 
