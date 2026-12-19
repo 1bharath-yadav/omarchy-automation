@@ -142,7 +142,23 @@ def test_daemon_socket_roundtrip_observe_act_cancel_and_omaviz_events(tmp_path: 
         ok_resp = _rpc_call(daemon_sock, "act", {"action": "click", "target": 2, "frame_id": frame_id})
         assert ok_resp["ok"] is True
         assert ok_resp["result"]["status"] == "ok"
+        assert "changed_tiles" in ok_resp["result"]
         assert executed == [("click", (380, 196))]
+
+        # Act run batches click + wait
+        run_resp = _rpc_call(daemon_sock, "act", {"action": "run", "frame_id": frame_id, "steps": [{"action": "wait", "ms": 1}, {"action": "click", "target": 2}]})
+        assert run_resp["ok"] is True
+        assert run_resp["result"]["steps_executed"] == 2
+
+        # Pressing Return on a dialog titled with a destructive keyword triggers safety gate + strict_exit
+        comp.win = WindowInfo("0x1", "mail", "Delete message?", "1", True, 100, 100, 800, 600, 1.25)
+        svc.policy = type(svc.policy)(patterns=("delete", "send"), strict_exit=True)
+        svc.confirm_fn = lambda **kw: False
+        ret_cancel = _rpc_call(daemon_sock, "act", {"action": "press", "key": "Return", "window": "0x1"})
+        assert ret_cancel["ok"] is True
+        assert ret_cancel["result"]["status"] == "cancelled_by_user"
+        assert ret_cancel["result"]["matched_rule"] == "delete"
+        assert ret_cancel["result"]["strict_exit"] is True
 
         safety_resp = _rpc_call(daemon_sock, "safety_status")
         assert safety_resp["ok"] is True

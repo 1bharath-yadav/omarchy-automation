@@ -207,4 +207,4 @@ def handle_annotate(args: argparse.Namespace, *, rpc_call_fn: Any, emit_error_fn
         emit_error_fn(str(exc), as_json=args.json, code=exc.code, help_cmd=exc.help_cmd)
         return 1
     emit_result_fn(res, root_name="annotate", as_json=args.json)
-    return 0
+    return 1 if (res.get("strict_exit") and res.get("status") in ("cancelled_by_user", "aborted_by_user")) else 0

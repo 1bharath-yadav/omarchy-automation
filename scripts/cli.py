@@ -130,6 +130,13 @@ def _parser() -> argparse.ArgumentParser:
     prs = act_sub.add_parser("press", help="press key or chord", allow_abbrev=False)
     prs.add_argument("--key", required=True, help="key or chord, e.g. Ctrl+Shift+C")
     _add_act_target_flags(prs)
+    act_run = act_sub.add_parser("run", help="run multi-step act JSON sequence (--stdin or --file)", allow_abbrev=False)
+    ar_grp = act_run.add_mutually_exclusive_group(required=True)
+    ar_grp.add_argument("--stdin", action="store_true", help="read steps JSON or JSONL from stdin")
+    ar_grp.add_argument("--file", help="read steps JSON or JSONL from file")
+    act_run.add_argument("--window", help="target window address")
+    act_run.add_argument("--frame", help="frame_id from observe")
+    act_run.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="emit JSON instead of TOON")
 
     register_annotate_parser(sub, AxiParser, _add_act_target_flags)
 
@@ -321,9 +328,25 @@ def _observe(args: argparse.Namespace) -> int:
 
 def _act(args: argparse.Namespace) -> int:
     if not args.act_action:
-        emit_error("act subcommand required (click|dblclick|drag|scroll|type|press)", as_json=args.json, help_cmd="omarchy-automation act --help")
+        emit_error("act subcommand required (click|dblclick|drag|scroll|type|press|run)", as_json=args.json, help_cmd="omarchy-automation act --help")
         return 2
     params: dict[str, Any] = {"action": args.act_action, "window": getattr(args, "window", None), "frame_id": getattr(args, "frame", None)}
+    timeout = 60.0
+    if args.act_action == "run":
+        try:
+            raw = sys.stdin.read() if args.stdin else Path(args.file).read_text(encoding="utf-8")
+            parsed = json.loads(raw)
+            steps = parsed if isinstance(parsed, list) else parsed.get("steps")
+            if not isinstance(steps, list) or not steps:
+                raise ValueError("expected non-empty 'steps' JSON array")
+            params["steps"] = steps
+            if isinstance(parsed, dict):
+                params["window"] = params["window"] or parsed.get("window")
+                params["frame_id"] = params["frame_id"] or parsed.get("frame_id")
+            timeout = 120.0
+        except (ValueError, OSError, json.JSONDecodeError) as exc:
+            emit_error(f"invalid act run payload: {exc}", as_json=args.json, code="usage_error")
+            return 2
     if args.act_action in ("click", "dblclick", "scroll", "type", "press"):
         if getattr(args, "target", None) is not None:
             params["target"] = args.target
@@ -348,7 +371,7 @@ def _act(args: argparse.Namespace) -> int:
         params["key"] = args.key
 
     try:
-        res = rpc_call("act", params, timeout=60.0)
+        res = rpc_call("act", params, timeout=timeout)
     except DaemonUnavailableError as exc:
         emit_error(str(exc), as_json=args.json, help_cmd="Run `omarchy-automation daemon start`")
         return 1
@@ -356,7 +379,7 @@ def _act(args: argparse.Namespace) -> int:
         emit_error(str(exc), as_json=args.json, code=exc.code, help_cmd=exc.help_cmd)
         return 1
     emit_result(res, root_name="act", as_json=args.json)
-    return 0
+    return 1 if (res.get("strict_exit") and res.get("status") in ("cancelled_by_user", "aborted_by_user")) else 0
 
 
 def _annotate(args: argparse.Namespace) -> int:

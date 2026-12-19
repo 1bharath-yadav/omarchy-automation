@@ -8,6 +8,7 @@ import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 TOOL_DEFAULT_CHORDS: dict[str, str] = {
     "pen": "f",
@@ -194,3 +195,40 @@ def restore_clipboard(snap: ClipboardSnapshot, run_clip: Callable[..., subproces
             runner(["wl-copy", "--type", snap.mime], input=snap.data, timeout=0.5)
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
         return
+
+
+def build_single_annotate_ops(
+    shape: str,
+    params: dict[str, Any],
+    lbox: tuple[int, int, int, int] | None,
+    xy_point: tuple[int, int] | None,
+    error_cls: type[Exception],
+) -> list[dict[str, Any]]:
+    ops: list[dict[str, Any]] = []
+    if params.get("color"):
+        ops.append({"op": "style", "color": params["color"]})
+    if shape == "sticky":
+        pt = xy_point or ((lbox[0], max(0, lbox[1] - 28)) if lbox else None)
+        if pt is None:
+            raise error_cls("invalid_args", "sticky requires --target, --cell, or --xy")
+        ops.append({"op": "sticky", "xy": [pt[0], pt[1]], "text": params.get("text")})
+    elif shape == "paste":
+        pt = xy_point or (((lbox[0] + lbox[2]) // 2, (lbox[1] + lbox[3]) // 2) if lbox else None)
+        op: dict[str, Any] = {"op": "paste", "image": params.get("image")}
+        if pt is not None:
+            op["xy"] = [pt[0], pt[1]]
+        ops.append(op)
+    elif shape == "style":
+        ops.append({"op": "style", **{k: params[k] for k in ("color", "thickness", "font_size", "preset") if k in params}})
+    elif shape == "board":
+        ops.append({"op": "board", "board": params.get("board", "transparent")})
+    elif shape in ("freeze", "undo", "redo"):
+        ops.append({"op": shape, **({"steps": params["steps"]} if "steps" in params else {})})
+    elif shape in ("path", "poly", "pen", "marker", "laser", "eraser"):
+        op = {"op": shape, **{k: v for k, v in params.items() if k in ("d", "fit_box", "smooth_iters", "points", "center", "sides", "radius", "coord_space", "speed")}}
+        if shape == "path" and lbox is not None and "fit_box" not in op and params.get("coord_space", "screen_logical") == "screen_logical":
+            op["fit_box"] = list(lbox)
+        ops.append(op)
+    else:
+        raise error_cls("invalid_args", f"unsupported annotate shape {shape!r}")
+    return ops

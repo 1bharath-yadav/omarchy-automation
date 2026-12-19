@@ -96,6 +96,22 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(cli.main(["act", "click", "--target", "1"]), 0)
             rpc.assert_called_once_with("act", {"action": "click", "window": None, "frame_id": None, "target": 1}, timeout=60.0)
 
+        with patch.object(cli, "rpc_call", return_value={"status": "cancelled_by_user", "strict_exit": True}):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cli.main(["act", "click", "--target", "1"]), 1)
+
+        with patch.object(cli, "rpc_call", return_value={"status": "ok", "steps_executed": 2}) as rpc:
+            out = io.StringIO()
+            with (
+                patch.object(sys, "stdin", io.StringIO('{"steps": [{"action": "click", "target": 1}, {"action": "wait", "ms": 50}]}')),
+                contextlib.redirect_stdout(out),
+            ):
+                self.assertEqual(cli.main(["act", "run", "--stdin"]), 0)
+            self.assertEqual(rpc.call_args.args[0], "act")
+            self.assertEqual(rpc.call_args.args[1]["action"], "run")
+            self.assertEqual(len(rpc.call_args.args[1]["steps"]), 2)
+
         with patch.object(cli, "rpc_call", return_value={"status": "ok", "shape": "arrow"}) as rpc:
             out = io.StringIO()
             with contextlib.redirect_stdout(out):

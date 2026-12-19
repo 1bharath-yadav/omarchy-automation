@@ -49,7 +49,6 @@ class WayscriberController:
         env_fn: Callable[[], dict[str, str]],
         error_cls: type[Exception],
         is_overlay_active: Callable[[], bool] | None = None,
-        overlay_mode_fn: Callable[[], str] | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         config_path: Path | None = None,
         clipboard_runner: Callable[..., subprocess.CompletedProcess[bytes]] | None = None,
@@ -61,7 +60,6 @@ class WayscriberController:
         self._env_fn = env_fn
         self._err_cls = error_cls
         self._is_overlay_active = is_overlay_active
-        self._overlay_mode_fn = overlay_mode_fn
         self._sleep = sleep_fn
         self._config_path = config_path
         self._clipboard_runner = clipboard_runner
@@ -71,38 +69,31 @@ class WayscriberController:
         return bool(abort_event is not None and abort_event.is_set())
 
     def _overlay_visible(self) -> bool:
-        if self._overlay_mode_fn is not None:
-            return self._overlay_mode_fn() != "hidden"
         return bool(self._is_overlay_active and self._is_overlay_active())
-
-    def _detect_mode(self) -> str:
-        if self._overlay_mode_fn is not None:
-            return self._overlay_mode_fn()
-        return "hidden"
 
     def _ensure_mode(self, state: dict[str, Any], desired: str, env: dict[str, str]) -> None:
         cur = state["mode"]
         if cur == desired:
             return
         if desired == "light_draw":
-            if cur == "full":
-                self._exec(["wayscriber", "--light-toggle"], env)
-                self._sleep(0.08)
             self._exec(["wayscriber", "--light-draw-on"], env)
             self._sleep(0.08)
             state["mode"] = "light_draw"
             return
         if desired == "full":
-            actual = self._detect_mode() if cur in ("hidden", "light") else cur
-            if actual in ("light", "light_draw") or cur == "light_draw":
+            if cur == "hidden" and not self._overlay_visible():
+                self._exec(["wayscriber", "--daemon-toggle"], env)
+                self._sleep(0.28)
+            else:
+                if cur != "light_draw":
+                    # Normalize unknown visible overlay state (even if F9 hid toolbar) to light before toggling full.
+                    self._exec(["wayscriber", "--light-draw-on"], env)
+                    self._sleep(0.05)
                 self._exec(["wayscriber", "--light-draw-off"], env)
                 self._exec(["wayscriber", "--light-toggle"], env)
                 self._sleep(0.15)
-            elif actual == "hidden":
-                self._exec(["wayscriber", "--daemon-toggle"], env)
-                self._sleep(0.28)
-            if self._overlay_mode_fn is not None and self._overlay_mode_fn() != "full":
-                raise self._err_cls("overlay_focus_failed", "wayscriber did not enter focused full overlay before palette/paste")
+            if self._is_overlay_active is not None and not self._overlay_visible():
+                raise self._err_cls("overlay_focus_failed", "wayscriber overlay failed to open")
             state["mode"] = "full"
 
     def _send_palette(self, state: dict[str, Any], label: str, env: dict[str, str]) -> None:
@@ -322,7 +313,7 @@ class WayscriberController:
         if self._aborted(abort_event):
             return {"status": "aborted_by_user", "undone_steps": 0}
         bindings = load_wayscriber_keybindings(self._config_path)
-        state: dict[str, Any] = {"mode": self._detect_mode(), "board": "transparent", "frozen": False, "active_tool": "pen", "drag_held": False, "held_mods": [], "text_editor_open": False, "committed_undos": 0}
+        state: dict[str, Any] = {"mode": "light" if self._overlay_visible() else "hidden", "board": "transparent", "frozen": False, "active_tool": "pen", "drag_held": False, "held_mods": [], "text_editor_open": False, "committed_undos": 0}
         try:
             first_op = str((ops[0] if ops else {}).get("op") or "").lower()
             if board and board != "transparent":

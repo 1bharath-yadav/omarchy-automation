@@ -17,7 +17,7 @@ from typing import Any
 from compositor import CompositorError, HyprlandCompositor, WindowInfo, image_px_to_logical
 from grounding_layout import DetectedElement, cell_bounds
 from input_exec import InputExecutionError, InputExecutor, verify_window_bounds
-from perception import PerceptionEngine
+from perception import PerceptionEngine, dirty_tiles, tile_hashes
 from safety import (
     AbortWatcher,
     SafetyPolicy,
@@ -25,6 +25,7 @@ from safety import (
     load_policy,
     match_destructive_pattern,
 )
+from wayscriber_keymap import build_single_annotate_ops
 
 
 def default_socket_path() -> Path:
@@ -79,13 +80,11 @@ class AutomationService:
         self.policy = policy or load_policy()
         self.watcher = watcher or AbortWatcher(cursor_fn=self.compositor.cursor_pos)
         has_layer_fn = getattr(self.compositor, "has_layer", None)
-        mode_fn = (lambda: "hidden" if not has_layer_fn("wayscriber") else ("full" if has_layer_fn("wayscriber-toolbar-top") else "light")) if callable(has_layer_fn) else None
         self.executor = executor or InputExecutor(
             on_cursor_move=self.watcher.set_expected_cursor,
             move_cursor=getattr(self.compositor, "move_cursor", None),
             on_synthetic_keys=self.watcher.expect_synthetic_keys,
             is_overlay_active=(lambda: has_layer_fn("wayscriber")) if callable(has_layer_fn) else None,
-            overlay_mode_fn=mode_fn,
         )
         self.omaviz_sock = omaviz_sock
         self.confirm_fn = confirm_fn
@@ -143,11 +142,16 @@ class AutomationService:
         wins = [w.to_dict() for w in self.compositor.list_windows()]
         return {"count": len(wins), "total": len(wins), "windows": wins}
 
+    def _apply_strict(self, res: dict[str, Any]) -> dict[str, Any]:
+        if self.policy.strict_exit and res.get("status") in ("cancelled_by_user", "aborted_by_user"):
+            res["strict_exit"] = True
+        return res
+
     def _handle_observe(self, params: dict[str, Any]) -> dict[str, Any]:
         emit_omaviz_event({"event": "status", "state": "observing", "text": "observing"}, self.omaviz_sock)
         req_win = params.get("window")
         win = self.compositor.resolve_window(req_win)
-        if req_win and self._ensure_visible_focus(win):
+        if (req_win or not win.focused) and self._ensure_visible_focus(win):
             win = self.compositor.resolve_window(win.address)
         img = self.compositor.capture_window(win)
         parsed = self.perception.parse(
@@ -221,84 +225,94 @@ class AutomationService:
             return image_px_to_logical((bx1 + bx2) / 2.0, (by1 + by2) / 2.0, snap.window, snap.img_size), None
         return None, None
 
+    def _execute_act_step(self, params: dict[str, Any]) -> dict[str, Any]:
+        action = str(params.get("action") or "")
+        if action == "wait":
+            time.sleep(max(0.0, float(params.get("ms") or 100) / 1000.0))
+            return {"status": "ok", "changed_tiles": 0}
+
+        fid = params.get("frame_id") or self._last_frame_id
+        snap = self._frames.get(str(fid)) if fid else None
+        win_addr = params.get("window") or (snap.window.address if snap else None)
+
+        target_xy, target_el = self._resolve_spec(snap=snap, target=params.get("target"), cell=params.get("cell"), xy=params.get("xy"))
+        from_xy, _ = self._resolve_spec(snap=snap, spec=params.get("from"))
+        to_xy, _ = self._resolve_spec(snap=snap, spec=params.get("to"))
+
+        cur_win: WindowInfo | None = None
+        if win_addr:
+            expected_bounds = (snap.window.x, snap.window.y, snap.window.w, snap.window.h) if (snap is not None and win_addr == snap.window.address) else None
+            cur_win = verify_window_bounds(self.compositor.list_windows(), str(win_addr), expected_bounds)
+            self._ensure_visible_focus(cur_win)
+
+        app_name = (cur_win.app if cur_win else (snap.window.app if snap else ""))
+        label = target_el.label if target_el else ""
+        neighbor = target_el.neighbor if target_el else ""
+        key_val = str(params.get("key") or "")
+        if action == "press" and not target_el and key_val.strip().lower() in ("return", "enter") and cur_win:
+            neighbor = f"{neighbor} {cur_win.title}".strip()
+        matched = match_destructive_pattern(self.policy, app=app_name, label=label, neighbor=neighbor, text=str(params.get("text") or ""), key=key_val)
+        if matched:
+            emit_omaviz_event({"event": "status", "state": "waiting_confirm", "text": matched}, self.omaviz_sock)
+            target_desc = label or neighbor or str(params.get("text") or key_val or matched)
+            if not self.confirm_fn(app=app_name, action=action, target_desc=target_desc, timeout_sec=self.policy.prompt_timeout_sec):
+                emit_omaviz_event({"event": "clear"}, self.omaviz_sock)
+                return self._apply_strict({"status": "cancelled_by_user", "window": win_addr or "", "matched_rule": matched})
+
+        if target_el is not None and snap is not None:
+            lx, ly = image_px_to_logical(target_el.box[0], target_el.box[1], snap.window, snap.img_size)
+            rx, ry = image_px_to_logical(target_el.box[2], target_el.box[3], snap.window, snap.img_size)
+            emit_omaviz_event({"event": "highlight", "x": lx, "y": ly, "w": max(1, rx - lx), "h": max(1, ry - ly), "label": label or neighbor, "action": action}, self.omaviz_sock)
+
+        pre_hashes: list[str] | None = None
+        if cur_win is not None:
+            try:
+                pre_hashes = tile_hashes(self.compositor.capture_window(cur_win))
+            except (CompositorError, OSError):
+                pre_hashes = None
+
+        self.watcher.begin_run(expected_cursor=target_xy or from_xy)
+        try:
+            res = self.executor.execute(
+                action, target_xy=target_xy, from_xy=from_xy, to_xy=to_xy,
+                direction=str(params.get("dir") or "down"), steps=int(params.get("steps") or 3),
+                text=params.get("text"), key=params.get("key"), abort_event=self.watcher.abort_event,
+            )
+        finally:
+            self.watcher.end_run()
+            emit_omaviz_event({"event": "clear"}, self.omaviz_sock)
+
+        if res.get("status") == "ok" and cur_win is not None and pre_hashes is not None:
+            time.sleep(0.05)
+            try:
+                post_hashes = tile_hashes(self.compositor.capture_window(cur_win))
+                res["changed_tiles"] = len(dirty_tiles(pre_hashes, post_hashes))
+            except (CompositorError, OSError):
+                pass
+        res["window"] = win_addr or ""
+        return self._apply_strict(res)
+
     def _handle_act(self, params: dict[str, Any]) -> dict[str, Any]:
         if not self._act_lock.acquire(blocking=False):
             raise InputExecutionError("daemon_busy", "another act call is already running")
         try:
-            action = str(params.get("action") or "")
-            fid = params.get("frame_id") or self._last_frame_id
-            snap = self._frames.get(str(fid)) if fid else None
-            win_addr = params.get("window") or (snap.window.address if snap else None)
-
-            target_xy, target_el = self._resolve_spec(
-                snap=snap,
-                target=params.get("target"),
-                cell=params.get("cell"),
-                xy=params.get("xy"),
-            )
-            from_xy, _ = self._resolve_spec(snap=snap, spec=params.get("from"))
-            to_xy, _ = self._resolve_spec(snap=snap, spec=params.get("to"))
-
-            if win_addr:
-                expected_bounds = (
-                    (snap.window.x, snap.window.y, snap.window.w, snap.window.h)
-                    if (snap is not None and win_addr == snap.window.address)
-                    else None
-                )
-                cur_win = verify_window_bounds(self.compositor.list_windows(), str(win_addr), expected_bounds)
-                self._ensure_visible_focus(cur_win)
-
-            app_name = snap.window.app if snap else ""
-            label = target_el.label if target_el else ""
-            neighbor = target_el.neighbor if target_el else ""
-            matched = match_destructive_pattern(
-                self.policy,
-                app=app_name,
-                label=label,
-                neighbor=neighbor,
-                text=str(params.get("text") or ""),
-                key=str(params.get("key") or ""),
-            )
-            if matched:
-                emit_omaviz_event({"event": "status", "state": "waiting_confirm", "text": matched}, self.omaviz_sock)
-                target_desc = label or neighbor or str(params.get("text") or params.get("key") or matched)
-                approved = self.confirm_fn(
-                    app=app_name,
-                    action=action,
-                    target_desc=target_desc,
-                    timeout_sec=self.policy.prompt_timeout_sec,
-                )
-                if not approved:
-                    emit_omaviz_event({"event": "clear"}, self.omaviz_sock)
-                    return {"status": "cancelled_by_user", "window": win_addr or "", "matched_rule": matched}
-
-            if target_el is not None and snap is not None:
-                lx, ly = image_px_to_logical(target_el.box[0], target_el.box[1], snap.window, snap.img_size)
-                rx, ry = image_px_to_logical(target_el.box[2], target_el.box[3], snap.window, snap.img_size)
-                emit_omaviz_event(
-                    {"event": "highlight", "x": lx, "y": ly, "w": max(1, rx - lx), "h": max(1, ry - ly), "label": label or neighbor, "action": action},
-                    self.omaviz_sock,
-                )
-
-            self.watcher.begin_run(expected_cursor=target_xy or from_xy)
-            try:
-                res = self.executor.execute(
-                    action,
-                    target_xy=target_xy,
-                    from_xy=from_xy,
-                    to_xy=to_xy,
-                    direction=str(params.get("dir") or "down"),
-                    steps=int(params.get("steps") or 3),
-                    text=params.get("text"),
-                    key=params.get("key"),
-                    abort_event=self.watcher.abort_event,
-                )
-            finally:
-                self.watcher.end_run()
-                emit_omaviz_event({"event": "clear"}, self.omaviz_sock)
-
-            res["window"] = win_addr or ""
-            return res
+            if str(params.get("action") or "") == "run":
+                steps = list(params.get("steps") or [])
+                if not steps:
+                    raise InputExecutionError("invalid_args", "act run requires non-empty 'steps'")
+                executed = 0
+                total_changed = 0
+                for step in steps:
+                    merged = {**({"window": params["window"]} if params.get("window") else {}), **({"frame_id": params["frame_id"]} if params.get("frame_id") else {}), **step}
+                    res = self._execute_act_step(merged)
+                    executed += 1
+                    total_changed += int(res.get("changed_tiles") or 0)
+                    if res.get("status") != "ok":
+                        res["steps_executed"] = executed
+                        res["changed_tiles"] = total_changed
+                        return res
+                return {"status": "ok", "steps_executed": executed, "changed_tiles": total_changed, "window": params.get("window") or ""}
+            return self._execute_act_step(params)
         finally:
             self._act_lock.release()
 
@@ -333,36 +347,6 @@ class AutomationService:
                 return (m.x, m.y, m.x + round(m.width / max(0.1, m.scale)), m.y + round(m.height / max(0.1, m.scale)))
         return (0, 0, 1536, 864)
 
-    def _build_single_annotate_ops(self, shape: str, params: dict[str, Any], lbox: tuple[int, int, int, int] | None, xy_point: tuple[int, int] | None) -> list[dict[str, Any]]:
-        ops: list[dict[str, Any]] = []
-        if params.get("color"):
-            ops.append({"op": "style", "color": params["color"]})
-        if shape == "sticky":
-            pt = xy_point or ((lbox[0], max(0, lbox[1] - 28)) if lbox else None)
-            if pt is None:
-                raise InputExecutionError("invalid_args", "sticky requires --target, --cell, or --xy")
-            ops.append({"op": "sticky", "xy": [pt[0], pt[1]], "text": params.get("text")})
-        elif shape == "paste":
-            pt = xy_point or (((lbox[0] + lbox[2]) // 2, (lbox[1] + lbox[3]) // 2) if lbox else None)
-            op: dict[str, Any] = {"op": "paste", "image": params.get("image")}
-            if pt is not None:
-                op["xy"] = [pt[0], pt[1]]
-            ops.append(op)
-        elif shape == "style":
-            ops.append({"op": "style", **{k: params[k] for k in ("color", "thickness", "font_size", "preset") if k in params}})
-        elif shape == "board":
-            ops.append({"op": "board", "board": params.get("board", "transparent")})
-        elif shape in ("freeze", "undo", "redo"):
-            ops.append({"op": shape, **({"steps": params["steps"]} if "steps" in params else {})})
-        elif shape in ("path", "poly", "pen", "marker", "laser", "eraser"):
-            op = {"op": shape, **{k: v for k, v in params.items() if k in ("d", "fit_box", "smooth_iters", "points", "center", "sides", "radius", "coord_space", "speed")}}
-            if shape == "path" and lbox is not None and "fit_box" not in op and params.get("coord_space", "screen_logical") == "screen_logical":
-                op["fit_box"] = list(lbox)
-            ops.append(op)
-        else:
-            raise InputExecutionError("invalid_args", f"unsupported annotate shape {shape!r}")
-        return ops
-
     def _handle_annotate(self, params: dict[str, Any]) -> dict[str, Any]:
         if not self._act_lock.acquire(blocking=False):
             raise InputExecutionError("daemon_busy", "another act or annotate call is already running")
@@ -371,7 +355,7 @@ class AutomationService:
             if shape in ("clear", "hide") and "ops" not in params:
                 self.watcher.begin_run()
                 try:
-                    return self.executor.annotate_wayscriber(shape, abort_event=self.watcher.abort_event)
+                    return self._apply_strict(self.executor.annotate_wayscriber(shape, abort_event=self.watcher.abort_event))
                 finally:
                     self.watcher.end_run()
 
@@ -403,18 +387,20 @@ class AutomationService:
                     from_xy = xy_point or ((lbox[0], max(0, lbox[1] - 28)) if lbox is not None else None)
                 self.watcher.begin_run(expected_cursor=from_xy)
                 try:
-                    return self.executor.annotate_wayscriber(
-                        shape, from_xy=from_xy, to_xy=to_xy, text=params.get("text"), abort_event=self.watcher.abort_event
+                    return self._apply_strict(
+                        self.executor.annotate_wayscriber(
+                            shape, from_xy=from_xy, to_xy=to_xy, text=params.get("text"), abort_event=self.watcher.abort_event
+                        )
                     )
                 finally:
                     self.watcher.end_run()
 
             anchor_box = lbox or ((cur_win.x, cur_win.y, cur_win.x + cur_win.w, cur_win.y + cur_win.h) if cur_win else self._default_screen_box())
-            ops = list(params["ops"]) if "ops" in params else self._build_single_annotate_ops(shape, params, lbox, xy_point)
+            ops = list(params["ops"]) if "ops" in params else build_single_annotate_ops(shape, params, lbox, xy_point, InputExecutionError)
             self.watcher.begin_run()
             try:
                 j_raw = params.get("jitter_px")
-                return self.executor.annotate_batch(
+                return self._apply_strict(self.executor.annotate_batch(
                     ops=ops, anchor_box=anchor_box, win=snap.window if snap else cur_win,
                     img_size=snap.img_size if snap else None,
                     coord_space=str(params.get("coord_space") or "screen_logical"),
@@ -422,7 +408,7 @@ class AutomationService:
                     jitter_px=float(j_raw if j_raw is not None else 0.6),
                     board=str(params.get("board") or "transparent"),
                     abort_event=self.watcher.abort_event,
-                )
+                ))
             finally:
                 self.watcher.end_run()
         finally:

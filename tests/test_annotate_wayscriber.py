@@ -11,9 +11,14 @@ from PIL import Image
 
 def _make_controller(calls: list[list[str]], *, overlay_active: bool = True, cfg: Path | None = None, clip_calls: list[tuple[list[str], bytes | None]] | None = None):
     moved: list[tuple[int, int]] = []
+    visible = [overlay_active]
 
     def run_cmd(argv: list[str], _env: dict[str, str]) -> None:
         calls.append(argv)
+        if argv == ["wayscriber", "--daemon-toggle"]:
+            visible[0] = not visible[0]
+        elif argv == ["wayscriber", "--light-draw-on"]:
+            visible[0] = True
 
     def move_abs(x: int, y: int, _env: dict[str, str]) -> None:
         moved.append((x, y))
@@ -37,7 +42,7 @@ def _make_controller(calls: list[list[str]], *, overlay_active: bool = True, cfg
         mark_synthetic=lambda _codes, _ttl: None,
         env_fn=dict,
         error_cls=InputExecutionError,
-        is_overlay_active=lambda: overlay_active,
+        is_overlay_active=lambda: visible[0],
         sleep_fn=lambda _dt: None,
         config_path=cfg,
         clipboard_runner=clip_runner,
@@ -144,31 +149,24 @@ def test_paste_restores_clipboard_and_whiteboard_keeps_focus(tmp_path: Path):
     assert clip_calls[3] == (["wl-copy", "--type", "text/plain;charset=utf-8"], b"saved clipboard text")
 
 
-def test_paste_from_existing_light_passthrough_transitions_via_light_toggle(tmp_path: Path):
+def test_paste_from_existing_visible_overlay_normalizes_before_toggle(tmp_path: Path):
     img_path = tmp_path / "fig.png"
     Image.new("RGB", (60, 40), (10, 20, 30)).save(img_path)
     calls: list[list[str]] = []
-    mode = ["light"]
-
-    def run_cmd(argv: list[str], _env: dict[str, str]) -> None:
-        calls.append(argv)
-        if argv == ["wayscriber", "--light-toggle"]:
-            mode[0] = "full" if mode[0] == "light" else "light"
 
     ctrl = WayscriberController(
-        exec_cmd=run_cmd,
+        exec_cmd=lambda argv, _env: calls.append(argv),
         move_abs=lambda _x, _y, _env: None,
         click_btn=lambda *_a, **_kw: None,
         mark_synthetic=lambda _codes, _ttl: None,
         env_fn=dict,
         error_cls=InputExecutionError,
-        overlay_mode_fn=lambda: mode[0],
+        is_overlay_active=lambda: True,
         sleep_fn=lambda _dt: None,
         clipboard_runner=lambda argv, **_kw: subprocess.CompletedProcess(argv, 1, stdout=b"", stderr=b""),
     )
     res = ctrl.run_batch(ops=[{"op": "paste", "image": str(img_path), "xy": [300, 300]}])
     assert res["status"] == "ok"
-    assert calls[0] == ["wayscriber", "--light-draw-off"]
-    assert calls[1] == ["wayscriber", "--light-toggle"]
+    assert calls[:3] == [["wayscriber", "--light-draw-on"], ["wayscriber", "--light-draw-off"], ["wayscriber", "--light-toggle"]]
     assert ["wtype", "--", "Paste"] in calls
     assert calls[-1] == ["wayscriber", "--light-draw-off"]
