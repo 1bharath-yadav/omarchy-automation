@@ -96,6 +96,12 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(cli.main(["act", "click", "--target", "1"]), 0)
             rpc.assert_called_once_with("act", {"action": "click", "window": None, "frame_id": None, "target": 1}, timeout=60.0)
 
+        with patch.object(cli, "rpc_call", return_value={"status": "ok", "shape": "arrow"}) as rpc:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cli.main(["annotate", "arrow", "--target", "1"]), 0)
+            rpc.assert_called_once_with("annotate", {"shape": "arrow", "window": None, "frame_id": None, "target": 1}, timeout=30.0)
+
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.assertEqual(cli.main(["safety", "rules", "--json"]), 0)

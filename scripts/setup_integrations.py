@@ -59,6 +59,10 @@ omarchy-automation act drag --from id:14 --to cell:F4
 omarchy-automation act scroll --dir down --steps 4 --target 14
 omarchy-automation act type --target 15 --text "query"
 omarchy-automation act press --key "Ctrl+Shift+C"
+omarchy-automation annotate box --target 14
+omarchy-automation annotate arrow --target 14
+omarchy-automation annotate text --target 14 --text "Click here"
+omarchy-automation annotate clear
 ```
 
 ## Grounding & Safety Rules

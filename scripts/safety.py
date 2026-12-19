@@ -197,6 +197,8 @@ class AbortWatcher:
         self._fallback_mode = "none"
         self._thread: threading.Thread | None = None
         self._ignore_rel_names = ("kanata",)
+        self._synthetic_lock = threading.Lock()
+        self._synthetic_until: dict[int, float] = {}
 
     @property
     def evdev_active(self) -> bool:
@@ -220,6 +222,21 @@ class AbortWatcher:
     def trigger_abort(self) -> None:
         self.abort_event.set()
 
+    def expect_synthetic_keys(
+        self,
+        codes: list[int] | tuple[int, ...],
+        ttl_sec: float = 0.45,
+        *,
+        now: float | None = None,
+    ) -> None:
+        """Allow passthrough remappers (e.g. kanata) to echo synthetic ydotool keys briefly."""
+        base = time.monotonic() if now is None else now
+        deadline = base + max(0.05, ttl_sec)
+        with self._synthetic_lock:
+            for code in codes:
+                if code != ESC_CODE and deadline > self._synthetic_until.get(int(code), 0.0):
+                    self._synthetic_until[int(code)] = deadline
+
     def process_evdev_event(
         self,
         ev_type: int,
@@ -237,14 +254,17 @@ class AbortWatcher:
                 return True
             self._last_esc_ts = now
         if self._active_run.is_set() and ev_type in (1, 2):
-            if ev_type == 1 and ev_value == 0:
+            low_name = device_name.lower()
+            is_passthrough = any(tok in low_name for tok in self._ignore_rel_names)
+            if ev_type == 1:
+                if ev_value == 0:
+                    return False
+                if is_passthrough and ev_code != ESC_CODE:
+                    with self._synthetic_lock:
+                        if self._synthetic_until.get(ev_code, 0.0) >= now:
+                            return False
+            if ev_type == 2 and (abs(ev_value) < 2 or is_passthrough):
                 return False
-            if ev_type == 2:
-                if abs(ev_value) < 2:
-                    return False
-                low_name = device_name.lower()
-                if any(tok in low_name for tok in self._ignore_rel_names):
-                    return False
             self.abort_event.set()
             return True
         return False

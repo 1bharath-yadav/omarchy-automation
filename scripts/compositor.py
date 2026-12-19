@@ -97,6 +97,19 @@ def query_hypr_json(command: str, sock_path: Path | None = None, timeout: float 
         raise CompositorError(f"invalid JSON from Hyprland for {command}") from exc
 
 
+def send_hypr_dispatch(command: str, sock_path: Path | None = None, timeout: float = 2.0) -> str:
+    """Send a `dispatch ...` command directly to Hyprland's UNIX socket."""
+    target = sock_path or hypr_socket_path()
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(timeout)
+            client.connect(str(target))
+            client.sendall(f"dispatch {command}".encode())
+            return client.recv(4096).decode("utf-8", errors="replace").strip()
+    except OSError as exc:
+        raise CompositorError(f"Hyprland dispatch error for {command}: {exc}") from exc
+
+
 def parse_monitors(raw_monitors: list[dict[str, Any]]) -> list[MonitorInfo]:
     monitors: list[MonitorInfo] = []
     for item in raw_monitors:
@@ -189,6 +202,53 @@ class HyprlandCompositor:
     def active_window_address(self) -> str:
         payload = query_hypr_json("j/activewindow", self.sock_path)
         return str(payload.get("address", "")) if isinstance(payload, dict) else ""
+
+    def focus_window(self, address: str) -> bool:
+        mons = query_hypr_json("j/monitors", self.sock_path)
+        clients = query_hypr_json("j/clients", self.sock_path)
+        target_ws = ""
+        if isinstance(clients, list):
+            for c in clients:
+                if str(c.get("address", "")) == address:
+                    target_ws = str((c.get("workspace") or {}).get("name") or "")
+                    break
+        toggled_special = False
+        if isinstance(mons, list) and not target_ws.startswith("special:"):
+            for mon in mons:
+                sp = str((mon.get("specialWorkspace") or {}).get("name") or "")
+                if sp.startswith("special:"):
+                    sp_name = json.dumps(sp.removeprefix("special:"))
+                    reply_sp = send_hypr_dispatch(f"hl.dsp.workspace.toggle_special({sp_name})", self.sock_path)
+                    if reply_sp and reply_sp != "ok":
+                        raise CompositorError(f"toggle_special failed for {sp!r}: {reply_sp}")
+                    toggled_special = True
+        target = json.dumps(f"address:{address}")
+        reply = send_hypr_dispatch(f"hl.dsp.focus({{window=hl.get_window({target})}})", self.sock_path)
+        if reply and reply != "ok":
+            raise CompositorError(f"focuswindow failed for {address!r}: {reply}")
+        return toggled_special
+
+    def has_active_special(self) -> bool:
+        mons = query_hypr_json("j/monitors", self.sock_path)
+        if not isinstance(mons, list):
+            return False
+        return any(str((m.get("specialWorkspace") or {}).get("name") or "").startswith("special:") for m in mons if isinstance(m, dict))
+
+    def move_cursor(self, x: int, y: int) -> None:
+        reply = send_hypr_dispatch(f"hl.dsp.cursor.move({{x={int(x)}, y={int(y)}}})", self.sock_path)
+        if reply and reply != "ok":
+            raise CompositorError(f"cursor.move failed for ({x}, {y}): {reply}")
+
+    def has_layer(self, namespace: str) -> bool:
+        payload = query_hypr_json("j/layers", self.sock_path)
+        if not isinstance(payload, dict):
+            return False
+        for mon in payload.values():
+            levels = mon.get("levels", {}) if isinstance(mon, dict) else {}
+            for entries in levels.values():
+                if isinstance(entries, list) and any(str(item.get("namespace", "")) == namespace for item in entries if isinstance(item, dict)):
+                    return True
+        return False
 
     def list_windows(self) -> list[WindowInfo]:
         mons = self.monitors()

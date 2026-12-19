@@ -130,6 +130,20 @@ def _parser() -> argparse.ArgumentParser:
     prs.add_argument("--key", required=True, help="key or chord, e.g. Ctrl+Shift+C")
     _add_act_target_flags(prs)
 
+    ann = sub.add_parser("annotate", help="draw non-stealing wayscriber screen overlays", allow_abbrev=False)
+    ann_sub = ann.add_subparsers(dest="ann_shape", parser_class=AxiParser)
+    for name in ("box", "circle", "line", "arrow"):
+        p = ann_sub.add_parser(name, help=f"draw {name} overlay", allow_abbrev=False)
+        p.add_argument("--from", dest="from_spec", help="start spec: id:<n>|cell:<A1>|xy:<x,y>")
+        p.add_argument("--to", dest="to_spec", help="end spec: id:<n>|cell:<A1>|xy:<x,y>")
+        _add_act_target_flags(p)
+    ann_txt = ann_sub.add_parser("text", help="write text overlay on screen", allow_abbrev=False)
+    ann_txt.add_argument("--text", required=True, help="text label to write on screen")
+    _add_act_target_flags(ann_txt)
+    for name in ("clear", "hide"):
+        p = ann_sub.add_parser(name, help=f"{name} wayscriber overlay", allow_abbrev=False)
+        p.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="emit JSON instead of TOON")
+
     safety = sub.add_parser("safety", help="inspect safety rules and abort watcher", allow_abbrev=False)
     saf_sub = safety.add_subparsers(dest="safety_cmd", parser_class=AxiParser)
     for name in ("status", "rules"):
@@ -356,6 +370,38 @@ def _act(args: argparse.Namespace) -> int:
     return 0
 
 
+def _annotate(args: argparse.Namespace) -> int:
+    if not args.ann_shape:
+        emit_error("annotate shape required (box|arrow|circle|line|text|clear|hide)", as_json=args.json, help_cmd="omarchy-automation annotate --help")
+        return 2
+    params: dict[str, Any] = {
+        "shape": args.ann_shape,
+        "window": getattr(args, "window", None),
+        "frame_id": getattr(args, "frame", None),
+    }
+    for attr, key in (("target", "target"), ("cell", "cell"), ("from_spec", "from"), ("to_spec", "to"), ("text", "text")):
+        val = getattr(args, attr, None)
+        if val is not None:
+            params[key] = val
+    if getattr(args, "xy", None) is not None:
+        try:
+            px, py = [int(v.strip()) for v in args.xy.split(",")]
+            params["xy"] = [px, py]
+        except ValueError:
+            emit_error("invalid --xy format; expected X,Y", as_json=args.json, code="usage_error")
+            return 2
+    try:
+        res = rpc_call("annotate", params, timeout=30.0)
+    except DaemonUnavailableError as exc:
+        emit_error(str(exc), as_json=args.json, help_cmd="Run `omarchy-automation daemon start`")
+        return 1
+    except RpcCallError as exc:
+        emit_error(str(exc), as_json=args.json, code=exc.code, help_cmd=exc.help_cmd)
+        return 1
+    emit_result(res, root_name="annotate", as_json=args.json)
+    return 0
+
+
 def _safety(args: argparse.Namespace) -> int:
     if args.safety_cmd == "rules":
         from safety import load_policy
@@ -446,7 +492,7 @@ def main(argv: list[str] | None = None) -> int:
     if not argv or argv == ["--json"]:
         return _home(argv == ["--json"])
     args = parser.parse_args(argv)
-    dispatch = {"commands": _list, "run": _run, "windows": _windows, "observe": _observe, "act": _act, "safety": _safety, "daemon": _daemon, "setup": _setup}
+    dispatch = {"commands": _list, "run": _run, "windows": _windows, "observe": _observe, "act": _act, "annotate": _annotate, "safety": _safety, "daemon": _daemon, "setup": _setup}
     handler = dispatch.get(args.command)
     if handler is None:
         parser.print_help(sys.stdout)

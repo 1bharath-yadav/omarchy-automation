@@ -27,6 +27,20 @@ def test_compositor_hyprland_clients_parsing(tmp_path: Path):
     assert wins[0].focused is True
     assert wins[0].scale == 1.25
 
+    sp_mons = [{"name": "eDP-1", "specialWorkspace": {"name": "special:scratchpad"}}]
+    sp_clients = [{"address": "0x2", "workspace": {"name": "1"}}]
+    with (
+        patch("compositor.query_hypr_json", side_effect=[sp_mons, sp_clients]),
+        patch("compositor.send_hypr_dispatch", return_value="ok") as disp,
+    ):
+        comp.focus_window("0x2")
+    assert disp.call_args_list[0].args[0] == 'hl.dsp.workspace.toggle_special("scratchpad")'
+    assert disp.call_args_list[1].args[0] == 'hl.dsp.focus({window=hl.get_window("address:0x2")})'
+
+    with patch("compositor.query_hypr_json", return_value={"eDP-1": {"levels": {"2": [{"namespace": "wayscriber"}]}}}):
+        assert comp.has_layer("wayscriber") is True
+        assert comp.has_layer("other") is False
+
 
 def test_models_rejects_missing_dir(tmp_path: Path):
     with pytest.raises(ModelError):

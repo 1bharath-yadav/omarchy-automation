@@ -13,8 +13,13 @@ from PIL import Image
 
 
 class FakeCompositor:
-    def __init__(self, img: Image.Image) -> None:
+    def __init__(self, img: Image.Image, focused: bool = True) -> None:
         self.img = img
+        self.win = WindowInfo("0x1", "mail", "Compose", "1", focused, 100, 100, 800, 600, 1.25)
+        self.focused_calls: list[str] = []
+
+    def focus_window(self, address: str) -> None:
+        self.focused_calls.append(address)
         self.win = WindowInfo("0x1", "mail", "Compose", "1", True, 100, 100, 800, 600, 1.25)
 
     def list_windows(self):
@@ -76,13 +81,20 @@ def test_daemon_socket_roundtrip_observe_act_cancel_and_omaviz_events(tmp_path: 
     img = Image.new("RGB", (1000, 750), (30, 30, 30))
     executed: list[tuple[str, tuple[int, int] | None]] = []
 
+    annotated: list[tuple[str, tuple[int, int] | None, tuple[int, int] | None, str | None]] = []
+
     class FakeExec:
         def execute(self, action, **kwargs):
             executed.append((action, kwargs.get("target_xy")))
             return {"status": "ok"}
 
+        def annotate_wayscriber(self, shape, **kwargs):
+            annotated.append((shape, kwargs.get("from_xy"), kwargs.get("to_xy"), kwargs.get("text")))
+            return {"status": "ok", "shape": shape}
+
+    comp = FakeCompositor(img, focused=False)
     svc = AutomationService(
-        compositor=FakeCompositor(img),
+        compositor=comp,
         perception=PerceptionEngine(ocr=FakeOcr(), detector=FakeDetector()),
         executor=FakeExec(),
         omaviz_sock=omaviz_sock,
@@ -98,10 +110,16 @@ def test_daemon_socket_roundtrip_observe_act_cancel_and_omaviz_events(tmp_path: 
         assert win_resp["ok"] is True
         assert win_resp["result"]["count"] == 1
 
-        obs_resp = _rpc_call(daemon_sock, "observe", {"ascii": True})
+        obs_resp = _rpc_call(daemon_sock, "observe", {"window": "0x1", "ascii": True})
         assert obs_resp["ok"] is True
         assert obs_resp["result"]["count"] == 2
+        assert comp.focused_calls == ["0x1"]
         frame_id = obs_resp["result"]["frame_id"]
+
+        ann_resp = _rpc_call(daemon_sock, "annotate", {"shape": "box", "target": 2, "frame_id": frame_id})
+        assert ann_resp["ok"] is True
+        assert annotated[0][0] == "box"
+        assert annotated[0][1] is not None and annotated[0][2] is not None
 
         # Element 1 is "Send" -> gated and cancelled by fake confirm_fn
         cancel_resp = _rpc_call(daemon_sock, "act", {"action": "click", "target": 1, "frame_id": frame_id})

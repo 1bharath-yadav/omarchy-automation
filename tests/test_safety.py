@@ -69,9 +69,13 @@ def test_esc_twice_timing_window_and_physical_input_abort():
     assert watcher.process_evdev_event(1, ESC_CODE, 1, 10.7) is True
     assert watcher.abort_event.is_set() is True
 
-    # kanata EV_REL echoes ignored, while kanata physical key press still aborts
+    # kanata EV_REL and expected synthetic codes ignored; unexpected kanata & physical keys still abort
     watcher.begin_run()
+    watcher.expect_synthetic_keys([272, 29], ttl_sec=0.4, now=10.8)
     assert watcher.process_evdev_event(2, 0, 10, 10.9, device_name="kanata") is False
+    assert watcher.process_evdev_event(1, 272, 1, 11.0, device_name="kanata") is False
+    assert watcher.process_evdev_event(1, 272, 1, 11.05, device_name="RAPOO Wireless") is True
+    watcher.begin_run()
     assert watcher.process_evdev_event(1, 30, 0, 11.0, device_name="kanata") is False
     assert watcher.process_evdev_event(1, 30, 1, 11.1, device_name="kanata") is True
     watcher.end_run()

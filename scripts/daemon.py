@@ -78,7 +78,13 @@ class AutomationService:
         self.perception = perception or PerceptionEngine()
         self.policy = policy or load_policy()
         self.watcher = watcher or AbortWatcher(cursor_fn=self.compositor.cursor_pos)
-        self.executor = executor or InputExecutor(on_cursor_move=self.watcher.set_expected_cursor)
+        has_layer_fn = getattr(self.compositor, "has_layer", None)
+        self.executor = executor or InputExecutor(
+            on_cursor_move=self.watcher.set_expected_cursor,
+            move_cursor=getattr(self.compositor, "move_cursor", None),
+            on_synthetic_keys=self.watcher.expect_synthetic_keys,
+            is_overlay_active=(lambda: has_layer_fn("wayscriber")) if callable(has_layer_fn) else None,
+        )
         self.omaviz_sock = omaviz_sock
         self.confirm_fn = confirm_fn
         self.model_ttl_sec = (
@@ -106,6 +112,8 @@ class AutomationService:
             return self._handle_observe(params)
         if method == "act":
             return self._handle_act(params)
+        if method == "annotate":
+            return self._handle_annotate(params)
         if method == "safety_status":
             return {
                 "evdev_active": self.watcher.evdev_active,
@@ -121,13 +129,24 @@ class AutomationService:
             return {"aborted": True, "had_active_run": was_busy}
         raise InputExecutionError("unknown_method", f"unknown RPC method {method!r}")
 
+    def _ensure_visible_focus(self, win: WindowInfo) -> bool:
+        has_special = getattr(self.compositor, "has_active_special", None)
+        if not win.focused or (callable(has_special) and has_special()):
+            switched = self.compositor.focus_window(win.address)
+            time.sleep(0.25 if switched else 0.08)
+            return True
+        return False
+
     def _handle_windows(self) -> dict[str, Any]:
         wins = [w.to_dict() for w in self.compositor.list_windows()]
         return {"count": len(wins), "total": len(wins), "windows": wins}
 
     def _handle_observe(self, params: dict[str, Any]) -> dict[str, Any]:
         emit_omaviz_event({"event": "status", "state": "observing", "text": "observing"}, self.omaviz_sock)
-        win = self.compositor.resolve_window(params.get("window"))
+        req_win = params.get("window")
+        win = self.compositor.resolve_window(req_win)
+        if req_win and self._ensure_visible_focus(win):
+            win = self.compositor.resolve_window(win.address)
         img = self.compositor.capture_window(win)
         parsed = self.perception.parse(
             img,
@@ -218,14 +237,14 @@ class AutomationService:
             from_xy, _ = self._resolve_spec(snap=snap, spec=params.get("from"))
             to_xy, _ = self._resolve_spec(snap=snap, spec=params.get("to"))
 
-            if snap is not None and win_addr == snap.window.address and any(
-                params.get(k) is not None for k in ("target", "cell", "from", "to")
-            ):
-                verify_window_bounds(
-                    self.compositor.list_windows(),
-                    snap.window.address,
-                    (snap.window.x, snap.window.y, snap.window.w, snap.window.h),
+            if win_addr:
+                expected_bounds = (
+                    (snap.window.x, snap.window.y, snap.window.w, snap.window.h)
+                    if (snap is not None and win_addr == snap.window.address)
+                    else None
                 )
+                cur_win = verify_window_bounds(self.compositor.list_windows(), str(win_addr), expected_bounds)
+                self._ensure_visible_focus(cur_win)
 
             app_name = snap.window.app if snap else ""
             label = target_el.label if target_el else ""
@@ -278,6 +297,79 @@ class AutomationService:
 
             res["window"] = win_addr or ""
             return res
+        finally:
+            self._act_lock.release()
+
+    def _resolve_box_logical(
+        self,
+        *,
+        snap: FrameSnapshot | None,
+        target: int | None = None,
+        cell: str | None = None,
+    ) -> tuple[int, int, int, int] | None:
+        if target is None and cell is None:
+            return None
+        if snap is None:
+            raise InputExecutionError("unknown_target", "no observe frame available; run observe first")
+        if target is not None:
+            el = next((item for item in snap.elements if item.id == int(target)), None)
+            if el is None:
+                raise InputExecutionError("unknown_target", f"target {target} not found in frame {snap.frame_id}")
+            bx1, by1, bx2, by2 = el.box
+        else:
+            bx1, by1, bx2, by2 = cell_bounds(str(cell), *snap.img_size)
+        lx1, ly1 = image_px_to_logical(bx1, by1, snap.window, snap.img_size)
+        lx2, ly2 = image_px_to_logical(bx2, by2, snap.window, snap.img_size)
+        return (lx1, ly1, lx2, ly2)
+
+    def _handle_annotate(self, params: dict[str, Any]) -> dict[str, Any]:
+        if not self._act_lock.acquire(blocking=False):
+            raise InputExecutionError("daemon_busy", "another act or annotate call is already running")
+        try:
+            shape = str(params.get("shape") or "")
+            if shape in ("clear", "hide"):
+                self.watcher.begin_run()
+                try:
+                    return self.executor.annotate_wayscriber(shape, abort_event=self.watcher.abort_event)
+                finally:
+                    self.watcher.end_run()
+
+            fid = params.get("frame_id") or self._last_frame_id
+            snap = self._frames.get(str(fid)) if fid else None
+            win_addr = params.get("window") or (snap.window.address if snap else None)
+            if win_addr:
+                cur_win = verify_window_bounds(self.compositor.list_windows(), str(win_addr), None)
+                self._ensure_visible_focus(cur_win)
+
+            from_xy, _ = self._resolve_spec(snap=snap, spec=params.get("from"))
+            to_xy, _ = self._resolve_spec(snap=snap, spec=params.get("to"))
+            xy_point, _ = self._resolve_spec(snap=snap, xy=params.get("xy"))
+            lbox = self._resolve_box_logical(snap=snap, target=params.get("target"), cell=params.get("cell"))
+
+            if shape in ("box", "circle", "line") and from_xy is None and lbox is not None:
+                pad = 6 if shape != "line" else 0
+                from_xy = (max(0, lbox[0] - pad), max(0, lbox[1] - pad))
+                to_xy = (lbox[2] + pad, lbox[3] + pad)
+            elif shape == "arrow" and (from_xy is None or to_xy is None) and lbox is not None:
+                to_xy = to_xy or (lbox[0], lbox[1])
+                from_xy = from_xy or (max(0, to_xy[0] - 70), max(0, to_xy[1] - 45))
+            elif shape == "text" and from_xy is None:
+                if xy_point is not None:
+                    from_xy = xy_point
+                elif lbox is not None:
+                    from_xy = (lbox[0], max(0, lbox[1] - 28))
+
+            self.watcher.begin_run(expected_cursor=from_xy)
+            try:
+                return self.executor.annotate_wayscriber(
+                    shape,
+                    from_xy=from_xy,
+                    to_xy=to_xy,
+                    text=params.get("text"),
+                    abort_event=self.watcher.abort_event,
+                )
+            finally:
+                self.watcher.end_run()
         finally:
             self._act_lock.release()
 

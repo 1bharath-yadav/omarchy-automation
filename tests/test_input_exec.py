@@ -105,3 +105,30 @@ def test_drag_failure_still_attempts_button_release():
     with pytest.raises(InputExecutionError):
         exec_.execute("drag", from_xy=(10, 10), to_xy=(200, 200))
     assert calls[-1] == ["ydotool", "click", "0x80"]
+
+
+def test_annotate_wayscriber_releases_modifiers_and_passthrough():
+    calls: list[list[str]] = []
+
+    def fake_run(argv, env):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    exec_ = InputExecutor(run_cmd=fake_run)
+    res = exec_.annotate_wayscriber("box", from_xy=(100, 100), to_xy=(220, 160))
+    assert res == {"status": "ok", "shape": "box"}
+    assert calls[0] == ["wayscriber", "--light-draw-on"]
+    assert ["ydotool", "key", "29:1"] in calls
+    assert calls[-2] == ["ydotool", "key", "29:0"]
+    assert calls[-1] == ["wayscriber", "--light-draw-off"]
+
+    calls.clear()
+    assert exec_.annotate_wayscriber("text", from_xy=(150, 120), text="Look here") == {"status": "ok", "shape": "text"}
+    assert ["wtype", "-k", "t"] in calls
+    assert ["wtype", "--", "Look here"] in calls
+    assert calls[-1] == ["wayscriber", "--light-draw-off"]
+
+    calls.clear()
+    hidden = InputExecutor(run_cmd=fake_run, is_overlay_active=lambda: False)
+    assert hidden.annotate_wayscriber("hide") == {"status": "ok", "shape": "hide"}
+    assert calls == [["wayscriber", "--light-draw-off"]]

@@ -117,9 +117,15 @@ class InputExecutor:
         *,
         run_cmd: Callable[[list[str], dict[str, str] | None], subprocess.CompletedProcess[str]] | None = None,
         on_cursor_move: Callable[[tuple[int, int]], None] | None = None,
+        move_cursor: Callable[[int, int], None] | None = None,
+        on_synthetic_keys: Callable[[list[int], float], None] | None = None,
+        is_overlay_active: Callable[[], bool] | None = None,
     ) -> None:
         self._run_cmd = run_cmd or self._default_run
         self._on_cursor_move = on_cursor_move
+        self._move_cursor = move_cursor
+        self._on_synthetic_keys = on_synthetic_keys
+        self._is_overlay_active = is_overlay_active
 
     @staticmethod
     def _default_run(argv: list[str], env: dict[str, str] | None) -> subprocess.CompletedProcess[str]:
@@ -134,7 +140,22 @@ class InputExecutor:
     def _move_abs(self, x: int, y: int, env: dict[str, str]) -> None:
         if self._on_cursor_move:
             self._on_cursor_move((x, y))
+        if self._move_cursor is not None:
+            self._move_cursor(x, y)
+            return
         self._exec(["ydotool", "mousemove", "--absolute", "--", str(x), str(y)], env)
+
+    def _mark_synthetic(self, codes: list[int], ttl_sec: float = 0.45) -> None:
+        if self._on_synthetic_keys is not None:
+            self._on_synthetic_keys(codes, ttl_sec)
+
+    def _click_btn(self, code_hex: str, env: dict[str, str], *, extra: list[str] | None = None, ttl_sec: float = 0.45) -> None:
+        self._mark_synthetic([272], ttl_sec)
+        cmd = ["ydotool", "click"]
+        if extra:
+            cmd.extend(extra)
+        cmd.append(code_hex)
+        self._exec(cmd, env)
 
     @staticmethod
     def _aborted(abort_event: threading.Event | None) -> bool:
@@ -164,8 +185,7 @@ class InputExecutor:
             time.sleep(0.015)
             if self._aborted(abort_event):
                 return {"status": "aborted_by_user"}
-            cmd = ["ydotool", "click", "0xC0"] if action == "click" else ["ydotool", "click", "-r", "2", "0xC0"]
-            self._exec(cmd, env)
+            self._click_btn("0xC0", env, extra=None if action == "click" else ["-r", "2"])
             return {"status": "ok"}
 
         if action == "drag":
@@ -176,7 +196,7 @@ class InputExecutor:
                 return {"status": "aborted_by_user"}
             button_held = False
             try:
-                self._exec(["ydotool", "click", "0x40"], env)
+                self._click_btn("0x40", env, ttl_sec=1.2)
                 button_held = True
                 segments = 8
                 for step in range(1, segments + 1):
@@ -186,13 +206,13 @@ class InputExecutor:
                     ny = round(from_xy[1] + (to_xy[1] - from_xy[1]) * (step / segments))
                     self._move_abs(nx, ny, env)
                     time.sleep(0.01)
-                self._exec(["ydotool", "click", "0x80"], env)
+                self._click_btn("0x80", env)
                 button_held = False
                 return {"status": "ok"}
             finally:
                 if button_held:
                     try:
-                        self._exec(["ydotool", "click", "0x80"], env)
+                        self._click_btn("0x80", env)
                     except InputExecutionError:
                         pass
 
@@ -220,7 +240,7 @@ class InputExecutor:
                 self._move_abs(target_xy[0], target_xy[1], env)
                 if self._aborted(abort_event):
                     return {"status": "aborted_by_user"}
-                self._exec(["ydotool", "click", "0xC0"], env)
+                self._click_btn("0xC0", env)
             if self._aborted(abort_event):
                 return {"status": "aborted_by_user"}
             self._exec(["wtype", "--", text], env)
@@ -233,10 +253,89 @@ class InputExecutor:
                 self._move_abs(target_xy[0], target_xy[1], env)
                 if self._aborted(abort_event):
                     return {"status": "aborted_by_user"}
-                self._exec(["ydotool", "click", "0xC0"], env)
+                self._click_btn("0xC0", env)
             if self._aborted(abort_event):
                 return {"status": "aborted_by_user"}
             self._exec(translate_wtype_chord(key), env)
             return {"status": "ok"}
 
         raise InputExecutionError("invalid_args", f"unknown action {action!r}")
+
+    def annotate_wayscriber(
+        self,
+        shape: str,
+        *,
+        from_xy: tuple[int, int] | None = None,
+        to_xy: tuple[int, int] | None = None,
+        text: str | None = None,
+        abort_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """Drive wayscriber light-passthrough overlay with grounded coordinates."""
+        env = ydotool_env()
+        if self._aborted(abort_event):
+            return {"status": "aborted_by_user"}
+        if shape == "hide":
+            self._exec(["wayscriber", "--light-draw-off"], env)
+            if self._is_overlay_active is None or self._is_overlay_active():
+                self._exec(["wayscriber", "--daemon-toggle"], env)
+            return {"status": "ok", "shape": "hide"}
+
+        self._exec(["wayscriber", "--light-draw-on"], env)
+        time.sleep(0.08)
+        mod_codes: list[int] = []
+        button_held = False
+        try:
+            if shape == "clear":
+                self._exec(["wtype", "-k", "e"], env)
+                return {"status": "ok", "shape": "clear"}
+
+            if shape == "text":
+                if from_xy is None or not text:
+                    raise InputExecutionError("invalid_args", "annotate text requires target coordinates and --text")
+                self._exec(["wtype", "-k", "t"], env)
+                time.sleep(0.04)
+                self._move_abs(from_xy[0], from_xy[1], env)
+                time.sleep(0.015)
+                self._click_btn("0xC0", env)
+                time.sleep(0.04)
+                self._exec(["wtype", "--", text], env)
+                self._exec(["wtype", "-k", "Return"], env)
+                return {"status": "ok", "shape": "text"}
+
+            drag_mods = {"box": [29], "circle": [15], "line": [42], "arrow": [29, 42]}
+            if shape not in drag_mods or from_xy is None or to_xy is None:
+                raise InputExecutionError("invalid_args", f"unsupported or incomplete annotate shape {shape!r}")
+            mod_codes = drag_mods[shape]
+            self._mark_synthetic([272, *mod_codes], 1.5)
+            self._exec(["ydotool", "key", *[f"{c}:1" for c in mod_codes]], env)
+            time.sleep(0.02)
+            self._move_abs(from_xy[0], from_xy[1], env)
+            time.sleep(0.015)
+            self._click_btn("0x40", env, ttl_sec=1.2)
+            button_held = True
+            for step in range(1, 7):
+                if self._aborted(abort_event):
+                    return {"status": "aborted_by_user"}
+                nx = round(from_xy[0] + (to_xy[0] - from_xy[0]) * (step / 6))
+                ny = round(from_xy[1] + (to_xy[1] - from_xy[1]) * (step / 6))
+                self._move_abs(nx, ny, env)
+                time.sleep(0.01)
+            self._click_btn("0x80", env)
+            button_held = False
+            return {"status": "ok", "shape": shape}
+        finally:
+            if button_held:
+                try:
+                    self._click_btn("0x80", env)
+                except InputExecutionError:
+                    pass
+            if mod_codes:
+                try:
+                    self._mark_synthetic(mod_codes, 0.45)
+                    self._exec(["ydotool", "key", *[f"{c}:0" for c in reversed(mod_codes)]], env)
+                except InputExecutionError:
+                    pass
+            try:
+                self._exec(["wayscriber", "--light-draw-off"], env)
+            except InputExecutionError:
+                pass
