@@ -77,30 +77,31 @@ def _confirm_via_shell_plugin(
     target_desc: str,
     timeout_sec: int,
 ) -> bool | None:
-    """Use the archer.safety-prompt Omarchy shell overlay if loaded; None on fallback."""
+    """Use the archer.hud (or legacy safety-prompt) Omarchy shell overlay; None on fallback."""
     req_id = uuid.uuid4().hex[:12]
-    payload = {
+    payload = json.dumps({
         "id": req_id,
         "subtitle": app or "On your laptop",
         "title": f"Allow {action} on {target_desc or 'target'}?",
         "timeoutMs": timeout_sec * 1000,
-    }
-    try:
-        proc = subprocess.run(
-            ["omarchy", "shell", "safety-prompt", "prompt", json.dumps(payload, separators=(",", ":"))],
-            capture_output=True,
-            text=True,
-            timeout=3,
-            check=False,
-        )
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        return None
-    if proc.returncode != 0:
-        return None
-    try:
-        info = json.loads(proc.stdout)
-        result_file = Path(str(info["resultFile"]))
-    except (json.JSONDecodeError, KeyError, TypeError):
+    }, separators=(",", ":"))
+    ipc_target: str | None = None
+    result_file: Path | None = None
+    for candidate in ("hud", "safety-prompt"):
+        try:
+            proc = subprocess.run(["omarchy", "shell", candidate, "prompt", payload], capture_output=True, text=True, timeout=3, check=False)
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            return None
+        if proc.returncode != 0:
+            continue
+        try:
+            info = json.loads(proc.stdout)
+            result_file = Path(str(info["resultFile"]))
+            ipc_target = candidate
+            break
+        except (json.JSONDecodeError, KeyError, TypeError):
+            continue
+    if ipc_target is None or result_file is None:
         return None
 
     deadline = time.monotonic() + timeout_sec + 1.5
@@ -115,7 +116,7 @@ def _confirm_via_shell_plugin(
             except (json.JSONDecodeError, OSError):
                 pass
         time.sleep(0.05)
-    subprocess.run(["omarchy", "shell", "safety-prompt", "cancel", req_id], capture_output=True, check=False)
+    subprocess.run(["omarchy", "shell", ipc_target, "cancel", req_id], capture_output=True, check=False)
     result_file.unlink(missing_ok=True)
     return False
 
@@ -185,6 +186,7 @@ class AbortWatcher:
         poll_interval_sec: float = 0.05,
     ) -> None:
         self.abort_event = threading.Event()
+        self.interrupt_event = threading.Event()
         self._active_run = threading.Event()
         self._stop = threading.Event()
         self._cursor_fn = cursor_fn
@@ -208,8 +210,10 @@ class AbortWatcher:
     def fallback_mode(self) -> str:
         return self._fallback_mode
 
-    def begin_run(self, expected_cursor: tuple[int, int] | None = None) -> None:
-        self.abort_event.clear()
+    def begin_run(self, expected_cursor: tuple[int, int] | None = None, *, clear_abort: bool = True) -> None:
+        if clear_abort:
+            self.abort_event.clear()
+        self.interrupt_event.clear()
         self._expected_cursor = expected_cursor
         self._active_run.set()
 
@@ -221,6 +225,9 @@ class AbortWatcher:
 
     def trigger_abort(self) -> None:
         self.abort_event.set()
+
+    def trigger_interrupt(self) -> None:
+        self.interrupt_event.set()
 
     def expect_synthetic_keys(
         self,
@@ -246,26 +253,28 @@ class AbortWatcher:
         *,
         device_name: str = "",
     ) -> bool:
-        """Process one non-virtual evdev event; returns True if abort triggered."""
-        if ev_type == 1 and ev_code == ESC_CODE and ev_value == 1:
-            if self._last_esc_ts and (now - self._last_esc_ts) <= self._esc_window:
-                self._last_esc_ts = 0.0
-                self.abort_event.set()
-                return True
-            self._last_esc_ts = now
+        """Process one non-virtual evdev event; Esc x 2 aborts, other physical input interrupts."""
+        if ev_type == 1 and ev_code == ESC_CODE:
+            if ev_value == 1:
+                if self._last_esc_ts and (now - self._last_esc_ts) <= self._esc_window:
+                    self._last_esc_ts = 0.0
+                    self.abort_event.set()
+                    return True
+                self._last_esc_ts = now
+            return False
         if self._active_run.is_set() and ev_type in (1, 2):
             low_name = device_name.lower()
             is_passthrough = any(tok in low_name for tok in self._ignore_rel_names)
             if ev_type == 1:
                 if ev_value == 0:
                     return False
-                if is_passthrough and ev_code != ESC_CODE:
+                if is_passthrough:
                     with self._synthetic_lock:
                         if self._synthetic_until.get(ev_code, 0.0) >= now:
                             return False
             if ev_type == 2 and (abs(ev_value) < 2 or is_passthrough):
                 return False
-            self.abort_event.set()
+            self.interrupt_event.set()
             return True
         return False
 
@@ -275,7 +284,7 @@ class AbortWatcher:
         dx = abs(current[0] - self._expected_cursor[0])
         dy = abs(current[1] - self._expected_cursor[1])
         if dx > self._cursor_delta or dy > self._cursor_delta:
-            self.abort_event.set()
+            self.interrupt_event.set()
             return True
         return False
 

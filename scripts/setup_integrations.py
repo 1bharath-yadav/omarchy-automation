@@ -53,14 +53,19 @@ Use `omarchy-automation` for non-AT-SPI GUI targeting, coordinate grounding, and
 ```sh
 omarchy-automation windows
 omarchy-automation observe --ascii
+omarchy-automation observe --find "Chart" --region C2:H8
+omarchy-automation observe --wait-change --timeout-ms 2000
+omarchy-automation observe --until-stable --stable-ms 300 --blink-tiles 1
 omarchy-automation observe --crop 14
-omarchy-automation act click --target 14
+omarchy-automation act click --target 14 --observe
+omarchy-automation act click --target 14 --expect-change
 omarchy-automation act drag --from id:14 --to cell:F4
 omarchy-automation act scroll --dir down --steps 4 --target 14
-omarchy-automation act type --target 15 --text "query"
+omarchy-automation act type --target 15 --text "query"   # auto-pastes formulas/edge-spaces
+omarchy-automation act paste --target 15 --text "=SUM(A1:A5)"
 omarchy-automation act press --key "Ctrl+Shift+C"
-omarchy-automation act run --stdin <<'EOF'
-{"steps":[{"action":"click","target":14},{"action":"wait","ms":150},{"action":"type","target":15,"text":"query"},{"action":"press","key":"Return"}]}
+omarchy-automation act run --observe --stdin <<'EOF'
+{"steps":[{"action":"click","target":14},{"action":"wait_text","text":"Ready","timeout_ms":1500},{"action":"paste","target":15,"text":"=SUM(A1:A5)"},{"action":"press","key":"Return"}]}
 EOF
 omarchy-automation annotate box --target 14
 omarchy-automation annotate arrow --target 14
@@ -68,17 +73,19 @@ omarchy-automation annotate text --target 14 --text "Click here"
 omarchy-automation annotate path --d "M 0 0 C 40 0 60 60 100 60" --target 14
 omarchy-automation annotate paste --image /tmp/chart.png --cell D4
 omarchy-automation annotate run --stdin <<'EOF'
-{"coord_space":"norm","anchor":"cell:C3","ops":[{"op":"style","color":"yellow"},{"op":"poly","center":[0.5,0.5],"radius":0.35,"sides":6},{"op":"text","xy":[0.5,0.9],"text":"Label"}]}
+{"coord_space":"norm","anchor":"cell:C3","ops":[{"op":"style","color":"yellow"},{"op":"box","from":[0.05,0.05],"to":[0.95,0.95]},{"op":"arrow","from":[0.1,0.9],"to":[0.6,0.5]},{"op":"text","xy":[0.5,0.9],"text":"Label"}]}
 EOF
 omarchy-automation annotate clear
 omarchy-automation annotate hide
 ```
 
+`annotate run` op keys: `box|circle|line|arrow` use `from`/`to`; `text|sticky` use `xy`/`text`; `poly` uses `center`/`radius`/`sides` (or `points`); `path` uses `d`; `paste` uses `image` (+ `xy`); `style` uses `color`.
+
 ## Grounding & Safety Rules
 
 - Never guess raw `(x, y)` coordinates when `observe` can assign `[ID]` targets (`clickable_text`, `icon` with neighbor hints) or `A1..H8` cells; use `--crop <id|cell>` for a native `512x512` close-up on ambiguous icon clusters.
-- Destructive or consequential actions (`delete`, `remove`, `send`, `submit`, `publish`, `purchase`, `sudo`) trigger a desktop confirmation prompt; treat `cancelled_by_user` as final and do not retry without user instruction.
-- Pressing `Esc` twice (`<=400ms`) or moving/typing physically aborts an active `act` run (`aborted_by_user`); emergency CLI abort: `omarchy-automation daemon abort`.
+- Destructive or consequential actions (`delete`, `remove`, `send`, `submit`, `publish`, `purchase`, `sudo`) trigger a desktop confirmation prompt (`archer.hud` / `safety-prompt`); treat `cancelled_by_user` as final and do not retry without user instruction.
+- Pressing `Esc` twice (`<=400ms`) or `omarchy-automation daemon abort` aborts an active run (`aborted_by_user`); physical non-`Esc` mouse/key input or `omarchy-automation daemon interrupt` pauses cleanly and returns `interrupted_by_user` with `remaining_steps` and a fresh `observe` snapshot.
 """
 
 
@@ -200,3 +207,25 @@ def install_systemd(home: Path | None = None) -> dict[str, str]:
         "legacy_removed": str(legacy_removed).lower(),
         "enabled": "true" if proc.returncode == 0 else "false",
     }
+
+
+def install_hypr_rule(home: Path | None = None) -> dict[str, str]:
+    root = home or Path.home()
+    cfg = (home / ".config") if home is not None else Path(os.environ.get("XDG_CONFIG_HOME", root / ".config"))
+    hypr_dir = cfg / "hypr"
+    hypr_dir.mkdir(parents=True, exist_ok=True)
+    rule_file = hypr_dir / "omarchy-hud.lua"
+    content = (
+        "-- Omarchy Agent HUD Quickshell overlay isolation rule.\n"
+        "hl.layer_rule({\n"
+        '    name = "omarchy-hud-overlay",\n'
+        '    match = { namespace = "^omarchy-hud$" },\n'
+        "    no_screen_share = false,\n"
+        "    no_anim = true,\n"
+        "    blur = false,\n"
+        "})\n"
+    )
+    changed = not rule_file.is_file() or rule_file.read_text(encoding="utf-8") != content
+    if changed:
+        rule_file.write_text(content, encoding="utf-8")
+    return {"rule_file": str(rule_file), "status": "updated" if changed else "unchanged"}

@@ -139,6 +139,49 @@ class CliTests(unittest.TestCase):
             self.assertEqual(cli.main(["safety", "rules", "--json"]), 0)
         self.assertIn("patterns", json.loads(out.getvalue()))
 
+        with patch.object(cli, "rpc_call", return_value={"status": "ok", "changed_tiles": 4, "frame_id": "f2", "count": 1, "total": 1, "elements": [{"id": 1, "kind": "clickable_text", "label": "Ok", "cell": "A1", "neighbor": ""}]}) as rpc:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cli.main(["act", "paste", "--text", " north ", "--target", "2", "--observe", "--expect-change"]), 0)
+            self.assertEqual(rpc.call_args.args[0], "act")
+            self.assertEqual(rpc.call_args.args[1]["action"], "paste")
+            self.assertEqual(rpc.call_args.args[1]["text"], " north ")
+            self.assertTrue(rpc.call_args.args[1]["observe"])
+            self.assertTrue(rpc.call_args.args[1]["expect_change"])
+            self.assertIn("frame_id: f2", out.getvalue())
+
+        with patch.object(cli, "rpc_call", return_value={"frame_id": "f3", "count": 1, "total": 5, "changed_tiles": 3, "cache_hit": False, "timed_out": False, "elements": [{"id": 4, "kind": "clickable_text", "label": "Chart", "cell": "C3", "neighbor": ""}]}) as rpc:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cli.main(["observe", "--find", "Chart", "--region", "C2:D4", "--wait-change", "--timeout-ms", "500"]), 0)
+            self.assertEqual(rpc.call_args.args[1]["find"], "Chart")
+            self.assertEqual(rpc.call_args.args[1]["region"], "C2:D4")
+            self.assertTrue(rpc.call_args.args[1]["wait_change"])
+            self.assertEqual(rpc.call_args.args[1]["timeout_ms"], 500)
+            self.assertIn("timed_out: false", out.getvalue())
+
+        from setup_integrations import render_skill_md
+        skill = render_skill_md()
+        self.assertIn("act paste", skill)
+        self.assertIn("--until-stable", skill)
+        self.assertIn("daemon interrupt", skill)
+        self.assertIn('"op":"box"', skill)
+
+        with patch.object(cli, "rpc_call", return_value={"interrupted": True, "had_active_run": True}) as rpc:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cli.main(["daemon", "interrupt"]), 0)
+            rpc.assert_called_once_with("interrupt", timeout=1.0)
+            self.assertIn("interrupted: true", out.getvalue())
+
+        with patch.object(cli, "rpc_call", return_value={"frame_id": "f4", "count": 1, "total": 1, "changed_tiles": 0, "cache_hit": True, "timed_out": False, "elements": []}) as rpc:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cli.main(["observe", "--until-stable", "--stable-ms", "200", "--blink-tiles", "2"]), 0)
+            self.assertTrue(rpc.call_args.args[1]["until_stable"])
+            self.assertEqual(rpc.call_args.args[1]["stable_ms"], 200)
+            self.assertEqual(rpc.call_args.args[1]["blink_tiles"], 2)
+
     def test_version_fast_path_ceiling_above_python_floor(self):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):

@@ -15,8 +15,10 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+from act_cli import handle_act, register_act_parser
 from annotate_cli import handle_annotate, register_annotate_parser
 from axi_format import emit_error, emit_home, emit_result
+from observe_cli import handle_observe, register_observe_parser
 from rpc_client import (
     DaemonUnavailableError,
     RpcCallError,
@@ -30,7 +32,6 @@ DESCRIPTION = "Discover Omarchy routes and run non-AT-SPI grounded desktop actio
 DEFAULT_FIELDS = ["route", "summary", "group"]
 ALL_FIELDS = ["route", "summary", "group", "args", "requires_sudo", "hidden"]
 WINDOW_DEFAULT_FIELDS = ["address", "app", "title", "workspace", "focused"]
-ELEMENT_DEFAULT_FIELDS = ["id", "kind", "label", "cell", "neighbor"]
 
 
 def _registry() -> list[dict]:
@@ -67,12 +68,15 @@ class AxiParser(argparse.ArgumentParser):
         raise SystemExit(2)
 
 
-def _add_act_target_flags(sub: argparse.ArgumentParser) -> None:
+def _add_act_target_flags(sub: argparse.ArgumentParser, *, for_act: bool = False) -> None:
     sub.add_argument("--target", type=int, help="element ID from observe")
     sub.add_argument("--cell", help="grid cell A1..H8 from observe")
     sub.add_argument("--xy", help="explicit logical x,y escape hatch")
     sub.add_argument("--window", help="target window address")
     sub.add_argument("--frame", help="frame_id from observe")
+    if for_act:
+        sub.add_argument("--observe", action="store_true", help="return fresh observe targets after execution")
+        sub.add_argument("--expect-change", action="store_true", help="report no_change if pixels do not change")
     sub.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="emit JSON instead of TOON")
 
 
@@ -99,45 +103,8 @@ def _parser() -> argparse.ArgumentParser:
     wins.add_argument("--no-daemon", action="store_true", help="query Hyprland directly without daemon")
     wins.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="emit JSON instead of TOON")
 
-    obs = sub.add_parser("observe", help="capture window and emit grounded UI targets", allow_abbrev=False)
-    obs.add_argument("--window", help="target window address")
-    obs.add_argument("--ascii", action="store_true", help="include 120x40 ASCII spatial canvas")
-    obs.add_argument("--crop", help="save 512x512 native crop around ID or cell")
-    obs.add_argument("--fields", help="comma-separated element fields")
-    obs.add_argument("--limit", type=int, default=100, help="maximum elements")
-    obs.add_argument("--no-daemon", action="store_true", help="parse inline without daemon")
-    obs.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="emit JSON instead of TOON")
-
-    act = sub.add_parser("act", help="execute gated desktop input action", allow_abbrev=False)
-    act_sub = act.add_subparsers(dest="act_action", parser_class=AxiParser)
-    for name in ("click", "dblclick"):
-        _add_act_target_flags(act_sub.add_parser(name, help=f"{name} on target", allow_abbrev=False))
-    drag = act_sub.add_parser("drag", help="drag from source spec to dest spec", allow_abbrev=False)
-    drag.add_argument("--from", dest="from_spec", required=True, help="source spec: id:<n>|cell:<A1>|xy:<x,y>")
-    drag.add_argument("--to", dest="to_spec", required=True, help="dest spec: id:<n>|cell:<A1>|xy:<x,y>")
-    drag.add_argument("--window", help="target window address")
-    drag.add_argument("--frame", help="frame_id from observe")
-    drag.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="emit JSON instead of TOON")
-    scroll = act_sub.add_parser("scroll", help="scroll wheel at target", allow_abbrev=False)
-    scroll.add_argument("--dir", dest="direction", required=True, choices=["up", "down", "left", "right"])
-    scroll.add_argument("--steps", type=int, default=3, help="scroll steps")
-    _add_act_target_flags(scroll)
-    typ = act_sub.add_parser("type", help="type literal text", allow_abbrev=False)
-    typ_grp = typ.add_mutually_exclusive_group(required=True)
-    typ_grp.add_argument("--text", help="literal text to type")
-    typ_grp.add_argument("--stdin", action="store_true", help="read text from stdin")
-    _add_act_target_flags(typ)
-    prs = act_sub.add_parser("press", help="press key or chord", allow_abbrev=False)
-    prs.add_argument("--key", required=True, help="key or chord, e.g. Ctrl+Shift+C")
-    _add_act_target_flags(prs)
-    act_run = act_sub.add_parser("run", help="run multi-step act JSON sequence (--stdin or --file)", allow_abbrev=False)
-    ar_grp = act_run.add_mutually_exclusive_group(required=True)
-    ar_grp.add_argument("--stdin", action="store_true", help="read steps JSON or JSONL from stdin")
-    ar_grp.add_argument("--file", help="read steps JSON or JSONL from file")
-    act_run.add_argument("--window", help="target window address")
-    act_run.add_argument("--frame", help="frame_id from observe")
-    act_run.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="emit JSON instead of TOON")
-
+    register_observe_parser(sub, AxiParser)
+    register_act_parser(sub, AxiParser, _add_act_target_flags)
     register_annotate_parser(sub, AxiParser, _add_act_target_flags)
 
     safety = sub.add_parser("safety", help="inspect safety rules and abort watcher", allow_abbrev=False)
@@ -151,18 +118,22 @@ def _parser() -> argparse.ArgumentParser:
     st = dmn_sub.add_parser("start", help="start daemon", allow_abbrev=False)
     st.add_argument("--foreground", action="store_true", help="run in foreground")
     st.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="emit JSON instead of TOON")
-    for name in ("stop", "status", "abort"):
+    for name in ("stop", "status", "abort", "interrupt"):
         p = dmn_sub.add_parser(name, help=f"{name} daemon", allow_abbrev=False)
         p.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="emit JSON instead of TOON")
 
-    setup = sub.add_parser("setup", help="install hooks, models, systemd, or verify SKILL.md", allow_abbrev=False)
-    setup.add_argument("--claude", action="store_true", help="install Claude Code SessionStart hook")
-    setup.add_argument("--codex", action="store_true", help="install Codex SessionStart hook")
-    setup.add_argument("--opencode", action="store_true", help="install OpenCode plugin")
-    setup.add_argument("--models", action="store_true", help="provision icon_detect_v3 OpenVINO IR weights")
+    setup = sub.add_parser("setup", help="install hooks, models, systemd, Hyprland rule, or verify SKILL.md", allow_abbrev=False)
+    for flg, htxt in (
+        ("--claude", "install Claude Code SessionStart hook"),
+        ("--codex", "install Codex SessionStart hook"),
+        ("--opencode", "install OpenCode plugin"),
+        ("--models", "provision icon_detect_v3 OpenVINO IR weights"),
+        ("--systemd", "install and enable user systemd service"),
+        ("--hypr", "install or update ~/.config/hypr/omarchy-hud.lua"),
+        ("--check", "verify SKILL.md matches generated output"),
+    ):
+        setup.add_argument(flg, action="store_true", help=htxt)
     setup.add_argument("--from-dir", help="local model directory for offline install")
-    setup.add_argument("--systemd", action="store_true", help="install and enable user systemd service")
-    setup.add_argument("--check", action="store_true", help="verify SKILL.md matches generated output")
     setup.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="emit JSON instead of TOON")
     return parser
 
@@ -285,101 +256,11 @@ def _maybe_reexec_venv() -> None:
 
 
 def _observe(args: argparse.Namespace) -> int:
-    allowed = ["id", "kind", "label", "cell", "neighbor", "box", "confidence", "dhash"]
-    try:
-        fields = _parse_fields(args.fields, ELEMENT_DEFAULT_FIELDS, allowed, "omarchy-automation observe --help")
-        if args.no_daemon:
-            _maybe_reexec_venv()
-            from daemon import AutomationService
-
-            res = AutomationService().handle("observe", {"window": args.window, "ascii": args.ascii, "crop": args.crop, "limit": args.limit})
-        else:
-            res = rpc_call("observe", {"window": args.window, "ascii": args.ascii, "crop": args.crop, "limit": args.limit}, timeout=45.0)
-    except ValueError as exc:
-        emit_error(str(exc), as_json=args.json, help_cmd="omarchy-automation observe --help")
-        return 2
-    except DaemonUnavailableError as exc:
-        emit_error(str(exc), as_json=args.json, help_cmd="Run `omarchy-automation daemon start` (or pass `--no-daemon`)")
-        return 1
-    except (RpcCallError, RuntimeError, OSError) as exc:
-        emit_error(str(exc), as_json=args.json, code=getattr(exc, "code", "error"), help_cmd=getattr(exc, "help_cmd", None))
-        return 1
-
-    elems = res.get("elements", [])[: args.limit]
-    payload: dict[str, Any] = {
-        "frame_id": res.get("frame_id"),
-        "count": len(elems),
-        "total": res.get("total", len(elems)),
-        "changed_tiles": res.get("changed_tiles", 0),
-        "cache_hit": res.get("cache_hit", False),
-        "elements": [{f: el.get(f) for f in fields if f in el} for el in elems],
-    }
-    if "ascii_map" in res:
-        payload["ascii_map"] = res["ascii_map"]
-    if "crop_path" in res:
-        payload["crop_path"] = res["crop_path"]
-    helps = []
-    if res.get("total", len(elems)) > len(elems):
-        helps.append(f"Run `omarchy-automation observe --limit {res['total']}` to see all {res['total']} targets.")
-    helps.append("Run `omarchy-automation observe --crop <id|cell>` for a 512x512 zoom crop.")
-    emit_result(payload, root_name="observe", as_json=args.json, helps=helps)
-    return 0
+    return handle_observe(args, parse_fields_fn=_parse_fields, maybe_reexec_venv_fn=_maybe_reexec_venv, rpc_call_fn=rpc_call, emit_error_fn=emit_error, emit_result_fn=emit_result, daemon_err_cls=DaemonUnavailableError, rpc_err_cls=RpcCallError)
 
 
 def _act(args: argparse.Namespace) -> int:
-    if not args.act_action:
-        emit_error("act subcommand required (click|dblclick|drag|scroll|type|press|run)", as_json=args.json, help_cmd="omarchy-automation act --help")
-        return 2
-    params: dict[str, Any] = {"action": args.act_action, "window": getattr(args, "window", None), "frame_id": getattr(args, "frame", None)}
-    timeout = 60.0
-    if args.act_action == "run":
-        try:
-            raw = sys.stdin.read() if args.stdin else Path(args.file).read_text(encoding="utf-8")
-            parsed = json.loads(raw)
-            steps = parsed if isinstance(parsed, list) else parsed.get("steps")
-            if not isinstance(steps, list) or not steps:
-                raise ValueError("expected non-empty 'steps' JSON array")
-            params["steps"] = steps
-            if isinstance(parsed, dict):
-                params["window"] = params["window"] or parsed.get("window")
-                params["frame_id"] = params["frame_id"] or parsed.get("frame_id")
-            timeout = 120.0
-        except (ValueError, OSError, json.JSONDecodeError) as exc:
-            emit_error(f"invalid act run payload: {exc}", as_json=args.json, code="usage_error")
-            return 2
-    if args.act_action in ("click", "dblclick", "scroll", "type", "press"):
-        if getattr(args, "target", None) is not None:
-            params["target"] = args.target
-        if getattr(args, "cell", None) is not None:
-            params["cell"] = args.cell
-        if getattr(args, "xy", None) is not None:
-            try:
-                px, py = [int(v.strip()) for v in args.xy.split(",")]
-                params["xy"] = [px, py]
-            except ValueError:
-                emit_error("invalid --xy format; expected X,Y", as_json=args.json, code="usage_error")
-                return 2
-    if args.act_action == "drag":
-        params["from"] = args.from_spec
-        params["to"] = args.to_spec
-    if args.act_action == "scroll":
-        params["dir"] = args.direction
-        params["steps"] = args.steps
-    if args.act_action == "type":
-        params["text"] = sys.stdin.read() if args.stdin else args.text
-    if args.act_action == "press":
-        params["key"] = args.key
-
-    try:
-        res = rpc_call("act", params, timeout=timeout)
-    except DaemonUnavailableError as exc:
-        emit_error(str(exc), as_json=args.json, help_cmd="Run `omarchy-automation daemon start`")
-        return 1
-    except RpcCallError as exc:
-        emit_error(str(exc), as_json=args.json, code=exc.code, help_cmd=exc.help_cmd)
-        return 1
-    emit_result(res, root_name="act", as_json=args.json)
-    return 1 if (res.get("strict_exit") and res.get("status") in ("cancelled_by_user", "aborted_by_user")) else 0
+    return handle_act(args, rpc_call_fn=rpc_call, emit_error_fn=emit_error, emit_result_fn=emit_result, daemon_err_cls=DaemonUnavailableError, rpc_err_cls=RpcCallError)
 
 
 def _annotate(args: argparse.Namespace) -> int:
@@ -393,15 +274,15 @@ def _safety(args: argparse.Namespace) -> int:
         pol = load_policy()
         emit_result({"rules_path": str(pol.rules_path), "strict_exit": pol.strict_exit, "prompt_timeout_sec": pol.prompt_timeout_sec, "patterns": list(pol.patterns), "allow_apps": list(pol.allow_apps)}, root_name="rules", as_json=args.json)
         return 0
-    if args.safety_cmd == "status":
-        try:
-            emit_result(rpc_call("safety_status"), root_name="safety", as_json=args.json)
-            return 0
-        except DaemonUnavailableError as exc:
-            emit_error(str(exc), as_json=args.json, help_cmd="Run `omarchy-automation daemon start`")
-            return 1
-    emit_error("safety subcommand required (status|rules)", as_json=args.json, help_cmd="omarchy-automation safety --help")
-    return 2
+    if args.safety_cmd != "status":
+        emit_error("safety subcommand required (status|rules)", as_json=args.json, help_cmd="omarchy-automation safety --help")
+        return 2
+    try:
+        emit_result(rpc_call("safety_status"), root_name="safety", as_json=args.json)
+        return 0
+    except DaemonUnavailableError as exc:
+        emit_error(str(exc), as_json=args.json, help_cmd="Run `omarchy-automation daemon start`")
+        return 1
 
 
 def _daemon(args: argparse.Namespace) -> int:
@@ -413,40 +294,43 @@ def _daemon(args: argparse.Namespace) -> int:
             serve_forever()
             return 0
         start_daemon_background()
-        emit_result({"daemon": "starting", "socket": str(daemon_socket_path())}, root_name="daemon", as_json=args.json)
-        return 0
-    if cmd == "status":
+        payload: dict[str, Any] = {"daemon": "starting", "socket": str(daemon_socket_path())}
+    elif cmd == "status":
         try:
-            emit_result({"running": True, **rpc_call("safety_status", timeout=1.0)}, root_name="daemon", as_json=args.json)
-            return 0
+            payload = {"running": True, **rpc_call("safety_status", timeout=1.0)}
         except DaemonUnavailableError:
-            emit_result({"running": False, "socket": str(daemon_socket_path())}, root_name="daemon", as_json=args.json)
-            return 0
-    if cmd == "abort":
+            payload = {"running": False, "socket": str(daemon_socket_path())}
+    elif cmd in ("abort", "interrupt"):
         try:
-            emit_result(rpc_call("abort", timeout=1.0), root_name="daemon", as_json=args.json)
-            return 0
+            payload = rpc_call(cmd, timeout=1.0)
         except DaemonUnavailableError:
-            emit_result({"aborted": False, "had_active_run": False, "note": "daemon stopped (no-op)"}, root_name="daemon", as_json=args.json)
-            return 0
-    if cmd == "stop":
+            key = "aborted" if cmd == "abort" else "interrupted"
+            payload = {key: False, "had_active_run": False, "note": "daemon stopped (no-op)"}
+    elif cmd == "stop":
         sock = daemon_socket_path()
-        if not sock.exists():
-            emit_result({"stopped": True, "note": "already stopped (no-op)"}, root_name="daemon", as_json=args.json)
-            return 0
-        subprocess.run(["pkill", "-f", "scripts/daemon.py"], capture_output=True, check=False)
-        emit_result({"stopped": True}, root_name="daemon", as_json=args.json)
-        return 0
-    emit_error("daemon subcommand required (start|stop|status|abort)", as_json=args.json, help_cmd="omarchy-automation daemon --help")
-    return 2
+        if sock.exists():
+            subprocess.run(["pkill", "-f", "scripts/daemon.py"], capture_output=True, check=False)
+            payload = {"stopped": True}
+        else:
+            payload = {"stopped": True, "note": "already stopped (no-op)"}
+    else:
+        emit_error("daemon subcommand required (start|stop|status|abort|interrupt)", as_json=args.json, help_cmd="omarchy-automation daemon --help")
+        return 2
+    emit_result(payload, root_name="daemon", as_json=args.json)
+    return 0
 
 
 def _setup(args: argparse.Namespace) -> int:
-    from setup_integrations import check_skill_md, install_hooks, install_systemd, write_skill_md
+    from setup_integrations import (
+        check_skill_md,
+        install_hooks,
+        install_hypr_rule,
+        install_systemd,
+        write_skill_md,
+    )
 
     if args.check:
-        ok = check_skill_md()
-        if not ok:
+        if not check_skill_md():
             emit_error("SKILL.md is out of date", as_json=args.json, help_cmd="Run `omarchy-automation setup` to regenerate SKILL.md", code="stale_skill")
             return 1
         emit_result({"skill_in_sync": True}, root_name="setup", as_json=args.json)
@@ -459,7 +343,9 @@ def _setup(args: argparse.Namespace) -> int:
         out["models"] = provision_icon_detect_v3(from_dir=Path(args.from_dir) if args.from_dir else None)
     if args.systemd:
         out["systemd"] = install_systemd()
-    if args.claude or args.codex or args.opencode or (not args.models and not args.systemd):
+    if getattr(args, "hypr", False):
+        out["hypr"] = install_hypr_rule()
+    if args.claude or args.codex or args.opencode or (not args.models and not args.systemd and not getattr(args, "hypr", False)):
         write_skill_md()
         out["hooks"] = install_hooks(claude=args.claude, codex=args.codex, opencode=args.opencode)
         out["skill"] = "updated"
@@ -478,10 +364,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     dispatch = {"commands": _list, "run": _run, "windows": _windows, "observe": _observe, "act": _act, "annotate": _annotate, "safety": _safety, "daemon": _daemon, "setup": _setup}
     handler = dispatch.get(args.command)
-    if handler is None:
-        parser.print_help(sys.stdout)
-        return 0
-    return handler(args)
+    return handler(args) if handler else (parser.print_help(sys.stdout) or 0)
 
 
 if __name__ == "__main__":

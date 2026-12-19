@@ -8,6 +8,7 @@ from pathlib import Path
 
 from compositor import WindowInfo
 from daemon import AutomationService, _UnixRpcServer
+from input_exec import InputExecutionError
 from perception import PerceptionEngine
 from PIL import Image
 
@@ -54,33 +55,23 @@ def _rpc_call(sock_path: Path, method: str, params: dict | None = None) -> dict:
         return json.loads(line)
 
 
-def test_daemon_socket_roundtrip_observe_act_cancel_and_omaviz_events(tmp_path: Path):
-    omaviz_sock = tmp_path / "omaviz.sock"
-    omaviz_events: list[dict] = []
+class FakeHud:
+    def __init__(self) -> None:
+        self.events: list[tuple[str, dict]] = []
 
-    def _omaviz_listener():
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
-            srv.bind(str(omaviz_sock))
-            srv.listen(8)
-            srv.settimeout(2.0)
-            while True:
-                try:
-                    conn, _ = srv.accept()
-                except TimeoutError:
-                    break
-                except OSError:
-                    break
-                with conn:
-                    data = conn.recv(4096).decode("utf-8").strip()
-                    if data:
-                        omaviz_events.append(json.loads(data))
+    def banner(self, **kw) -> None:
+        self.events.append(("banner", kw))
 
-    ov_thread = threading.Thread(target=_omaviz_listener, daemon=True)
-    ov_thread.start()
+    def clear(self) -> None:
+        self.events.append(("clear", {}))
 
+    def close(self) -> None:
+        self.events.append(("close", {}))
+
+
+def test_daemon_socket_roundtrip_observe_act_cancel_and_hud_events(tmp_path: Path):
     img = Image.new("RGB", (1000, 750), (30, 30, 30))
     executed: list[tuple[str, tuple[int, int] | None]] = []
-
     annotated: list[tuple[str, tuple[int, int] | None, tuple[int, int] | None, str | None]] = []
     batches: list[dict] = []
 
@@ -97,12 +88,13 @@ def test_daemon_socket_roundtrip_observe_act_cancel_and_omaviz_events(tmp_path: 
             batches.append(kwargs)
             return {"status": "ok", "ops_executed": len(kwargs.get("ops") or []), "committed_undos": 1, "board": kwargs.get("board", "transparent")}
 
+    fake_hud = FakeHud()
     comp = FakeCompositor(img, focused=False)
     svc = AutomationService(
         compositor=comp,
         perception=PerceptionEngine(ocr=FakeOcr(), detector=FakeDetector()),
         executor=FakeExec(),
-        omaviz_sock=omaviz_sock,
+        hud=fake_hud,  # type: ignore[arg-type]
         confirm_fn=lambda **kw: kw["target_desc"] != "Send",
         model_ttl_sec=0.01,
     )
@@ -174,5 +166,176 @@ def test_daemon_socket_roundtrip_observe_act_cancel_and_omaviz_events(tmp_path: 
         server.shutdown()
         server.server_close()
 
-    assert any(ev.get("event") == "highlight" for ev in omaviz_events)
-    assert any(ev.get("event") == "clear" for ev in omaviz_events)
+    assert any(kind == "banner" for kind, _ in fake_hud.events)
+    assert any(kind == "clear" for kind, _ in fake_hud.events)
+
+
+def test_observe_wait_filter_and_act_expect_change_and_post_observe(tmp_path: Path):
+    from PIL import ImageDraw
+
+    img1 = Image.new("RGB", (1000, 750), (30, 30, 30))
+    img2 = img1.copy()
+    ImageDraw.Draw(img2).rectangle([300, 100, 420, 160], fill=(200, 200, 200))
+
+    class SteppingCompositor(FakeCompositor):
+        def __init__(self) -> None:
+            super().__init__(img1, focused=True)
+            self.frames = [img1, img2]
+            self.idx = 0
+
+        def capture_window(self, win):
+            cur = self.frames[min(self.idx, len(self.frames) - 1)]
+            if self.idx + 1 < len(self.frames):
+                self.idx += 1
+            return cur
+
+    class MultiOcr:
+        def detect(self, image):
+            base = [((100, 100, 200, 140), "Send", 0.99), ((300, 100, 400, 140), "Save", 0.99)]
+            px = image.getpixel((350, 120))
+            if px[0] > 100:
+                base.append(((300, 220, 420, 260), "Ready", 0.99))
+            return base
+
+    class FakeExec:
+        def execute(self, action, **kwargs):
+            return {"status": "ok"}
+
+    comp = SteppingCompositor()
+    svc = AutomationService(
+        compositor=comp,
+        perception=PerceptionEngine(ocr=MultiOcr(), detector=FakeDetector()),
+        executor=FakeExec(),
+        hud=FakeHud(),  # type: ignore[arg-type]
+    )
+
+    waited = svc.handle("observe", {"window": "0x1", "wait_text": "Ready", "timeout_ms": 500, "poll_ms": 1, "find": "Ready", "region": "C2:D4"})
+    assert waited["timed_out"] is False
+    assert waited["total"] == 3
+    assert [e["label"] for e in waited["elements"]] == ["Ready"]
+    assert waited["elements"][0]["id"] == 3
+
+    # Static frame with expect_change=True reports no_change cleanly
+    comp.frames = [img2]
+    comp.idx = 0
+    no_chg = svc.handle("act", {"action": "click", "target": 2, "frame_id": waited["frame_id"], "expect_change": True})
+    assert no_chg["status"] == "no_change"
+    assert no_chg["changed_tiles"] == 0
+
+    # act with observe=True returns fresh frame_id and elements in one call
+    with_obs = svc.handle("act", {"action": "paste", "text": "=SUM(A1:A3)", "window": "0x1", "observe": True})
+    assert with_obs["status"] == "ok"
+    assert with_obs["frame_id"] != waited["frame_id"]
+    assert len(with_obs["elements"]) == 3
+
+
+def test_cross_window_run_resets_frame_and_stateless_interrupt_returns_remaining(tmp_path: Path):
+    w1 = WindowInfo("0x1", "browser", "Dash", "1", True, 0, 0, 800, 600, 1.0)
+    w2 = WindowInfo("0x2", "sheets", "Sheet1", "1", False, 800, 0, 800, 600, 1.0)
+    img = Image.new("RGB", (800, 600), (20, 20, 20))
+
+    class MultiWinComp:
+        def __init__(self) -> None:
+            self.wins = [w1, w2]
+            self.focused = "0x1"
+
+        def list_windows(self):
+            return [WindowInfo(w.address, w.app, w.title, w.workspace, w.address == self.focused, w.x, w.y, w.w, w.h, w.scale) for w in self.wins]
+
+        def resolve_window(self, address=None):
+            for w in self.list_windows():
+                if (address and w.address == address) or (not address and w.focused):
+                    return w
+            return self.list_windows()[0]
+
+        def focus_window(self, address: str) -> bool:
+            self.focused = address
+            return False
+
+        def capture_window(self, win):
+            return img
+
+        def cursor_pos(self):
+            return (100, 100)
+
+    class InterruptingExec:
+        def __init__(self, svc_holder: dict) -> None:
+            self.calls = 0
+            self.svc_holder = svc_holder
+
+        def execute(self, action, **kwargs):
+            self.calls += 1
+            if self.calls == 2:
+                self.svc_holder["svc"].watcher.trigger_interrupt()
+                return {"status": "interrupted_by_user"}
+            return {"status": "ok"}
+
+    holder: dict = {}
+    svc = AutomationService(
+        compositor=MultiWinComp(),  # type: ignore[arg-type]
+        perception=PerceptionEngine(ocr=FakeOcr(), detector=FakeDetector()),
+        executor=InterruptingExec(holder),  # type: ignore[arg-type]
+        hud=FakeHud(),  # type: ignore[arg-type]
+    )
+    holder["svc"] = svc
+
+    obs1 = svc.handle("observe", {"window": "0x1"})
+    # Switch to 0x2 with inherited frame_id from 0x1 -> run_engine drops stale frame_id so cell:B2/observe on 0x2 works,
+    # then interrupts on step 3 returning remaining_steps + fresh snapshot.
+    res = svc.handle("act", {
+        "action": "run",
+        "window": "0x1",
+        "frame_id": obs1["frame_id"],
+        "steps": [
+            {"action": "click", "target": 2},
+            {"action": "observe", "window": "0x2"},
+            {"action": "click", "target": 2},
+            {"action": "press", "key": "Return"},
+        ],
+    })
+    assert res["status"] == "interrupted_by_user"
+    assert res["steps_executed"] == 2
+    assert len(res["remaining_steps"]) == 2
+    assert res["remaining_steps"][0]["action"] == "click"
+    assert res["window"] == "0x2"
+    assert res["frame_id"] != obs1["frame_id"]
+
+    # Implicit _last_frame_id from 0x1 must NOT be used when acting on 0x2 by target ID
+    import pytest
+    svc.handle("observe", {"window": "0x1"})
+    with pytest.raises(InputExecutionError) as exc_info:
+        svc.handle("act", {"action": "click", "target": 2, "window": "0x2"})
+    assert exc_info.value.code == "unknown_target"
+
+    # Active observe blocks TTL unload
+    svc._active_observes = 1
+    svc._last_observe_ts = 1.0
+    assert svc.maybe_unload_models(now=9999.0) is False
+
+
+def test_numpy_rgb_compositor_cell_resolution_and_img_size(tmp_path: Path):
+    import numpy as np
+
+    arr = np.zeros((750, 1000, 3), dtype=np.uint8)
+
+    class RgbCompositor(FakeCompositor):
+        def capture_window_rgb(self, win):
+            return arr
+
+    executed: list[tuple[str, tuple[int, int] | None]] = []
+
+    class FakeExec:
+        def execute(self, action, **kwargs):
+            executed.append((action, kwargs.get("target_xy")))
+            return {"status": "ok"}
+
+    svc = AutomationService(
+        compositor=RgbCompositor(Image.new("RGB", (1000, 750))),
+        perception=PerceptionEngine(ocr=FakeOcr(), detector=FakeDetector()),
+        executor=FakeExec(),  # type: ignore[arg-type]
+        hud=FakeHud(),  # type: ignore[arg-type]
+    )
+    obs = svc.handle("observe", {"window": "0x1"})
+    res = svc.handle("act", {"action": "click", "cell": "D4", "window": "0x1", "frame_id": obs["frame_id"]})
+    assert res["status"] == "ok"
+    assert executed[0][0] == "click" and executed[0][1] is not None

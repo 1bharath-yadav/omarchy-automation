@@ -132,3 +132,76 @@ def test_annotate_wayscriber_releases_modifiers_and_passthrough():
     hidden = InputExecutor(run_cmd=fake_run, is_overlay_active=lambda: False)
     assert hidden.annotate_wayscriber("hide") == {"status": "ok", "shape": "hide"}
     assert calls == [["wayscriber", "--light-draw-off"]]
+
+
+def test_paste_and_formula_type_use_clipboard_and_restore():
+    calls: list[list[str]] = []
+    clip_calls: list[tuple[list[str], bytes | None]] = []
+
+    def fake_run(argv, env):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    def fake_clip(argv, **kwargs):
+        clip_calls.append((list(argv), kwargs.get("input")))
+        if argv == ["wl-paste", "--list-types"]:
+            return subprocess.CompletedProcess(argv, 0, stdout=b"text/plain\n", stderr=b"")
+        if argv[:2] == ["wl-paste", "--no-newline"]:
+            return subprocess.CompletedProcess(argv, 0, stdout=b"prev-clip", stderr=b"")
+        return subprocess.CompletedProcess(argv, 0, stdout=b"", stderr=b"")
+
+    exec_ = InputExecutor(run_cmd=fake_run, clipboard_runner=fake_clip)
+    res = exec_.execute("paste", target_xy=(120, 80), text=" north ")
+    assert res == {"status": "ok"}
+    assert calls[0] == ["ydotool", "mousemove", "--absolute", "--", "120", "80"]
+    assert calls[1] == ["ydotool", "click", "0xC0"]
+    assert calls[2] == ["wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl"]
+    assert clip_calls[2] == (["wl-copy", "--type", "text/plain;charset=utf-8"], b" north ")
+    assert clip_calls[-1] == (["wl-copy", "--type", "text/plain"], b"prev-clip")
+
+    calls.clear()
+    clip_calls.clear()
+    assert exec_.execute("type", text="=IF(OR(ISBLANK(E2),E2<0),ROUND(D2*0.6,0),MAX(0,E2))") == {"status": "ok"}
+    assert ["wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl"] in calls
+    assert any(args[:2] == ["wl-copy", "--type"] and b"=IF(" in (payload or b"") for args, payload in clip_calls)
+
+    calls.clear()
+    assert exec_.execute("type", text="plain") == {"status": "ok"}
+    assert calls == [["wtype", "--", "plain"]]
+
+
+def test_drag_interrupt_releases_button_and_marks_post_move_synthetic():
+    calls: list[list[str]] = []
+    events: list[tuple[str, object]] = []
+    interrupt = threading.Event()
+
+    def fake_run(argv, env):
+        calls.append(argv)
+        events.append(("cmd", list(argv)))
+        if argv == ["ydotool", "click", "0x40"]:
+            interrupt.set()
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    exec_ = InputExecutor(
+        run_cmd=fake_run,
+        on_cursor_move=lambda pos: events.append(("cursor", pos)),
+        on_synthetic_keys=lambda codes, ttl: events.append(("synth", list(codes))),
+    )
+    res = exec_.execute("drag", from_xy=(10, 10), to_xy=(200, 200), interrupt_event=interrupt)
+    assert res == {"status": "interrupted_by_user"}
+    assert calls[-1] == ["ydotool", "click", "0x80"]
+    # Expected cursor update recorded after mousemove completes
+    mv_idx = next(i for i, e in enumerate(events) if e[0] == "cmd" and e[1][:2] == ["ydotool", "mousemove"])
+    cur_idx = next(i for i, e in enumerate(events) if e[0] == "cursor")
+    assert cur_idx > mv_idx
+
+    events.clear()
+    assert exec_.execute("press", key="Ctrl+n") == {"status": "ok"}
+    assert any(e[0] == "synth" and 29 in e[1] and 49 in e[1] for e in events)
+
+    # Scoped synthetic codes for literal typing must NOT blanket-mask unrelated keys like 'k' (37)
+    events.clear()
+    assert exec_.execute("type", text="hi") == {"status": "ok"}
+    synth_codes = [c for kind, payload in events if kind == "synth" for c in payload]
+    assert 35 in synth_codes and 23 in synth_codes  # h=35, i=23
+    assert 37 not in synth_codes  # 'k' stays unmasked

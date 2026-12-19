@@ -65,19 +65,29 @@ def test_esc_twice_timing_window_and_physical_input_abort():
     assert watcher.process_evdev_event(1, ESC_CODE, 1, 10.5) is False
     assert watcher.abort_event.is_set() is False
 
-    # Two Esc presses 0.2s apart -> abort!
+    # Two Esc presses 0.2s apart -> hard abort!
     assert watcher.process_evdev_event(1, ESC_CODE, 1, 10.7) is True
     assert watcher.abort_event.is_set() is True
 
-    # kanata EV_REL and expected synthetic codes ignored; unexpected kanata & physical keys still abort
+    # First Esc during active run must NOT trigger interrupt_event so Escx2 stays reachable
+    watcher.begin_run()
+    assert watcher.process_evdev_event(1, ESC_CODE, 1, 10.75) is False
+    assert watcher.interrupt_event.is_set() is False
+    assert watcher.abort_event.is_set() is False
+    assert watcher.process_evdev_event(1, ESC_CODE, 1, 10.95) is True
+    assert watcher.abort_event.is_set() is True
+
+    # kanata EV_REL and expected synthetic codes ignored; unexpected kanata & physical keys trigger interrupt_event
     watcher.begin_run()
     watcher.expect_synthetic_keys([272, 29], ttl_sec=0.4, now=10.8)
     assert watcher.process_evdev_event(2, 0, 10, 10.9, device_name="kanata") is False
     assert watcher.process_evdev_event(1, 272, 1, 11.0, device_name="kanata") is False
     assert watcher.process_evdev_event(1, 272, 1, 11.05, device_name="RAPOO Wireless") is True
+    assert watcher.interrupt_event.is_set() is True
     watcher.begin_run()
     assert watcher.process_evdev_event(1, 30, 0, 11.0, device_name="kanata") is False
     assert watcher.process_evdev_event(1, 30, 1, 11.1, device_name="kanata") is True
+    assert watcher.interrupt_event.is_set() is True
     watcher.end_run()
 
 
@@ -85,7 +95,7 @@ def test_cursor_delta_fallback_threshold():
     watcher = AbortWatcher(cursor_delta_px=12)
     watcher.begin_run(expected_cursor=(500, 500))
     assert watcher.check_cursor_delta((508, 504)) is False
-    assert watcher.abort_event.is_set() is False
+    assert watcher.interrupt_event.is_set() is False
     assert watcher.check_cursor_delta((520, 500)) is True
-    assert watcher.abort_event.is_set() is True
+    assert watcher.interrupt_event.is_set() is True
     watcher.end_run()

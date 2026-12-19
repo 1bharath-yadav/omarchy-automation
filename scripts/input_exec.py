@@ -11,6 +11,7 @@ from typing import Any
 
 from annotate_wayscriber import WayscriberController
 from compositor import WindowInfo
+from wayscriber_keymap import restore_clipboard, snapshot_clipboard
 
 MODIFIER_ALIASES = {
     "ctrl": "ctrl",
@@ -43,6 +44,55 @@ KEY_ALIASES = {
     "pageup": "Prior",
     "pagedown": "Next",
 }
+
+_MOD_EVDEV = {"ctrl": (29, 97), "shift": (42, 54), "alt": (56, 100), "altgr": (100,), "win": (125,)}
+_CHAR_EVDEV = {
+    **dict(zip("1234567890-=", [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13])),
+    **dict(zip("!@#$%^&*()_+", [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13])),
+    **dict(zip("qwertyuiop[]", [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27])),
+    **dict(zip("asdfghjkl;'`", [30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41])),
+    **dict(zip("zxcvbnm,./", [44, 45, 46, 47, 48, 49, 50, 51, 52, 53])),
+    "{": 26, "}": 27, "\\": 43, "|": 43, ":": 39, '"': 40, "~": 41, "<": 51, ">": 52, "?": 53, " ": 57, "\n": 28, "\t": 15,
+}
+_KEY_EVDEV = {
+    "return": 28, "enter": 28, "tab": 15, "backspace": 14, "space": 57, "delete": 111, "del": 111,
+    "up": 103, "left": 105, "right": 106, "down": 108, "home": 102, "end": 107, "prior": 104, "next": 109,
+    **{f"f{n}": 58 + n for n in range(1, 11)},
+    "f11": 87, "f12": 88,
+    **{k: v for k, v in _CHAR_EVDEV.items() if k.isalnum()},
+}
+
+
+def synthetic_codes_for_chord(chord: str) -> list[int]:
+    codes: list[int] = []
+    for part in chord.split("+"):
+        low = part.strip().lower()
+        mod_key = MODIFIER_ALIASES.get(low)
+        if mod_key and mod_key in _MOD_EVDEV:
+            codes.extend(_MOD_EVDEV[mod_key])
+        elif low in _KEY_EVDEV:
+            codes.append(_KEY_EVDEV[low])
+    return sorted(set(codes)) or [28]
+
+
+def synthetic_codes_for_text(text: str) -> list[int]:
+    codes: set[int] = set()
+    for ch in text:
+        if ch.isupper() or ch in '!@#$%^&*()_+{}|:"<>?~':
+            codes.update((42, 54))
+        code = _CHAR_EVDEV.get(ch.lower())
+        if code is not None:
+            codes.add(code)
+    return sorted(codes) or [57]
+
+
+def needs_clipboard_paste(text: str) -> bool:
+    """Use clipboard paste for whitespace edges, multiline text, or Excel formulas."""
+    if not text:
+        return False
+    if text != text.strip() or any(ch in text for ch in ("\n", "\r", "\t")):
+        return True
+    return text.startswith("=") and any(ch in text for ch in ('(', ')', '"', ',', ';'))
 
 
 class InputExecutionError(RuntimeError):
@@ -117,12 +167,14 @@ class InputExecutor:
         self,
         *,
         run_cmd: Callable[[list[str], dict[str, str] | None], subprocess.CompletedProcess[str]] | None = None,
+        clipboard_runner: Callable[..., subprocess.CompletedProcess[bytes]] | None = None,
         on_cursor_move: Callable[[tuple[int, int]], None] | None = None,
         move_cursor: Callable[[int, int], None] | None = None,
         on_synthetic_keys: Callable[[list[int], float], None] | None = None,
         is_overlay_active: Callable[[], bool] | None = None,
     ) -> None:
         self._run_cmd = run_cmd or self._default_run
+        self._clipboard_runner = clipboard_runner
         self._on_cursor_move = on_cursor_move
         self._move_cursor = move_cursor
         self._on_synthetic_keys = on_synthetic_keys
@@ -137,6 +189,35 @@ class InputExecutor:
             is_overlay_active=self._is_overlay_active,
         )
 
+    def _paste_text(
+        self,
+        text: str,
+        key: str,
+        env: dict[str, str],
+        abort_event: threading.Event | None,
+        interrupt_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        snap = snapshot_clipboard(self._clipboard_runner)
+        try:
+            argv = ["wl-copy", "--type", "text/plain;charset=utf-8"]
+            payload = text.encode("utf-8")
+            if self._clipboard_runner is not None:
+                proc = self._clipboard_runner(argv, input=payload, timeout=0.8)
+            else:
+                proc = subprocess.run(argv, input=payload, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=0.8)
+            if proc.returncode != 0:
+                raise InputExecutionError("input_failed", f"wl-copy failed with code {proc.returncode}")
+            time.sleep(0.04)
+            if stop := self._stop_status(abort_event, interrupt_event):
+                return {"status": stop}
+            chord = key or "Ctrl+v"
+            self._mark_synthetic(synthetic_codes_for_chord(chord), 0.35)
+            self._exec(translate_wtype_chord(chord), env)
+            time.sleep(0.14)
+            return {"status": "ok"}
+        finally:
+            restore_clipboard(snap, self._clipboard_runner)
+
     @staticmethod
     def _default_run(argv: list[str], env: dict[str, str] | None) -> subprocess.CompletedProcess[str]:
         return subprocess.run(argv, env=env, capture_output=True, text=True, check=False)
@@ -148,12 +229,12 @@ class InputExecutor:
             raise InputExecutionError("input_failed", f"{argv[0]} failed: {err or proc.returncode}")
 
     def _move_abs(self, x: int, y: int, env: dict[str, str]) -> None:
-        if self._on_cursor_move:
-            self._on_cursor_move((x, y))
         if self._move_cursor is not None:
             self._move_cursor(x, y)
-            return
-        self._exec(["ydotool", "mousemove", "--absolute", "--", str(x), str(y)], env)
+        else:
+            self._exec(["ydotool", "mousemove", "--absolute", "--", str(x), str(y)], env)
+        if self._on_cursor_move:
+            self._on_cursor_move((x, y))
 
     def _mark_synthetic(self, codes: list[int], ttl_sec: float = 0.45) -> None:
         if self._on_synthetic_keys is not None:
@@ -168,8 +249,12 @@ class InputExecutor:
         self._exec(cmd, env)
 
     @staticmethod
-    def _aborted(abort_event: threading.Event | None) -> bool:
-        return bool(abort_event is not None and abort_event.is_set())
+    def _stop_status(abort_event: threading.Event | None, interrupt_event: threading.Event | None = None) -> str | None:
+        if abort_event is not None and abort_event.is_set():
+            return "aborted_by_user"
+        if interrupt_event is not None and interrupt_event.is_set():
+            return "interrupted_by_user"
+        return None
 
     def execute(
         self,
@@ -182,19 +267,21 @@ class InputExecutor:
         steps: int = 3,
         text: str | None = None,
         key: str | None = None,
+        raw: bool = False,
         abort_event: threading.Event | None = None,
+        interrupt_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         env = ydotool_env()
-        if self._aborted(abort_event):
-            return {"status": "aborted_by_user"}
+        if stop := self._stop_status(abort_event, interrupt_event):
+            return {"status": stop}
 
         if action in ("click", "dblclick"):
             if target_xy is None:
                 raise InputExecutionError("invalid_args", f"{action} requires target coordinates")
             self._move_abs(target_xy[0], target_xy[1], env)
             time.sleep(0.015)
-            if self._aborted(abort_event):
-                return {"status": "aborted_by_user"}
+            if stop := self._stop_status(abort_event, interrupt_event):
+                return {"status": stop}
             self._click_btn("0xC0", env, extra=None if action == "click" else ["-r", "2"])
             return {"status": "ok"}
 
@@ -202,16 +289,16 @@ class InputExecutor:
             if from_xy is None or to_xy is None:
                 raise InputExecutionError("invalid_args", "drag requires from_xy and to_xy")
             self._move_abs(from_xy[0], from_xy[1], env)
-            if self._aborted(abort_event):
-                return {"status": "aborted_by_user"}
+            if stop := self._stop_status(abort_event, interrupt_event):
+                return {"status": stop}
             button_held = False
             try:
                 self._click_btn("0x40", env, ttl_sec=1.2)
                 button_held = True
                 segments = 8
                 for step in range(1, segments + 1):
-                    if self._aborted(abort_event):
-                        return {"status": "aborted_by_user"}
+                    if stop := self._stop_status(abort_event, interrupt_event):
+                        return {"status": stop}
                     nx = round(from_xy[0] + (to_xy[0] - from_xy[0]) * (step / segments))
                     ny = round(from_xy[1] + (to_xy[1] - from_xy[1]) * (step / segments))
                     self._move_abs(nx, ny, env)
@@ -229,30 +316,28 @@ class InputExecutor:
         if action == "scroll":
             if target_xy is not None:
                 self._move_abs(target_xy[0], target_xy[1], env)
-            if self._aborted(abort_event):
-                return {"status": "aborted_by_user"}
-            deltas = {
-                "up": (0, steps),
-                "down": (0, -steps),
-                "left": (-steps, 0),
-                "right": (steps, 0),
-            }
+            if stop := self._stop_status(abort_event, interrupt_event):
+                return {"status": stop}
+            deltas = {"up": (0, steps), "down": (0, -steps), "left": (-steps, 0), "right": (steps, 0)}
             if direction not in deltas:
                 raise InputExecutionError("invalid_args", f"unsupported scroll direction {direction!r}")
             dx, dy = deltas[direction]
             self._exec(["ydotool", "mousemove", "-w", "--", str(dx), str(dy)], env)
             return {"status": "ok"}
 
-        if action == "type":
+        if action in ("type", "paste"):
             if text is None:
-                raise InputExecutionError("invalid_args", "type requires text")
+                raise InputExecutionError("invalid_args", f"{action} requires text")
             if target_xy is not None:
                 self._move_abs(target_xy[0], target_xy[1], env)
-                if self._aborted(abort_event):
-                    return {"status": "aborted_by_user"}
+                if stop := self._stop_status(abort_event, interrupt_event):
+                    return {"status": stop}
                 self._click_btn("0xC0", env)
-            if self._aborted(abort_event):
-                return {"status": "aborted_by_user"}
+            if stop := self._stop_status(abort_event, interrupt_event):
+                return {"status": stop}
+            if action == "paste" or (not raw and needs_clipboard_paste(text)):
+                return self._paste_text(text, key or "Ctrl+v", env, abort_event, interrupt_event)
+            self._mark_synthetic(synthetic_codes_for_text(text), 0.35)
             self._exec(["wtype", "--", text], env)
             return {"status": "ok"}
 
@@ -261,11 +346,12 @@ class InputExecutor:
                 raise InputExecutionError("invalid_args", "press requires key")
             if target_xy is not None:
                 self._move_abs(target_xy[0], target_xy[1], env)
-                if self._aborted(abort_event):
-                    return {"status": "aborted_by_user"}
+                if stop := self._stop_status(abort_event, interrupt_event):
+                    return {"status": stop}
                 self._click_btn("0xC0", env)
-            if self._aborted(abort_event):
-                return {"status": "aborted_by_user"}
+            if stop := self._stop_status(abort_event, interrupt_event):
+                return {"status": stop}
+            self._mark_synthetic(synthetic_codes_for_chord(key), 0.35)
             self._exec(translate_wtype_chord(key), env)
             return {"status": "ok"}
 

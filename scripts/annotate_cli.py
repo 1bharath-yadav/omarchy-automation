@@ -33,7 +33,12 @@ def register_annotate_parser(
         p = ann_sub.add_parser(name, help=f"{name} wayscriber overlay", allow_abbrev=False)
         p.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="emit JSON instead of TOON")
 
-    run_p = ann_sub.add_parser("run", help="run multi-op drawing script (--stdin or --file)", allow_abbrev=False)
+    run_p = ann_sub.add_parser(
+        "run",
+        help="run multi-op drawing script (--stdin or --file)",
+        epilog="ops keys: box|circle|line|arrow {from,to}; text|sticky {xy,text}; poly {center,radius,sides|points}; path {d}; paste {image,xy}; style {color}",
+        allow_abbrev=False,
+    )
     src_grp = run_p.add_mutually_exclusive_group(required=True)
     src_grp.add_argument("--stdin", action="store_true", help="read batch JSON or JSONL from stdin")
     src_grp.add_argument("--file", help="read batch JSON or JSONL from file")

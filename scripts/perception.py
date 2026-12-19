@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import os
+import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 import numpy as np
 import xxhash
@@ -31,10 +32,9 @@ class IconDetectorBackend(Protocol):
     def detect(self, image: Image.Image) -> list[tuple[tuple[int, int, int, int], float]]: ...
 
 
-def tile_hashes(image: Image.Image, cols: int = 16, rows: int = 9) -> list[str]:
-    """Compute xxhash64 digests for a cols x rows grid of image tiles."""
-    rgb = image.convert("RGB")
-    arr = np.asarray(rgb)
+def tile_hashes(image: Any, cols: int = 16, rows: int = 9) -> list[str]:
+    """Compute xxhash64 digests for a cols x rows grid of PIL Image or (H, W, 3) ndarray tiles."""
+    arr = image if isinstance(image, np.ndarray) else np.asarray(image.convert("RGB"))
     h, w, _ = arr.shape
     tw = max(1, w // cols)
     th = max(1, h // rows)
@@ -265,30 +265,36 @@ class PerceptionEngine:
         ocr: OcrBackend | None = None,
         detector: IconDetectorBackend | None = None,
         icon_cache: IconCache | None = None,
+        max_windows: int = 16,
     ) -> None:
         self._ocr = ocr
         self._detector = detector
         self._icon_cache = icon_cache or IconCache()
+        self._max_windows = max(1, max_windows)
+        self._lock = threading.RLock()
         self._prev_hashes: dict[str, list[str]] = {}
         self._prev_elements: dict[str, list[DetectedElement]] = {}
 
     def _get_ocr(self) -> OcrBackend:
-        if self._ocr is None:
-            self._ocr = RapidOcrBackend()
-        return self._ocr
+        with self._lock:
+            if self._ocr is None:
+                self._ocr = RapidOcrBackend()
+            return self._ocr
 
     def _get_detector(self) -> IconDetectorBackend:
-        if self._detector is None:
-            self._detector = OpenVinoIconDetector()
-        return self._detector
+        with self._lock:
+            if self._detector is None:
+                self._detector = OpenVinoIconDetector()
+            return self._detector
 
     def unload(self) -> None:
-        self._ocr = None
-        self._detector = None
+        with self._lock:
+            self._ocr = None
+            self._detector = None
 
     def parse(
         self,
-        image: Image.Image,
+        image: Any,
         *,
         window_key: str = "desktop",
         app_class: str = "unknown",
@@ -296,40 +302,50 @@ class PerceptionEngine:
         crop_spec: str | None = None,
         crops_dir: Path | None = None,
     ) -> ParseResult:
-        hashes = tile_hashes(image)
-        dirty = dirty_tiles(self._prev_hashes.get(window_key), hashes)
-        if not dirty and window_key in self._prev_elements:
-            elements = self._prev_elements[window_key]
-            cache_hit = True
-        else:
-            ocr_items = self._get_ocr().detect(image)
-            icon_boxes = self._get_detector().detect(image)
-            elements = merge_ocr_and_icons(ocr_items, icon_boxes)
-            for el in elements:
-                if el.kind == "icon":
-                    el.dhash = compute_dhash(image, el.box)
-                    cached_label = self._icon_cache.lookup(el.dhash, app_class)
-                    if cached_label:
-                        el.label = cached_label
-            enrich_neighbors(elements)
-            elements = sort_reading_order(elements, *image.size)
-            self._prev_hashes[window_key] = hashes
-            self._prev_elements[window_key] = elements
-            cache_hit = False
+        pil_img = image if isinstance(image, Image.Image) else Image.fromarray(image, mode="RGB")
+        with self._lock:
+            hashes = tile_hashes(image)
+            dirty = dirty_tiles(self._prev_hashes.get(window_key), hashes)
+            if not dirty and window_key in self._prev_elements:
+                elements = self._prev_elements.pop(window_key)
+                self._prev_elements[window_key] = elements
+                self._prev_hashes[window_key] = self._prev_hashes.pop(window_key)
+                cache_hit = True
+            else:
+                ocr_items = self._get_ocr().detect(pil_img)
+                icon_boxes = self._get_detector().detect(pil_img)
+                elements = merge_ocr_and_icons(ocr_items, icon_boxes)
+                for el in elements:
+                    if el.kind == "icon":
+                        el.dhash = compute_dhash(pil_img, el.box)
+                        cached_label = self._icon_cache.lookup(el.dhash, app_class)
+                        if cached_label:
+                            el.label = cached_label
+                enrich_neighbors(elements)
+                elements = sort_reading_order(elements, *pil_img.size)
+                self._prev_hashes.pop(window_key, None)
+                self._prev_elements.pop(window_key, None)
+                self._prev_hashes[window_key] = hashes
+                self._prev_elements[window_key] = elements
+                while len(self._prev_elements) > self._max_windows:
+                    oldest = next(iter(self._prev_elements))
+                    self._prev_elements.pop(oldest, None)
+                    self._prev_hashes.pop(oldest, None)
+                cache_hit = False
 
-        ascii_map = render_ascii_map(elements, *image.size) if include_ascii else None
-        crop_path: str | None = None
-        if crop_spec:
-            center = self._resolve_crop_center(crop_spec, elements, *image.size)
-            saved = save_crop(image, center, out_path=(crops_dir / f"crop_{center[0]}_{center[1]}.png") if crops_dir else None)
-            crop_path = str(saved)
-        return ParseResult(
-            elements=elements,
-            changed_tiles=len(dirty),
-            cache_hit=cache_hit,
-            ascii_map=ascii_map,
-            crop_path=crop_path,
-        )
+            ascii_map = render_ascii_map(elements, *pil_img.size) if include_ascii else None
+            crop_path: str | None = None
+            if crop_spec:
+                center = self._resolve_crop_center(crop_spec, elements, *pil_img.size)
+                saved = save_crop(pil_img, center, out_path=(crops_dir / f"crop_{center[0]}_{center[1]}.png") if crops_dir else None)
+                crop_path = str(saved)
+            return ParseResult(
+                elements=elements,
+                changed_tiles=len(dirty),
+                cache_hit=cache_hit,
+                ascii_map=ascii_map,
+                crop_path=crop_path,
+            )
 
     @staticmethod
     def _resolve_crop_center(spec: str, elements: list[DetectedElement], img_w: int, img_h: int) -> tuple[int, int]:

@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import signal
-import socket
 import socketserver
 import threading
 import time
@@ -16,8 +15,11 @@ from typing import Any
 
 from compositor import CompositorError, HyprlandCompositor, WindowInfo, image_px_to_logical
 from grounding_layout import DetectedElement, cell_bounds
+from hud_client import HudClient
 from input_exec import InputExecutionError, InputExecutor, verify_window_bounds
+from observe_ops import _grab_fast, build_observe_response, capture_with_wait
 from perception import PerceptionEngine, dirty_tiles, tile_hashes
+from run_engine import _compact_elements, execute_run
 from safety import (
     AbortWatcher,
     SafetyPolicy,
@@ -33,31 +35,12 @@ def default_socket_path() -> Path:
     return Path(runtime) / "omarchy-automation.sock"
 
 
-def default_omaviz_socket_path() -> Path:
-    runtime = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
-    return Path(runtime) / "omaviz.sock"
-
-
 @dataclass
 class FrameSnapshot:
     frame_id: str
     window: WindowInfo
     img_size: tuple[int, int]
     elements: list[DetectedElement]
-
-
-def emit_omaviz_event(event: dict[str, Any], sock_path: Path | None = None) -> None:
-    """Best-effort non-blocking overlay event emission to omaviz.sock."""
-    target = sock_path or default_omaviz_socket_path()
-    if not target.exists():
-        return
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-            client.settimeout(0.1)
-            client.connect(str(target))
-            client.sendall((json.dumps(event, separators=(",", ":")) + "\n").encode("utf-8"))
-    except OSError:
-        return
 
 
 class AutomationService:
@@ -71,7 +54,7 @@ class AutomationService:
         executor: InputExecutor | None = None,
         policy: SafetyPolicy | None = None,
         watcher: AbortWatcher | None = None,
-        omaviz_sock: Path | None = None,
+        hud: HudClient | None = None,
         confirm_fn=confirm_desktop_action,
         model_ttl_sec: float | None = None,
     ) -> None:
@@ -86,31 +69,38 @@ class AutomationService:
             on_synthetic_keys=self.watcher.expect_synthetic_keys,
             is_overlay_active=(lambda: has_layer_fn("wayscriber")) if callable(has_layer_fn) else None,
         )
-        self.omaviz_sock = omaviz_sock
+        self.hud = hud or HudClient()
         self.confirm_fn = confirm_fn
-        self.model_ttl_sec = (
-            float(os.environ.get("OMARCHY_AUTOMATION_MODEL_TTL", "300"))
-            if model_ttl_sec is None
-            else model_ttl_sec
-        )
+        self.model_ttl_sec = float(os.environ.get("OMARCHY_AUTOMATION_MODEL_TTL", "300")) if model_ttl_sec is None else model_ttl_sec
         self._act_lock = threading.Lock()
+        self._obs_lock = threading.Lock()
+        self._active_observes = 0
         self._frames: dict[str, FrameSnapshot] = {}
         self._last_frame_id: str | None = None
         self._last_observe_ts = 0.0
 
     def maybe_unload_models(self, now: float | None = None) -> bool:
         cur = time.monotonic() if now is None else now
-        if self._last_observe_ts and (cur - self._last_observe_ts) >= self.model_ttl_sec:
-            self.perception.unload()
-            self._last_observe_ts = 0.0
-            return True
-        return False
+        with self._obs_lock:
+            if self._active_observes > 0:
+                return False
+            if self._last_observe_ts and (cur - self._last_observe_ts) >= self.model_ttl_sec:
+                self.perception.unload()
+                self._last_observe_ts = 0.0
+                return True
+            return False
+
+    def apply_strict(self, res: dict[str, Any]) -> dict[str, Any]:
+        if self.policy.strict_exit and res.get("status") in ("cancelled_by_user", "aborted_by_user"):
+            res["strict_exit"] = True
+        return res
 
     def handle(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         if method == "windows":
-            return self._handle_windows()
+            wins = [w.to_dict() for w in self.compositor.list_windows()]
+            return {"count": len(wins), "total": len(wins), "windows": wins}
         if method == "observe":
-            return self._handle_observe(params)
+            return self.observe_snapshot(params)
         if method == "act":
             return self._handle_act(params)
         if method == "annotate":
@@ -126,8 +116,13 @@ class AutomationService:
         if method == "abort":
             was_busy = self._act_lock.locked()
             self.watcher.trigger_abort()
-            emit_omaviz_event({"event": "clear"}, self.omaviz_sock)
+            self.hud.clear()
             return {"aborted": True, "had_active_run": was_busy}
+        if method == "interrupt":
+            was_busy = self._act_lock.locked()
+            self.watcher.trigger_interrupt()
+            self.hud.banner(state="interrupted", text="Interrupted by user", ttl_ms=2500)
+            return {"interrupted": True, "had_active_run": was_busy}
         raise InputExecutionError("unknown_method", f"unknown RPC method {method!r}")
 
     def _ensure_visible_focus(self, win: WindowInfo) -> bool:
@@ -138,54 +133,42 @@ class AutomationService:
             return True
         return False
 
-    def _handle_windows(self) -> dict[str, Any]:
-        wins = [w.to_dict() for w in self.compositor.list_windows()]
-        return {"count": len(wins), "total": len(wins), "windows": wins}
+    def observe_snapshot(self, params: dict[str, Any], *, abort_event: Any = None, interrupt_event: Any = None) -> dict[str, Any]:
+        with self._obs_lock:
+            self._active_observes += 1
+        self.hud.banner(state="observing", text="Observing window", ttl_ms=3000)
+        try:
+            req_win = params.get("window")
+            win = self.compositor.resolve_window(req_win)
+            if (req_win or not win.focused) and self._ensure_visible_focus(win):
+                win = self.compositor.resolve_window(win.address)
+            wait_change = bool(params.get("wait_change", False))
+            wait_text = params.get("wait_text")
+            until_stable = bool(params.get("until_stable", False))
+            img, parsed, timed_out = capture_with_wait(
+                self.compositor, self.perception, win,
+                wait_change=wait_change, wait_text=wait_text, until_stable=until_stable,
+                stable_ms=int(params.get("stable_ms") or 300), blink_tiles=int(params.get("blink_tiles") or 1),
+                timeout_ms=int(params.get("timeout_ms") or 2500), poll_ms=int(params.get("poll_ms") or 80),
+                include_ascii=bool(params.get("ascii", False)), crop_spec=params.get("crop"),
+                abort_event=abort_event, interrupt_event=interrupt_event,
+            )
+            img_size = (int(img.shape[1]), int(img.shape[0])) if hasattr(img, "shape") else img.size
+            frame_id = uuid.uuid4().hex[:12]
+            self._frames[frame_id] = FrameSnapshot(frame_id=frame_id, window=win, img_size=img_size, elements=parsed.elements)
+            self._last_frame_id = frame_id
+            while len(self._frames) > 12:
+                self._frames.pop(next(iter(self._frames)), None)
 
-    def _apply_strict(self, res: dict[str, Any]) -> dict[str, Any]:
-        if self.policy.strict_exit and res.get("status") in ("cancelled_by_user", "aborted_by_user"):
-            res["strict_exit"] = True
-        return res
-
-    def _handle_observe(self, params: dict[str, Any]) -> dict[str, Any]:
-        emit_omaviz_event({"event": "status", "state": "observing", "text": "observing"}, self.omaviz_sock)
-        req_win = params.get("window")
-        win = self.compositor.resolve_window(req_win)
-        if (req_win or not win.focused) and self._ensure_visible_focus(win):
-            win = self.compositor.resolve_window(win.address)
-        img = self.compositor.capture_window(win)
-        parsed = self.perception.parse(
-            img,
-            window_key=win.address,
-            app_class=win.app,
-            include_ascii=bool(params.get("ascii", False)),
-            crop_spec=params.get("crop"),
-        )
-        self._last_observe_ts = time.monotonic()
-        frame_id = uuid.uuid4().hex[:12]
-        self._frames[frame_id] = FrameSnapshot(frame_id=frame_id, window=win, img_size=img.size, elements=parsed.elements)
-        self._last_frame_id = frame_id
-        if len(self._frames) > 8:
-            oldest = next(iter(self._frames))
-            self._frames.pop(oldest, None)
-
-        limit = int(params.get("limit") or len(parsed.elements) or 100)
-        rows = [el.to_dict() for el in parsed.elements[:limit]]
-        out: dict[str, Any] = {
-            "window": win.to_dict(),
-            "frame_id": frame_id,
-            "count": len(rows),
-            "total": len(parsed.elements),
-            "changed_tiles": parsed.changed_tiles,
-            "cache_hit": parsed.cache_hit,
-            "elements": rows,
-        }
-        if parsed.ascii_map is not None:
-            out["ascii_map"] = parsed.ascii_map
-        if parsed.crop_path is not None:
-            out["crop_path"] = parsed.crop_path
-        emit_omaviz_event({"event": "status", "state": "idle", "text": f"{len(parsed.elements)} targets"}, self.omaviz_sock)
-        return out
+            out = build_observe_response(win, frame_id, parsed, params)
+            if wait_change or wait_text or until_stable:
+                out["timed_out"] = timed_out
+            return out
+        finally:
+            with self._obs_lock:
+                self._active_observes = max(0, self._active_observes - 1)
+                self._last_observe_ts = time.monotonic()
+            self.hud.clear()
 
     def _resolve_spec(
         self,
@@ -206,7 +189,6 @@ class AutomationService:
                 xy = (int(parts[0]), int(parts[1]))
             else:
                 raise InputExecutionError("invalid_args", f"invalid coordinate spec {spec!r}")
-
         if xy is not None:
             return (int(xy[0]), int(xy[1])), None
         if target is not None:
@@ -215,8 +197,7 @@ class AutomationService:
             el = next((item for item in snap.elements if item.id == int(target)), None)
             if el is None:
                 raise InputExecutionError("unknown_target", f"target {target} not found in frame {snap.frame_id}")
-            cx = (el.box[0] + el.box[2]) / 2.0
-            cy = (el.box[1] + el.box[3]) / 2.0
+            cx, cy = (el.box[0] + el.box[2]) / 2.0, (el.box[1] + el.box[3]) / 2.0
             return image_px_to_logical(cx, cy, snap.window, snap.img_size), el
         if cell is not None:
             if snap is None:
@@ -225,15 +206,21 @@ class AutomationService:
             return image_px_to_logical((bx1 + bx2) / 2.0, (by1 + by2) / 2.0, snap.window, snap.img_size), None
         return None, None
 
-    def _execute_act_step(self, params: dict[str, Any]) -> dict[str, Any]:
+    def execute_step(self, params: dict[str, Any], *, clear_hud: bool = True, manage_watcher: bool = True) -> dict[str, Any]:
         action = str(params.get("action") or "")
         if action == "wait":
             time.sleep(max(0.0, float(params.get("ms") or 100) / 1000.0))
             return {"status": "ok", "changed_tiles": 0}
 
-        fid = params.get("frame_id") or self._last_frame_id
+        explicit_fid = params.get("frame_id")
+        req_win = params.get("window")
+        fid = explicit_fid if explicit_fid is not None else self._last_frame_id
         snap = self._frames.get(str(fid)) if fid else None
-        win_addr = params.get("window") or (snap.window.address if snap else None)
+        if snap is not None and req_win and snap.window.address != req_win:
+            if explicit_fid:
+                raise InputExecutionError("stale_frame", f"frame {fid} belongs to window {snap.window.address}, not {req_win}")
+            snap = None
+        win_addr = req_win or (snap.window.address if snap else None)
 
         target_xy, target_el = self._resolve_spec(snap=snap, target=params.get("target"), cell=params.get("cell"), xy=params.get("xy"))
         from_xy, _ = self._resolve_spec(snap=snap, spec=params.get("from"))
@@ -245,7 +232,7 @@ class AutomationService:
             cur_win = verify_window_bounds(self.compositor.list_windows(), str(win_addr), expected_bounds)
             self._ensure_visible_focus(cur_win)
 
-        app_name = (cur_win.app if cur_win else (snap.window.app if snap else ""))
+        app_name = cur_win.app if cur_win else (snap.window.app if snap else "")
         label = target_el.label if target_el else ""
         neighbor = target_el.neighbor if target_el else ""
         key_val = str(params.get("key") or "")
@@ -253,76 +240,72 @@ class AutomationService:
             neighbor = f"{neighbor} {cur_win.title}".strip()
         matched = match_destructive_pattern(self.policy, app=app_name, label=label, neighbor=neighbor, text=str(params.get("text") or ""), key=key_val)
         if matched:
-            emit_omaviz_event({"event": "status", "state": "waiting_confirm", "text": matched}, self.omaviz_sock)
+            self.hud.banner(state="waiting_confirm", text=f"Confirm: {matched}", ttl_ms=max(2000, self.policy.prompt_timeout_sec * 1000))
             target_desc = label or neighbor or str(params.get("text") or key_val or matched)
             if not self.confirm_fn(app=app_name, action=action, target_desc=target_desc, timeout_sec=self.policy.prompt_timeout_sec):
-                emit_omaviz_event({"event": "clear"}, self.omaviz_sock)
-                return self._apply_strict({"status": "cancelled_by_user", "window": win_addr or "", "matched_rule": matched})
-
-        if target_el is not None and snap is not None:
-            lx, ly = image_px_to_logical(target_el.box[0], target_el.box[1], snap.window, snap.img_size)
-            rx, ry = image_px_to_logical(target_el.box[2], target_el.box[3], snap.window, snap.img_size)
-            emit_omaviz_event({"event": "highlight", "x": lx, "y": ly, "w": max(1, rx - lx), "h": max(1, ry - ly), "label": label or neighbor, "action": action}, self.omaviz_sock)
+                if clear_hud:
+                    self.hud.clear()
+                return self.apply_strict({"status": "cancelled_by_user", "window": win_addr or "", "matched_rule": matched})
 
         pre_hashes: list[str] | None = None
         if cur_win is not None:
             try:
-                pre_hashes = tile_hashes(self.compositor.capture_window(cur_win))
+                pre_hashes = tile_hashes(_grab_fast(self.compositor, cur_win))
             except (CompositorError, OSError):
                 pre_hashes = None
 
-        self.watcher.begin_run(expected_cursor=target_xy or from_xy)
+        if manage_watcher:
+            self.watcher.begin_run(expected_cursor=target_xy or from_xy)
+        elif target_xy or from_xy:
+            self.watcher.set_expected_cursor(target_xy or from_xy)  # type: ignore[arg-type]
         try:
             res = self.executor.execute(
                 action, target_xy=target_xy, from_xy=from_xy, to_xy=to_xy,
                 direction=str(params.get("dir") or "down"), steps=int(params.get("steps") or 3),
-                text=params.get("text"), key=params.get("key"), abort_event=self.watcher.abort_event,
+                text=params.get("text"), key=params.get("key"),
+                raw=bool(params.get("raw", False)), abort_event=self.watcher.abort_event, interrupt_event=self.watcher.interrupt_event,
             )
         finally:
-            self.watcher.end_run()
-            emit_omaviz_event({"event": "clear"}, self.omaviz_sock)
+            if manage_watcher:
+                self.watcher.end_run()
+            if clear_hud:
+                self.hud.clear()
 
         if res.get("status") == "ok" and cur_win is not None and pre_hashes is not None:
             time.sleep(0.05)
             try:
-                post_hashes = tile_hashes(self.compositor.capture_window(cur_win))
-                res["changed_tiles"] = len(dirty_tiles(pre_hashes, post_hashes))
+                changed = len(dirty_tiles(pre_hashes, tile_hashes(_grab_fast(self.compositor, cur_win))))
+                if changed == 0 and params.get("expect_change"):
+                    time.sleep(0.08)
+                    changed = len(dirty_tiles(pre_hashes, tile_hashes(_grab_fast(self.compositor, cur_win))))
+                res["changed_tiles"] = changed
+                if changed == 0 and params.get("expect_change"):
+                    res["status"] = "no_change"
             except (CompositorError, OSError):
                 pass
         res["window"] = win_addr or ""
-        return self._apply_strict(res)
+        return self.apply_strict(res)
+
+    def attach_post_observe(self, res: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
+        if not params.get("observe") or res.get("status") != "ok":
+            return res
+        obs = self.observe_snapshot({"window": res.get("window") or params.get("window"), "ascii": bool(params.get("ascii", False)), "limit": int(params.get("limit") or 180)})
+        out = {**res, "frame_id": obs["frame_id"], "count": obs["count"], "total": obs["total"], "elements": _compact_elements(obs["elements"])}
+        return {**out, "ascii_map": obs["ascii_map"]} if "ascii_map" in obs else out
 
     def _handle_act(self, params: dict[str, Any]) -> dict[str, Any]:
         if not self._act_lock.acquire(blocking=False):
             raise InputExecutionError("daemon_busy", "another act call is already running")
         try:
             if str(params.get("action") or "") == "run":
-                steps = list(params.get("steps") or [])
-                if not steps:
-                    raise InputExecutionError("invalid_args", "act run requires non-empty 'steps'")
-                executed = 0
-                total_changed = 0
-                for step in steps:
-                    merged = {**({"window": params["window"]} if params.get("window") else {}), **({"frame_id": params["frame_id"]} if params.get("frame_id") else {}), **step}
-                    res = self._execute_act_step(merged)
-                    executed += 1
-                    total_changed += int(res.get("changed_tiles") or 0)
-                    if res.get("status") != "ok":
-                        res["steps_executed"] = executed
-                        res["changed_tiles"] = total_changed
-                        return res
-                return {"status": "ok", "steps_executed": executed, "changed_tiles": total_changed, "window": params.get("window") or ""}
-            return self._execute_act_step(params)
+                return execute_run(self, params)
+            self.hud.banner(state="acting", text=str(params.get("action") or "act"), ttl_ms=2500)
+            res = self.execute_step(params, clear_hud=True, manage_watcher=True)
+            return self.attach_post_observe(res, params)
         finally:
             self._act_lock.release()
 
-    def _resolve_box_logical(
-        self,
-        *,
-        snap: FrameSnapshot | None,
-        target: int | None = None,
-        cell: str | None = None,
-    ) -> tuple[int, int, int, int] | None:
+    def _resolve_box_logical(self, *, snap: FrameSnapshot | None, target: int | None = None, cell: str | None = None) -> tuple[int, int, int, int] | None:
         if target is None and cell is None:
             return None
         if snap is None:
@@ -334,9 +317,7 @@ class AutomationService:
             bx1, by1, bx2, by2 = el.box
         else:
             bx1, by1, bx2, by2 = cell_bounds(str(cell), *snap.img_size)
-        lx1, ly1 = image_px_to_logical(bx1, by1, snap.window, snap.img_size)
-        lx2, ly2 = image_px_to_logical(bx2, by2, snap.window, snap.img_size)
-        return (lx1, ly1, lx2, ly2)
+        return (*image_px_to_logical(bx1, by1, snap.window, snap.img_size), *image_px_to_logical(bx2, by2, snap.window, snap.img_size))
 
     def _default_screen_box(self) -> tuple[int, int, int, int]:
         mons_fn = getattr(self.compositor, "monitors", None)
@@ -355,7 +336,7 @@ class AutomationService:
             if shape in ("clear", "hide") and "ops" not in params:
                 self.watcher.begin_run()
                 try:
-                    return self._apply_strict(self.executor.annotate_wayscriber(shape, abort_event=self.watcher.abort_event))
+                    return self.apply_strict(self.executor.annotate_wayscriber(shape, abort_event=self.watcher.abort_event))
                 finally:
                     self.watcher.end_run()
 
@@ -387,11 +368,7 @@ class AutomationService:
                     from_xy = xy_point or ((lbox[0], max(0, lbox[1] - 28)) if lbox is not None else None)
                 self.watcher.begin_run(expected_cursor=from_xy)
                 try:
-                    return self._apply_strict(
-                        self.executor.annotate_wayscriber(
-                            shape, from_xy=from_xy, to_xy=to_xy, text=params.get("text"), abort_event=self.watcher.abort_event
-                        )
-                    )
+                    return self.apply_strict(self.executor.annotate_wayscriber(shape, from_xy=from_xy, to_xy=to_xy, text=params.get("text"), abort_event=self.watcher.abort_event))
                 finally:
                     self.watcher.end_run()
 
@@ -400,13 +377,10 @@ class AutomationService:
             self.watcher.begin_run()
             try:
                 j_raw = params.get("jitter_px")
-                return self._apply_strict(self.executor.annotate_batch(
-                    ops=ops, anchor_box=anchor_box, win=snap.window if snap else cur_win,
-                    img_size=snap.img_size if snap else None,
-                    coord_space=str(params.get("coord_space") or "screen_logical"),
-                    speed=str(params.get("speed") or "fast"),
-                    jitter_px=float(j_raw if j_raw is not None else 0.6),
-                    board=str(params.get("board") or "transparent"),
+                return self.apply_strict(self.executor.annotate_batch(
+                    ops=ops, anchor_box=anchor_box, win=snap.window if snap else cur_win, img_size=snap.img_size if snap else None,
+                    coord_space=str(params.get("coord_space") or "screen_logical"), speed=str(params.get("speed") or "fast"),
+                    jitter_px=float(j_raw if j_raw is not None else 0.6), board=str(params.get("board") or "transparent"),
                     abort_event=self.watcher.abort_event,
                 ))
             finally:
@@ -433,13 +407,10 @@ class _RpcHandler(socketserver.StreamRequestHandler):
             try:
                 req = json.loads(raw.decode("utf-8"))
                 req_id = str(req.get("id") or "")
-                method = str(req.get("method") or "")
-                params = req.get("params") or {}
-                result = self.server.service.handle(method, params)  # type: ignore[attr-defined]
+                result = self.server.service.handle(str(req.get("method") or ""), req.get("params") or {})  # type: ignore[attr-defined]
                 resp = {"id": req_id, "ok": True, "result": result}
             except (CompositorError, InputExecutionError, ValueError, json.JSONDecodeError) as exc:
-                code = getattr(exc, "code", "error")
-                resp = {"id": req_id, "ok": False, "error": {"code": code, "message": str(exc)}}
+                resp = {"id": req_id, "ok": False, "error": {"code": getattr(exc, "code", "error"), "message": str(exc)}}
             self.wfile.write((json.dumps(resp, separators=(",", ":")) + "\n").encode("utf-8"))
             self.wfile.flush()
 
@@ -453,15 +424,8 @@ def serve_forever(sock_path: Path | None = None, service: AutomationService | No
     svc.watcher.start()
     server = _UnixRpcServer(target, svc)
     os.chmod(target, 0o600)
-
     stop_event = threading.Event()
-
-    def _ttl_loop() -> None:
-        while not stop_event.wait(15.0):
-            svc.maybe_unload_models()
-
-    ttl_thread = threading.Thread(target=_ttl_loop, daemon=True)
-    ttl_thread.start()
+    threading.Thread(target=lambda: [svc.maybe_unload_models() for _ in iter(lambda: stop_event.wait(15.0), True)], daemon=True).start()
 
     def _shutdown(_signum: int, _frame: Any) -> None:
         stop_event.set()
@@ -473,6 +437,7 @@ def serve_forever(sock_path: Path | None = None, service: AutomationService | No
         server.serve_forever(poll_interval=0.25)
     finally:
         stop_event.set()
+        svc.hud.close()
         svc.watcher.stop()
         server.server_close()
         if target.exists():

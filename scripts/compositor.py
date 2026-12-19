@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import io
 import json
 import os
 import socket
@@ -17,6 +16,37 @@ if TYPE_CHECKING:
 
 class CompositorError(RuntimeError):
     """Raised when Hyprland IPC or grim capture fails."""
+
+
+def parse_ppm_rgb(raw: bytes) -> Any:
+    """Decode binary PPM (P6) bytes into a uint8 (H, W, 3) NumPy array without zlib cost."""
+    import numpy as np
+
+    if not raw.startswith(b"P6"):
+        raise CompositorError("invalid PPM header from grim")
+    pos = 0
+    tokens: list[bytes] = []
+    n = len(raw)
+    while len(tokens) < 4 and pos < n:
+        while pos < n and raw[pos] in (9, 10, 13, 32):
+            pos += 1
+        if pos < n and raw[pos] == 35:  # '#' comment
+            while pos < n and raw[pos] != 10:
+                pos += 1
+            continue
+        start = pos
+        while pos < n and raw[pos] not in (9, 10, 13, 32, 35):
+            pos += 1
+        if pos > start:
+            tokens.append(raw[start:pos])
+    if len(tokens) < 4 or tokens[0] != b"P6" or pos >= n:
+        raise CompositorError("incomplete PPM header from grim")
+    pos += 1  # single whitespace byte after maxval
+    w, h = int(tokens[1]), int(tokens[2])
+    expected = h * w * 3
+    if len(raw) - pos < expected:
+        raise CompositorError(f"truncated PPM payload: got {len(raw) - pos} < {expected}")
+    return np.frombuffer(raw, dtype=np.uint8, count=expected, offset=pos).reshape((h, w, 3)).copy()
 
 
 @dataclass(frozen=True)
@@ -274,14 +304,19 @@ class HyprlandCompositor:
         payload = query_hypr_json("j/cursorpos", self.sock_path)
         return (int(payload.get("x", 0)), int(payload.get("y", 0)))
 
-    def capture_window(self, win: WindowInfo) -> Image.Image:
-        from PIL import Image
+    def capture_window_rgb(self, win: WindowInfo) -> Any:
+        """Capture window using uncompressed `grim -t ppm` into a NumPy RGB array."""
 
         if win.w <= 0 or win.h <= 0:
             raise CompositorError(f"window {win.address!r} has non-positive size {win.w}x{win.h}")
         geom = f"{win.x},{win.y} {win.w}x{win.h}"
-        proc = subprocess.run(["grim", "-g", geom, "-"], capture_output=True, check=False)
+        proc = subprocess.run(["grim", "-t", "ppm", "-g", geom, "-"], capture_output=True, check=False)
         if proc.returncode != 0 or not proc.stdout:
             msg = proc.stderr.decode("utf-8", errors="replace").strip()
             raise CompositorError(f"grim capture failed: {msg or proc.returncode}")
-        return Image.open(io.BytesIO(proc.stdout)).convert("RGB")
+        return parse_ppm_rgb(proc.stdout)
+
+    def capture_window(self, win: WindowInfo) -> Image.Image:
+        from PIL import Image
+
+        return Image.fromarray(self.capture_window_rgb(win), mode="RGB")

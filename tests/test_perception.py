@@ -163,3 +163,40 @@ def test_models_local_ir_checksum_verification(tmp_path: Path):
     with pytest.raises(ModelError):
         verify_manifest(dest)
     assert model_status(dest)["ready"] is False
+
+
+def test_ppm_decode_and_until_stable_ignores_blink_tile(tmp_path: Path):
+    from compositor import parse_ppm_rgb
+    from observe_ops import capture_with_wait
+
+    rgb = np.zeros((40, 60, 3), dtype=np.uint8)
+    rgb[10:20, 15:25] = [12, 34, 56]
+    ppm = b"P6\n60 40\n255\n" + rgb.tobytes()
+    decoded = parse_ppm_rgb(ppm)
+    assert decoded.shape == (40, 60, 3)
+    assert tuple(decoded[12, 18]) == (12, 34, 56)
+
+    # Simulate a blinking caret touching only 1 tile (top-left) across polls
+    f_a = Image.new("RGB", (320, 180), (20, 20, 20))
+    f_b = f_a.copy()
+    ImageDraw.Draw(f_b).rectangle([2, 2, 6, 10], fill=(240, 240, 240))
+
+    class BlinkComp:
+        def __init__(self) -> None:
+            self.n = 0
+
+        def capture_window(self, win):
+            self.n += 1
+            return f_a if (self.n % 2 == 0) else f_b
+
+    win = type("W", (), {"address": "0x1", "app": "foot"})()
+    ocr = FakeOcr([((20, 20, 80, 40), "Prompt", 0.99)])
+    det = FakeDetector([])
+    cache = IconCache(tmp_path / "icons.db")
+    eng = PerceptionEngine(ocr=ocr, detector=det, icon_cache=cache)
+    _img, parsed, timed_out = capture_with_wait(
+        BlinkComp(), eng, win, until_stable=True, stable_ms=25, blink_tiles=1, timeout_ms=400, poll_ms=5
+    )
+    assert timed_out is False
+    assert parsed.elements[0].label == "Prompt"
+    cache.close()
