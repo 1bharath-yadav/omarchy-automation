@@ -1,0 +1,9 @@
+[Unit]
+Description=Phonon TTS OpenAI Server (Vulkan internal backend)
+StopWhenUnneeded=true
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/ptts-openai-server --addr 127.0.0.1:18880 --device vulkan --lang en --openai-voices default --ignore-speed
+Restart=on-failure
+RestartSec=2

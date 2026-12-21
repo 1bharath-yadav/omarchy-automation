@@ -1,0 +1,9 @@
+[Unit]
+Description=On-demand socket for Phonon TTS (127.0.0.1:8880)
+
+[Socket]
+ListenStream=127.0.0.1:8880
+ReusePort=true
+
+[Install]
+WantedBy=sockets.target

@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+TTS_URL="${PTTS_URL:-http://127.0.0.1:8880/v1/audio/speech}"
+VOICE="default"
+INTERRUPT=0
+
+usage() {
+  cat <<'EOF'
+Usage: tts-say [OPTIONS] [TEXT...]
+Speak text via local Phonon TTS (WAV synthesis + pw-play; stdin supported).
+
+Options:
+  --voice NAME   Voice name (default: default)
+  --interrupt    Stop active tts-say playback before speaking
+  -h, --help     Show this help
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --voice)
+      [[ $# -ge 2 ]] || { echo "tts-say: --voice requires a value" >&2; exit 2; }
+      VOICE="$2"; shift 2 ;;
+    --interrupt) INTERRUPT=1; shift ;;
+    -h|--help)   usage; exit 0 ;;
+    --)          shift; break ;;
+    -*)          echo "tts-say: unknown option: $1" >&2; exit 2 ;;
+    *)           break ;;
+  esac
+done
+
+TEXT="${*:-}"
+if [[ -z "$TEXT" && ! -t 0 ]]; then
+  TEXT="$(cat)"
+fi
+[[ -z "${TEXT//[[:space:]]/}" ]] && exit 0
+
+if [[ "$INTERRUPT" -eq 1 ]]; then
+  pkill -f "pw-play.*ptts-" 2>/dev/null || true
+fi
+
+PAYLOAD="$(python3 -c '
+import json, sys
+print(json.dumps({
+    "input": sys.argv[1],
+    "voice": sys.argv[2],
+    "response_format": "wav",
+}))
+' "$TEXT" "$VOICE")"
+
+TMP_WAV="$(mktemp --tmpdir ptts-XXXXXX.wav)"
+trap 'rm -f "$TMP_WAV"' EXIT
+curl -fSs --connect-timeout 30 "$TTS_URL" \
+  -H "Content-Type: application/json" \
+  -d "$PAYLOAD" \
+  --output "$TMP_WAV"
+pw-play "$TMP_WAV"

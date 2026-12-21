@@ -1,0 +1,9 @@
+[Unit]
+Description=Idle-reaping proxy for Phonon TTS (15m TTL)
+Requires=ptts-server.service ptts-proxy.socket
+After=ptts-server.service ptts-proxy.socket
+
+[Service]
+Type=notify
+ExecStartPre=/usr/bin/bash -c 'for _ in $(seq 1 300); do (echo >/dev/tcp/127.0.0.1/18880) 2>/dev/null && exit 0; systemctl --user is-failed --quiet ptts-server.service && exit 1; sleep 0.1; done; exit 1'
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd --exit-idle-time=15m 127.0.0.1:18880
