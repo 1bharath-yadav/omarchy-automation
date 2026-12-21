@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import cv2
 import numpy as np
 from grounding_layout import DetectedElement, box_iou, merge_ocr_and_icons
@@ -192,3 +194,118 @@ def merge_crop_detections(
             kept_fresh.append(el)
 
     return survivors + kept_fresh
+
+
+def detect_vertical_scroll(
+    prev_rgb: np.ndarray,
+    curr_rgb: np.ndarray,
+    *,
+    chrome_px: int = 50,
+    max_shift: int = 300,
+    min_corr: float = 0.96,
+    max_diff_frac: float = 0.05,
+) -> int | None:
+    """Detect an integer vertical scroll shift dy inside the window interior; None if no clean scroll."""
+    if prev_rgb.shape != curr_rgb.shape or curr_rgb.ndim != 3:
+        return None
+    h, w, _ = curr_rgb.shape
+    if h < 200 or w < 200:
+        return None
+
+    margin_y = min(chrome_px, h // 6)
+    x1, x2 = int(w * 0.10), int(w * 0.90)
+    cy = h // 2
+    strip_h = min(48, max(16, (h - 2 * margin_y) // 4))
+    sy_top = cy - strip_h // 2
+    sy_bot = sy_top + strip_h
+    if sy_top < margin_y or sy_bot > h - margin_y or x2 - x1 < 40:
+        return None
+
+    prev_g = cv2.cvtColor(prev_rgb[:, x1:x2], cv2.COLOR_RGB2GRAY)
+    curr_g = cv2.cvtColor(curr_rgb[:, x1:x2], cv2.COLOR_RGB2GRAY)
+    strip = prev_g[sy_top:sy_bot, :]
+    if float(strip.std()) < 8.0:
+        return None
+
+    limit = min(max_shift, h // 3)
+    search_top = max(margin_y, sy_top - limit)
+    search_bot = min(h - margin_y, sy_bot + limit)
+    if search_bot - search_top <= strip_h:
+        return None
+
+    res = cv2.matchTemplate(curr_g[search_top:search_bot, :], strip, cv2.TM_CCOEFF_NORMED)
+    _, max_val, _, max_loc = cv2.minMaxLoc(res)
+    dy = (search_top + max_loc[1]) - sy_top
+    if max_val < min_corr or dy == 0 or abs(dy) > limit:
+        return None
+
+    # Verify ≥95% of overlapping inner-band pixels match within ±15 luma (tolerates cursor blink/selection).
+    inner_top, inner_bot = margin_y, h - margin_y
+    ov_prev_top = max(inner_top, inner_top - dy)
+    ov_prev_bot = min(inner_bot, inner_bot - dy)
+    if ov_prev_bot - ov_prev_top < strip_h:
+        return None
+    prev_ov = prev_g[ov_prev_top:ov_prev_bot, :].astype(np.int16)
+    curr_ov = curr_g[ov_prev_top + dy : ov_prev_bot + dy, :].astype(np.int16)
+    diff_frac = float((np.abs(prev_ov - curr_ov) > 15).mean())
+    return int(dy) if diff_frac < max_diff_frac else None
+
+
+def verify_scroll_elements(
+    prev_rgb: np.ndarray,
+    curr_rgb: np.ndarray,
+    cached_elements: list[DetectedElement],
+    dy: int,
+    *,
+    mad_thresh: float = 10.0,
+    pad_px: int = 24,
+    max_area_ratio: float = 0.50,
+) -> tuple[list[DetectedElement], list[tuple[int, int, int, int]]] | None:
+    """Keep static chrome, shift scrolled elements by dy, and return dirty boxes for changed regions."""
+    h, w, _ = curr_rgb.shape
+    prev_g = cv2.cvtColor(prev_rgb, cv2.COLOR_RGB2GRAY)
+    curr_g = cv2.cvtColor(curr_rgb, cv2.COLOR_RGB2GRAY)
+
+    # Exposed band at bottom (scroll down, dy < 0) or top (scroll up, dy > 0).
+    exp_h = max(64, abs(dy) + 2 * pad_px)
+    if dy < 0:
+        exposed: tuple[int, int, int, int] = (0, max(0, h - exp_h), w, h)
+    else:
+        exposed = (0, 0, w, min(h, exp_h))
+
+    kept: list[DetectedElement] = []
+    dirty_boxes: list[tuple[int, int, int, int]] = [exposed]
+
+    for el in cached_elements:
+        x1, y1, x2, y2 = el.box
+        cx1, cy1 = max(0, x1), max(0, y1)
+        cx2, cy2 = min(w, x2), min(h, y2)
+        if cx2 <= cx1 or cy2 <= cy1:
+            continue
+        patch = prev_g[cy1:cy2, cx1:cx2].astype(np.int16)
+        unshifted_mad = float(np.abs(patch - curr_g[cy1:cy2, cx1:cx2].astype(np.int16)).mean())
+
+        ny1, ny2 = cy1 + dy, cy2 + dy
+        shifted_mad: float | None = None
+        if 0 <= ny1 and ny2 <= h:
+            shifted_mad = float(np.abs(patch - curr_g[ny1:ny2, cx1:cx2].astype(np.int16)).mean())
+
+        # Prefer shifted only when it is strictly closer than unshifted (catches 1-char diffs in repeating lines).
+        if shifted_mad is not None and shifted_mad < mad_thresh and shifted_mad + 0.5 < unshifted_mad:
+            shifted_box = (x1, y1 + dy, x2, y2 + dy)
+            cy_mid = (shifted_box[1] + shifted_box[3]) / 2.0
+            if not (exposed[1] <= cy_mid <= exposed[3]):
+                kept.append(replace(el, box=shifted_box))
+            continue
+        if unshifted_mad < mad_thresh:
+            kept.append(el)
+            continue
+
+        # Neither static nor cleanly shifted: re-detect its current neighborhood.
+        dirty_boxes.append((max(0, cx1 - pad_px), max(0, cy1 - pad_px), min(w, cx2 + pad_px), min(h, cy2 + pad_px)))
+
+    merged = merge_overlapping_boxes(dirty_boxes)
+    total_area = sum((b[2] - b[0]) * (b[3] - b[1]) for b in merged)
+    if total_area / float(w * h) > max_area_ratio:
+        return None
+    return kept, merged

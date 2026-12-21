@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -11,9 +12,11 @@ from typing import Any, Protocol
 import numpy as np
 import xxhash
 from dirty_crops import (
+    detect_vertical_scroll,
     extract_padded_dirty_crops,
     merge_crop_detections,
     snap_dirty_rects_to_cached_boxes,
+    verify_scroll_elements,
 )
 from grounding_layout import (
     DetectedElement,
@@ -26,6 +29,7 @@ from grounding_layout import (
 )
 from icon_cache import IconCache, compute_dhash
 from models import default_cache_dir, default_models_dir, verify_manifest
+from ov_ocr import create_rapidocr, run_adaptive_rec
 from PIL import Image
 
 
@@ -208,19 +212,44 @@ def decode_yolov9_heads(
 
 
 class RapidOcrBackend:
-    """PP-OCRv4 via rapidocr-onnxruntime."""
+    """PP-OCRv4 using RapidOCR postproc backed by OpenVINO CPU (fallback ORT)."""
 
     def __init__(self) -> None:
-        from rapidocr_onnxruntime import RapidOCR
-
-        self._ocr = RapidOCR(use_cls=False, max_side_len=2560, det_unclip_ratio=1.35)
+        self._ocr = create_rapidocr()
 
     def detect(self, image: Image.Image) -> list[tuple[tuple[int, int, int, int], str, float]]:
         rgb = image.convert("RGB")
         scale = 1.5 if (rgb.width < 640 and rgb.height < 480 and rgb.width > 0 and rgb.height > 0) else 1.0
         if scale != 1.0:
             rgb = rgb.resize((round(rgb.width * scale), round(rgb.height * scale)), Image.Resampling.BICUBIC)
-        result, _ = self._ocr(np.asarray(rgb))
+        arr = np.asarray(rgb)
+        if hasattr(self._ocr, "text_det") and hasattr(self._ocr, "text_rec"):
+            text_det = self._ocr.text_det
+            ah, aw = arr.shape[:2]
+            orig_limit = getattr(text_det, "limit_side_len", 736)
+            orig_op = getattr(text_det, "preprocess_op", None)
+            clamp_strip = min(ah, aw) < orig_limit and max(ah, aw) >= 640
+            try:
+                if clamp_strip:
+                    # Prevent DBNet limit_type='min' from upscaling thin strips (e.g. 1920x90 -> 15712x736).
+                    text_det.limit_side_len = 32
+                    text_det.preprocess_op = None
+                dt_boxes, _ = text_det(arr)
+            finally:
+                if clamp_strip:
+                    text_det.limit_side_len = orig_limit
+                    text_det.preprocess_op = orig_op
+            if dt_boxes is None or len(dt_boxes) == 0:
+                return []
+            dt_boxes = self._ocr.sorted_boxes(dt_boxes)
+            crop_list = self._ocr.get_crop_img_list(arr, dt_boxes)
+            rec_res, _ = run_adaptive_rec(self._ocr.text_rec, crop_list)
+            f_boxes, f_rec = self._ocr.filter_result(dt_boxes, rec_res)
+            if not f_boxes or not f_rec:
+                return []
+            result = [(quad, txt, conf) for quad, (txt, conf) in zip(f_boxes, f_rec)]
+        else:
+            result, _ = self._ocr(arr)
         if not result:
             return []
         items: list[tuple[tuple[int, int, int, int], str, float]] = []
@@ -286,6 +315,12 @@ class PerceptionEngine:
         self._prev_hashes: dict[str, list[str]] = {}
         self._prev_elements: dict[str, list[DetectedElement]] = {}
         self._prev_rgb: dict[str, np.ndarray] = {}
+        self._executor: ThreadPoolExecutor | None = None
+
+    def _get_executor(self) -> ThreadPoolExecutor:
+        if self._executor is None:
+            self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="oa-perc")
+        return self._executor
 
     def _get_ocr(self) -> OcrBackend:
         with self._lock:
@@ -301,15 +336,27 @@ class PerceptionEngine:
 
     def unload(self) -> None:
         with self._lock:
+            if self._executor is not None:
+                self._executor.shutdown(wait=True)
+                self._executor = None
             self._ocr = None
             self._detector = None
             self._prev_hashes.clear()
             self._prev_elements.clear()
             self._prev_rgb.clear()
 
+    def _run_parallel(
+        self, sub_img: Image.Image
+    ) -> tuple[list[tuple[tuple[int, int, int, int], str, float]], list[tuple[tuple[int, int, int, int], float]]]:
+        ocr = self._get_ocr()
+        detector = self._get_detector()
+        ex = self._get_executor()
+        f_ocr = ex.submit(ocr.detect, sub_img)
+        f_det = ex.submit(detector.detect, sub_img)
+        return f_ocr.result(), f_det.result()
+
     def _detect_full_frame(self, pil_img: Image.Image, app_class: str) -> list[DetectedElement]:
-        ocr_items = self._get_ocr().detect(pil_img)
-        icon_boxes = self._get_detector().detect(pil_img)
+        ocr_items, icon_boxes = self._run_parallel(pil_img)
         elements = merge_ocr_and_icons(ocr_items, icon_boxes)
         for el in elements:
             if el.kind == "icon":
@@ -362,21 +409,26 @@ class PerceptionEngine:
                 prev_rgb = self._prev_rgb.get(window_key)
                 cached_els = self._prev_elements.get(window_key)
                 max_dirty_tiles = max(1, int(0.35 * len(hashes)))
-                crops = (
-                    extract_padded_dirty_crops(prev_rgb, curr_rgb)
-                    if prev_rgb is not None and cached_els is not None and 0 < len(dirty) <= max_dirty_tiles
-                    else None
-                )
-                if crops and cached_els is not None:
-                    crops = snap_dirty_rects_to_cached_boxes(crops, cached_els, *pil_img.size)
+                scroll_base_els: list[DetectedElement] | None = None
+                crops: list[tuple[int, int, int, int]] | None = None
+                if prev_rgb is not None and cached_els is not None and 0 < len(dirty) <= max_dirty_tiles:
+                    crops = extract_padded_dirty_crops(prev_rgb, curr_rgb)
+                    if crops:
+                        crops = snap_dirty_rects_to_cached_boxes(crops, cached_els, *pil_img.size)
+                elif prev_rgb is not None and cached_els is not None and len(dirty) > max_dirty_tiles:
+                    dy = detect_vertical_scroll(prev_rgb, curr_rgb)
+                    if dy is not None:
+                        verified = verify_scroll_elements(prev_rgb, curr_rgb, cached_els, dy)
+                        if verified is not None:
+                            scroll_base_els, crops = verified
                 if crops:
                     crop_results = []
-                    ocr = self._get_ocr()
-                    detector = self._get_detector()
                     for crop_box in crops:
                         sub_img = pil_img.crop(crop_box)
-                        crop_results.append((crop_box, ocr.detect(sub_img), detector.detect(sub_img)))
-                    elements = merge_crop_detections(cached_els or [], crop_results, pil_img.size)
+                        ocr_items, icon_boxes = self._run_parallel(sub_img)
+                        crop_results.append((crop_box, ocr_items, icon_boxes))
+                    base_els = scroll_base_els if scroll_base_els is not None else (cached_els or [])
+                    elements = merge_crop_detections(base_els, crop_results, pil_img.size)
                     for el in elements:
                         if el.kind == "icon" and not el.dhash:
                             el.dhash = compute_dhash(pil_img, el.box)
