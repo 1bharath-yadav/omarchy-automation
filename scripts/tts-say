@@ -49,6 +49,24 @@ print(json.dumps({
 }))
 ' "$TEXT" "$VOICE")"
 
+# Ensure warm session (and direct ptts-server.service on :8880) is awake before synthesis.
+LEASE_SOCK="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/oa/lease.sock"
+if [[ -S "$LEASE_SOCK" ]]; then
+  python3 -c '
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(30.0)
+try:
+    s.connect(sys.argv[1])
+    s.sendall(b"WAKE\n")
+    s.makefile("r").readline()
+except OSError:
+    pass
+finally:
+    s.close()
+' "$LEASE_SOCK" >/dev/null 2>&1 || true
+fi
+
 TMP_WAV="$(mktemp --tmpdir ptts-XXXXXX.wav)"
 trap 'rm -f "$TMP_WAV"' EXIT
 curl -fSs --connect-timeout 30 "$TTS_URL" \

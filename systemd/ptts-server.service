@@ -1,9 +1,15 @@
 [Unit]
 Description=Phonon TTS OpenAI Server (Vulkan internal backend)
-StopWhenUnneeded=true
+PartOf=oa-session.target
+After=graphical-session.target
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/ptts-openai-server --addr 127.0.0.1:18880 --device vulkan --lang en --openai-voices default --ignore-speed
+Slice=oa-warm.slice
+ExecStart=%h/.local/bin/ptts-openai-server --addr 127.0.0.1:8880 --device vulkan --lang en --openai-voices default --ignore-speed
+ExecStartPost=/usr/bin/bash -c 'for _ in $(seq 1 200); do (echo >/dev/tcp/127.0.0.1/8880) 2>/dev/null && exit 0; sleep 0.1; done; exit 1'
 Restart=on-failure
 RestartSec=2
+TimeoutStartSec=25s
+TimeoutStopSec=5
+SuccessExitStatus=SIGTERM 143

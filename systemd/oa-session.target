@@ -1,0 +1,4 @@
+[Unit]
+Description=Active On-Demand Omarchy Automation Warm Session
+Wants=omarchy-automation.service ptts-server.service
+After=graphical-session.target

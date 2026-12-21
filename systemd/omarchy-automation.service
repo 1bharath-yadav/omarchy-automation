@@ -1,18 +1,20 @@
 [Unit]
 Description=Omarchy Workstation Automation Daemon (omarchy-automationd)
-PartOf=graphical-session.target
+PartOf=oa-session.target
 After=graphical-session.target
 
 [Service]
-Type=simple
+Type=notify
+Slice=oa-warm.slice
 WorkingDirectory=%h/projects/omarchy-automation
 Environment=HOME=%h
 Environment=PATH=%h/.local/bin:%h/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin
 Environment=MALLOC_ARENA_MAX=2
+Environment=OMARCHY_AUTOMATION_MODEL_TTL=0
 ExecStart=%h/projects/omarchy-automation/.venv/bin/python %h/projects/omarchy-automation/scripts/daemon.py
 Restart=on-failure
 RestartSec=2
+TimeoutStartSec=25s
+TimeoutStopSec=5
+SuccessExitStatus=SIGTERM 143
 PassEnvironment=HYPRLAND_INSTANCE_SIGNATURE WAYLAND_DISPLAY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS YDOTOOL_SOCKET
-
-[Install]
-WantedBy=graphical-session.target

@@ -6,10 +6,11 @@ import json
 import os
 import socket
 import subprocess
-import sys
 import uuid
 from pathlib import Path
 from typing import Any
+
+from lease_client import stop_lease, wake_lease
 
 
 def daemon_socket_path() -> Path:
@@ -52,19 +53,25 @@ def rpc_call(method: str, params: dict[str, Any] | None = None, *, timeout: floa
 
 
 def start_daemon_background(sock_path: Path | None = None) -> int:
-    target = sock_path or daemon_socket_path()
-    if target.exists():
-        try:
-            rpc_call("safety_status", timeout=1.0, sock_path=target)
-            return 0
-        except (DaemonUnavailableError, RpcCallError):
-            pass
-    daemon_py = Path(__file__).resolve().parent / "daemon.py"
-    subprocess.Popen(
-        [sys.executable, str(daemon_py)],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
-    return 0
+    try:
+        wake_lease()
+        return 0
+    except (FileNotFoundError, RuntimeError, OSError):
+        target = sock_path or daemon_socket_path()
+        if target.exists():
+            try:
+                rpc_call("safety_status", timeout=1.0, sock_path=target)
+                return 0
+            except (DaemonUnavailableError, RpcCallError):
+                pass
+        proc = subprocess.run(["systemctl", "--user", "start", "oa-session.target"], capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            raise DaemonUnavailableError((proc.stderr or proc.stdout).strip() or "failed to start oa-session.target") from None
+        return 0
+
+
+def stop_daemon() -> bool:
+    if stop_lease():
+        return True
+    proc = subprocess.run(["systemctl", "--user", "stop", "oa-session.target"], capture_output=True, text=True, check=False)
+    return proc.returncode == 0

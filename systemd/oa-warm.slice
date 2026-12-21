@@ -1,0 +1,6 @@
+[Unit]
+Description=Bounded memory slice for warm omarchy-automation session
+
+[Slice]
+MemoryMax=6.8G
+MemorySwapMax=0

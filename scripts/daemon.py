@@ -7,6 +7,7 @@ import gc
 import json
 import os
 import signal
+import socket
 import socketserver
 import subprocess
 import threading
@@ -21,6 +22,7 @@ from compositor import CompositorError, HyprlandCompositor, WindowInfo, image_px
 from grounding_layout import DetectedElement, cell_bounds, save_crop
 from hud_client import HudClient
 from input_exec import InputExecutionError, InputExecutor, verify_window_bounds
+from lease_client import touch_lease
 from observe_ops import _grab_fast, build_observe_response, capture_with_wait
 from perception import PerceptionEngine, dirty_tiles, tile_hashes
 from run_engine import _compact_elements, execute_run
@@ -48,6 +50,20 @@ def _trim_rss() -> None:
         if _LIBC is None:
             _LIBC = ctypes.CDLL("libc.so.6")
         _LIBC.malloc_trim(0)
+    except OSError:
+        pass
+
+
+def _sd_notify(message: str) -> None:
+    """Send a systemd readiness notification over NOTIFY_SOCKET when present."""
+    addr = os.environ.get("NOTIFY_SOCKET")
+    if not addr:
+        return
+    if addr.startswith("@"):
+        addr = "\0" + addr[1:]
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.sendto(message.encode("utf-8"), addr)
     except OSError:
         pass
 
@@ -107,6 +123,8 @@ class AutomationService:
         self._last_observe_ts = 0.0
 
     def maybe_unload_models(self, now: float | None = None) -> bool:
+        if self.model_ttl_sec <= 0:
+            return False
         cur = time.monotonic() if now is None else now
         with self._obs_lock:
             if self._active_observes > 0:
@@ -125,6 +143,8 @@ class AutomationService:
         return res
 
     def handle(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if method in ("observe", "act", "annotate", "steer"):
+            touch_lease()
         if method == "windows":
             wins = [w.to_dict() for w in self.compositor.list_windows()]
             return {"count": len(wins), "total": len(wins), "windows": wins}
@@ -551,6 +571,7 @@ def serve_forever(sock_path: Path | None = None, service: AutomationService | No
 
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
+    _sd_notify("READY=1")
     try:
         server.serve_forever(poll_interval=0.25)
     finally:

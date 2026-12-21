@@ -26,6 +26,7 @@ from rpc_client import (
     daemon_socket_path,
     rpc_call,
     start_daemon_background,
+    stop_daemon,
 )
 from version import VERSION
 
@@ -398,13 +399,22 @@ def _daemon(args: argparse.Namespace) -> int:
 
             serve_forever()
             return 0
-        start_daemon_background()
-        payload: dict[str, Any] = {"daemon": "starting", "socket": str(daemon_socket_path())}
+        try:
+            start_daemon_background()
+        except (DaemonUnavailableError, RuntimeError, OSError) as exc:
+            emit_error(str(exc), as_json=args.json, help_cmd="Enable `oa-lease.service` via `omarchy-automation setup --systemd`")
+            return 1
+        payload: dict[str, Any] = {"daemon": "ready", "target": "oa-session.target", "socket": str(daemon_socket_path())}
     elif cmd == "status":
+        from lease_client import lease_status
+
+        lease = lease_status()
         try:
             payload = {"running": True, **rpc_call("safety_status", timeout=1.0)}
         except DaemonUnavailableError:
             payload = {"running": False, "socket": str(daemon_socket_path())}
+        if lease is not None:
+            payload["lease"] = lease
     elif cmd in ("abort", "interrupt"):
         try:
             payload = rpc_call(cmd, timeout=1.0)
@@ -425,12 +435,8 @@ def _daemon(args: argparse.Namespace) -> int:
             emit_error(str(exc), as_json=args.json, code=exc.code, help_cmd=exc.help_cmd)
             return 1
     elif cmd == "stop":
-        sock = daemon_socket_path()
-        if sock.exists():
-            subprocess.run(["pkill", "-f", "scripts/daemon.py"], capture_output=True, check=False)
-            payload = {"stopped": True}
-        else:
-            payload = {"stopped": True, "note": "already stopped (no-op)"}
+        stopped = stop_daemon()
+        payload = {"stopped": stopped, "target": "oa-session.target"}
     else:
         emit_error("daemon subcommand required (start|stop|status|abort|interrupt|steer)", as_json=args.json, help_cmd="omarchy-automation daemon --help")
         return 2

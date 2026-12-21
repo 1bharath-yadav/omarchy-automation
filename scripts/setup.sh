@@ -71,7 +71,7 @@ if [[ ! -f "${MODEL_XML}" ]]; then
   uv run scripts/omarchy-automation setup --models
 fi
 
-# Phonon TTS (socket-activated on :8880 with 15m idle unload; WAV playback via tts-say)
+# Phonon TTS (managed by oa-session.target on :8880; WAV playback via tts-say)
 ln -sfn "${REPO_DIR}/scripts/tts-say" "${BIN_DIR}/tts-say"
 if [[ ! -x "${BIN_DIR}/ptts-openai-server" ]] && command -v docker >/dev/null 2>&1; then
   ptts_cid="$(docker create ghcr.io/gradium-ai/ptts-openai-server:latest-vulkan)"
@@ -81,16 +81,9 @@ if [[ ! -x "${BIN_DIR}/ptts-openai-server" ]] && command -v docker >/dev/null 2>
 fi
 UNIT_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/systemd/user"
 mkdir -p "${UNIT_DIR}"
-install -m 644 "${REPO_DIR}/systemd/ptts-server.service" "${REPO_DIR}/systemd/ptts-proxy.socket" "${REPO_DIR}/systemd/ptts-proxy.service" "${UNIT_DIR}/"
-systemctl --user daemon-reload
-if [[ -x "${BIN_DIR}/ptts-openai-server" ]]; then
-  if systemctl --user is-active --quiet ptts-proxy.socket || ! ss -ltn | grep -qE ':8880\b'; then
-    systemctl --user enable --now ptts-proxy.socket
-  else
-    systemctl --user enable ptts-proxy.socket
-    echo "ptts-proxy.socket enabled; stop existing listener on :8880 then run: systemctl --user start ptts-proxy.socket" >&2
-  fi
-fi
+systemctl --user disable --now ptts-proxy.socket ptts-proxy.service 2>/dev/null || true
+rm -f "${UNIT_DIR}/ptts-proxy.socket" "${UNIT_DIR}/ptts-proxy.service"
+install -m 644 "${REPO_DIR}/systemd/ptts-server.service" "${UNIT_DIR}/"
 
 uv run scripts/omarchy-automation setup --hypr --systemd
 uv run scripts/omarchy-automation setup

@@ -242,13 +242,26 @@ def install_systemd(home: Path | None = None) -> dict[str, str]:
         legacy.unlink(missing_ok=True)
         legacy_removed = True
 
-    src = repo_root() / "systemd" / "omarchy-automation.service"
-    dest = unit_dir / "omarchy-automation.service"
-    shutil.copy2(src, dest)
+    for proxy_unit in ("ptts-proxy.socket", "ptts-proxy.service"):
+        p_path = unit_dir / proxy_unit
+        if p_path.exists() or p_path.is_symlink():
+            subprocess.run(["systemctl", "--user", "disable", "--now", proxy_unit], capture_output=True, check=False)
+            p_path.unlink(missing_ok=True)
+
+    installed: list[str] = []
+    for name in ("oa-warm.slice", "oa-session.target", "oa-lease.service", "omarchy-automation.service", "ptts-server.service"):
+        src = repo_root() / "systemd" / name
+        if src.is_file():
+            dest = unit_dir / name
+            shutil.copy2(src, dest)
+            installed.append(str(dest))
+
+    subprocess.run(["systemctl", "--user", "disable", "omarchy-automation.service"], capture_output=True, check=False)
     subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, check=False)
-    proc = subprocess.run(["systemctl", "--user", "enable", "--now", "omarchy-automation.service"], capture_output=True, text=True, check=False)
+    proc = subprocess.run(["systemctl", "--user", "enable", "--now", "oa-lease.service"], capture_output=True, text=True, check=False)
     return {
-        "unit": str(dest),
+        "unit": str(unit_dir / "oa-lease.service"),
+        "installed_count": str(len(installed)),
         "legacy_removed": str(legacy_removed).lower(),
         "enabled": "true" if proc.returncode == 0 else "false",
     }

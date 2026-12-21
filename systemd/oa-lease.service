@@ -1,0 +1,19 @@
+[Unit]
+Description=Omarchy Automation 15-Minute Warm Session Lease Daemon
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/projects/omarchy-automation
+Environment=HOME=%h
+Environment=PATH=%h/.local/bin:%h/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin
+Environment=OA_LEASE_TTL_SEC=900
+ExecStart=/usr/bin/python3 %h/projects/omarchy-automation/scripts/lease_daemon.py
+Restart=on-failure
+RestartSec=2
+SuccessExitStatus=SIGTERM 143
+PassEnvironment=XDG_RUNTIME_DIR
+
+[Install]
+WantedBy=graphical-session.target
