@@ -1,61 +1,111 @@
+<div align="center">
+
 # Omarchy Automation
 
-**Skydive, but as an AI agent skill for Omarchy** — **harness is built in but model decides performance.**  
-Local-first Linux / Hyprland desktop control CLI for AI agents: OpenVINO `YOLOv9-E` + `RapidOCR` + `4x` `dirty_crops` + `Wayscriber` live visual overlays + hardware `Esc`x2 kill-switch—**no AT-SPI, no cloud VLM, no raw `hyprctl` guesswork.**
+**Skydive, but as an AI agent skill for Omarchy.**  
+**Harness is built in but model decides performance.**
 
-> **6-Minute Live Showcase (`1080p60`, `-14.7 LUFS`):** Recorded end-to-end on Arch + Hyprland across **7 real workflows** — Calendar (`Alt+A` to saved invite), GenOffice 12-row SaaS P&L (`$296,020` rev · `73.5%` margin), live Qt 6 QML 3D Raspberry Pi 5 teardown, from-blank BSD Conjecture whiteboard, Audacity dry-vs-reverb tutorial, safety confirm gates + `Esc ×2` instant stop, and a live `Kitty/tmux/agy` ↔ `Claude Desktop` relay with 4-app Hyprland layouts (`floating` / `scrolling` / `dwindle`), resizing, and gaps. *(Link the published YouTube video here once live.)*
+<p>
+  <a href="https://archlinux.org"><img src="https://img.shields.io/badge/Arch_Linux-1793D1?style=flat-square&logo=archlinux&logoColor=white" alt="Arch Linux" /></a>
+  <a href="https://hyprland.org"><img src="https://img.shields.io/badge/Hyprland-58E1FF?style=flat-square&logo=hyprland&logoColor=111111" alt="Hyprland" /></a>
+  <a href="https://wayland.freedesktop.org"><img src="https://img.shields.io/badge/Wayland-FFBC00?style=flat-square&logo=wayland&logoColor=111111" alt="Wayland" /></a>
+  <a href="./pyproject.toml"><img src="https://img.shields.io/badge/Python-3.12+-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.12+" /></a>
+  <a href="https://github.com/1bharath-yadav/omarchy-automation"><img src="https://img.shields.io/github/stars/1bharath-yadav/omarchy-automation?style=flat-square&logo=github" alt="GitHub Stars" /></a>
+</p>
+
+<p>
+  <a href="https://youtu.be/gY4mydRAJ5w"><img src="https://img.shields.io/badge/Watch_6--Min_Demo-FF0000?style=for-the-badge&logo=youtube&logoColor=white" alt="Watch 6-Min Demo" /></a>
+  <a href="#quick-start"><img src="https://img.shields.io/badge/Quick_Start-10B981?style=for-the-badge&logo=gnubash&logoColor=white" alt="Quick Start" /></a>
+</p>
+
+<p>
+  <a href="#demo">Demo</a> •
+  <a href="#comparison">Comparison</a> •
+  <a href="#quick-start">Quick Start</a> •
+  <a href="#core-loop">Core Loop</a> •
+  <a href="#architecture">Architecture</a> •
+  <a href="#safety">Safety</a> •
+  <a href="#benchmarks">Benchmarks</a>
+</p>
+
+<br />
+
+<a id="demo" href="https://youtu.be/gY4mydRAJ5w">
+  <img src="https://img.youtube.com/vi/gY4mydRAJ5w/maxresdefault.jpg" alt="Watch Omarchy Automation — 6-Minute Live Showcase" width="840" />
+</a>
+
+</div>
 
 ---
 
-## Why This Exists
+Local-first Linux & Hyprland desktop control CLI (`oa` / `omarchy-automation`) for AI agents. Grounds any window using **OpenVINO `YOLOv9-E` + `RapidOCR` + `4x` `dirty_crops`**, previews intent via **Wayscriber**, and hands control back immediately on **`Esc`×2** — **no AT-SPI, no cloud VLM, no raw `hyprctl` guesswork.**
 
-- **AT-SPI breaks on modern UIs:** Electron apps, `<canvas>` / WebGL viewports, Figma/Excalidraw, PipeWire patchbays (`qpwgraph`), and custom Wayland windows routinely expose incomplete or empty accessibility trees.
-- **Cloud VLM desktop agents leak privacy and add latency:** Streaming screenshots to remote servers adds seconds per step and exposes credentials, notifications, and private tabs.
-- **Blind `(x, y)` guessing misfires:** `omarchy-automation` grounds screens locally into ID-indexed `TOON` tables (`id`, `kind`, `label`, `cell`, spatial neighbor), draws intent on screen via `Wayscriber` before acting, and hands control back on `Esc`x2 or physical mouse/keyboard input.
+<details>
+<summary><b>📺 6-Minute Live Showcase Chapters (1080p60, −14.7 LUFS)</b></summary>
 
-## How It Compares
+| Time | Workflow | What Runs Live |
+| :---: | :--- | :--- |
+| `00:00` | Intro | Overview & visual language |
+| `00:03` | Calendar | `Alt+A` Spotlight → saved invite |
+| `00:22` | Spreadsheet | GenOffice 12-row SaaS P&L (`$296,020` rev · `73.5%` margin) |
+| `00:45` | Live 3D Teaching | Qt 6 QML Raspberry Pi 5 exploded teardown |
+| `02:09` | Live Whiteboard | BSD Conjecture from a blank canvas |
+| `03:31` | Audacity Tutorial | Fade Out, Hall Reverb & `Ctrl+Z` dry/wet compare |
+| `04:41` | Safety & Override | Confirm gates & `Esc`×2 instant stop |
+| `05:00` | Multi-App Dev | `Alt+A` → `Kitty/tmux/agy` ↔ `Claude Desktop` relay + 4-app Hyprland layouts |
+| `05:52` | Recap | Key workflows side by side |
 
-| Capability | `omarchy-automation` | OpenAI Skydive | Cloud VLM Agents | AT-SPI / DOM Tools |
-| --- | --- | --- | --- | --- |
-| **100% Local Execution** | Yes (`OpenVINO` + `RapidOCR`) | No | No | Yes |
-| **Works on Canvas / Non-AT-SPI** | Yes (vision + `dHash`) | Yes | Yes | No |
-| **Incremental Frame Diffing** | `16x9` `xxhash` + `4x` `dirty_crops` | Video stream | Full screenshot | DOM events |
-| **Visual Intent Overlay** | `Wayscriber` click-through canvas | Built-in | Rarely | None |
-| **Hardware Kill-Switch & Gates** | `Esc`x2 `evdev` + `rules.toml` + `omarchy-hud` | Built-in | Basic | Script-only |
-| **Agent Output Format** | Token-compact `TOON` + `--json` | Proprietary | JSON / text | Raw tree dumps |
+</details>
 
 ---
 
-## 60-Second Quickstart
+<a id="comparison"></a>
+## Why Not AT-SPI or Cloud Agents?
 
-Requires **Arch Linux + Hyprland (Omarchy)**, `uv` (Python `3.12`/`3.13`), `ydotool`, `wtype`, `grim`, and `wl-clipboard`. For Intel Iris Xe FP16 inference on `OpenVINO GPU`, install `intel-compute-runtime` and `level-zero-loader`.
+| Capability | `omarchy-automation` | OpenAI Skydive | Cloud VLM Agents | AT-SPI / DOM |
+| :--- | :---: | :---: | :---: | :---: |
+| **100% local execution** | OpenVINO + RapidOCR | Cloud | Cloud | Local |
+| **Works on canvas / non-AT-SPI** | Vision + `dHash` | Vision | Vision | Fails |
+| **Incremental diffing** | `16×9` `xxhash` + `4x` `dirty_crops` | Video stream | Full frames | DOM events |
+| **Visual intent overlay** | Wayscriber click-through | Built-in | Rarely | None |
+| **Kill-switch & gates** | `Esc`×2 `evdev` + `rules.toml` | Built-in | Basic | Script-only |
+| **Token output format** | Compact `TOON` / `--json` | Proprietary | JSON / text | Verbose trees |
+
+---
+
+<a id="quick-start"></a>
+## Quick Start
+
+> [!NOTE]
+> Requires **Arch Linux + Hyprland (Omarchy)**, `uv` (Python `3.12`/`3.13`), `ydotool`, `wtype`, `grim`, and `wl-clipboard`. Install `intel-compute-runtime` and `level-zero-loader` for Intel Iris Xe FP16 on OpenVINO `GPU`.
 
 ```sh
 git clone https://github.com/1bharath-yadav/omarchy-automation.git
 cd omarchy-automation
-./scripts/setup.sh          # deps, bin links, rules.toml, OpenVINO models, systemd, hooks, HUD, Phonon TTS
+./scripts/setup.sh
 omarchy-automation setup --check
 ```
 
-### Core Loop
+---
+
+<a id="core-loop"></a>
+## Core Loop
 
 ```sh
-# 1. List windows, switch workspaces, or run native Omarchy routes (`oa` = `omarchy-automation`, zero raw hyprctl)
+# 1. Navigate workspaces and native Omarchy routes (no raw hyprctl)
 oa windows
 oa workspace 9
-oa window move --workspace 9 --window 0x...
 oa run "omarchy hyprland focus app" -- chrome
 
-# 2. Capture active window -> ID-indexed TOON table + 120x40 ASCII spatial map (or fast --crop-only)
+# 2. Ground active window into an ID-indexed TOON table + 120×40 ASCII map
 oa observe --ascii
 oa observe --crop F2 --crop-only
-oa observe --crop F2 --crop-only --with-overlays
 
 # 3. Preview intent on screen with Wayscriber before acting
 oa annotate box --target 14
 oa annotate text --target 14 --text "Click here"
 
-# 4. Execute safety-gated actions and compile verified traces into replayable macros
+# 4. Act safely, replay macros, or compile verified audit traces
 oa act click --target 14 --observe
 oa act run --observe --stdin < macro.json
 oa audit compile --app genoffice --since-min 15 --out macro.json
@@ -63,64 +113,74 @@ oa audit compile --app genoffice --since-min 15 --out macro.json
 
 ---
 
+<a id="architecture"></a>
 ## Architecture
 
 ```mermaid
 flowchart LR
-    A["grim Window Capture"] --> B["16x9 xxhash Tile Diff"]
-    B -->|0 changed| C["Cached Elements (0 ms)"]
-    B -->|"< 35% area"| D["4x dirty_crops Halo"]
-    B -->|">= 35% or cold"| E["Full Frame"]
+    A["grim Capture"] --> B["16×9 xxhash Diff"]
+    B -->|0 changed| C["Cache (0 ms)"]
+    B -->|"< 35% area"| D["4× dirty_crops"]
+    B -->|">= 35% / cold"| E["Full Frame"]
     D --> F["OpenVINO YOLOv9-E + RapidOCR"]
     E --> F
-    F --> G["OCR-Priority Merge + dHash SQLite + Neighbors"]
-    G --> H["AXI TOON / JSON + 120x40 ASCII + 512x512 Crop"]
-    H --> I["Agent CLI Loop"]
-    I --> J{"Safety Gate (rules.toml)"}
+    F --> G["dHash + Spatial Merge"]
+    G --> H["TOON / JSON + ASCII"]
+    H --> I["Agent CLI"]
+    I --> J{"rules.toml Gate"}
     J -->|Allow| K["ydotool / wtype + Wayscriber"]
-    J -->|Confirm / Steer| L["omarchy-hud + Escx2 evdev Abort"]
+    J -->|Confirm / Stop| L["omarchy-hud + Esc×2 evdev"]
 ```
 
 ---
 
-## Safety, Privacy & Human Takeover
+<a id="safety"></a>
+## Safety & Human Takeover
 
-Configured via `~/.config/omarchy-automation/rules.toml`:
+> [!IMPORTANT]
+> Human input always wins. Double-tapping `Esc` (`≤ 400 ms`), pressing `SUPER + SHIFT + ESCAPE`, or touching your mouse/keyboard immediately aborts actuation.
 
-- **Instant Kill-Switch:** Double-tap `Esc` (`<= 400 ms`) or press `SUPER + SHIFT + ESCAPE` (monitored via `evdev`) to abort immediately (`aborted_by_user`). Physical pointer/keyboard input, HUD **Stop**, or `omarchy-automation daemon steer --text "..."` interrupts cleanly (`interrupted_by_user` + `steering_note`).
-- **Destructive Action Gates:** Patterns (`delete`, `remove`, `send`, `submit`, `publish`, `purchase`, `sudo`, `rm -rf`) draw a Wayscriber target reticle and block on an `omarchy-hud` Allow/Cancel prompt.
-- **Privacy Zones & Guards:** `deny_apps` (`1password`, `bitwarden`, `keepassxc`, `pinentry`, polkit agents) and `deny_titles` block both capture and input; TOCTOU `focus_drift` checks abort on unexpected focus changes; 3 consecutive zero-change actions trip `no_change_3x` `circuit_breaker`.
-- **Audit Log & Zero-Takeover:** Actions log (with credentials scrubbed) to `~/.local/state/omarchy-automation/audit.jsonl`. Pass `--restore-focus` on `act` to return focus to your prior window.
+- **Confirm gates:** Risky actions (`delete`, `send`, `submit`, `publish`, `sudo`, `rm -rf`) draw a Wayscriber target reticle and wait for an `omarchy-hud` Allow/Cancel prompt.
+- **Privacy zones:** `deny_apps` (`1password`, `bitwarden`, `keepassxc`, `pinentry`) and `deny_titles` block both capture and input.
+- **Runtime guards:** TOCTOU `focus_drift` checks, `no_change_3x` circuit breaker, credential-scrubbed `~/.local/state/omarchy-automation/audit.jsonl`, and `--restore-focus` on `act`.
 
----
+<details>
+<summary><b>⚙️ Companion Integrations & Config (<code>~/.config/omarchy-automation/rules.toml</code>)</b></summary>
 
-## Benchmarks & Use Cases
+- **Wayscriber live drawing:** `annotate run --stdin` draws SVG paths, Beziers, arcs, polygons, and labels in transparent click-through mode with partial-stroke undo on abort; `annotate paste --image` restores the clipboard afterward.
+- **`omarchy-hud`:** Non-blocking status pills, Allow/Cancel prompts, and `SUPER + H` steering drawer.
+- **Local Phonon TTS (`tts-say`):** Socket-activated `ptts-proxy.socket` (`127.0.0.1:8880`, Vulkan on Iris Xe) auto-unloads after 15 min idle.
+- **Agent hooks:** `setup.sh` installs `SessionStart` hooks for Claude Code, Codex, and OpenCode, keeping [SKILL.md](./SKILL.md) synced.
 
-> **Observed local smoke run** on `13th Gen Intel Core i5-13500H` + `Iris Xe` (`16 GB` RAM, Arch Linux, `AUTO:GPU,CPU`, **on battery / `powersave` governor** — AC baseline promotion pending):
-
-| Metric | Observed (Battery / `powersave`) | Notes |
-| --- | ---: | --- |
-| Cached OpenVINO + RapidOCR load (`compile_cached_ms`) | `558.0 ms` | Persistent `~/.cache/omarchy-automation/ov_cache` |
-| Full-frame perception `p50` (`full_frame_ms.p50`) | `974.0 ms` | `1920x1080` synthetic UI (`5` measured runs, `3` warmup) |
-| Localized dirty-crop `p50` (`dirty_crop_ms.p50`) | `645.6 ms` | `~1–3%` updated region via `4x` `dirty_crops` |
-| Peak daemon/runner RSS (`peak_rss_mb`) | `893.7 MB` | Within `< 1.2 GB` target |
-| Synthetic grounding accuracy (`click_in_box` / `iou_50` / `ocr_cer`) | `1.000` / `1.000` / `0.000` | Tier 2 synthetic UI suite |
-
-- **Benchmark Suite & Regression CLI:** See [benchmarks/README.md](./benchmarks/README.md) and [docs/benchmarks.md](./docs/benchmarks.md) (`micro/`, `perception/`, `e2e/`, and `compare.py --ab`).
-- **24 Skydive-Class Real-World Scenarios:** Tracked in [usecases.md](./usecases.md) across coding, spreadsheets/office, browser research, media/diagrams, Hyprland sysadmin, and multi-app workflows.
+</details>
 
 ---
 
-## Companion Integrations
+<a id="benchmarks"></a>
+## Benchmarks
 
-- **Wayscriber Live Drawing:** `omarchy-automation annotate run --stdin` draws SVG paths, Beziers, arcs, polygons, and labels in transparent click-through mode with minimum-jerk trajectories and automatic partial-stroke undo on abort; `annotate paste --image` restores the Wayland clipboard afterward.
-- **Desktop HUD (`omarchy-hud`):** Non-blocking status pills, Allow/Cancel confirmations, and `SUPER + H` steering drawer.
-- **Local Phonon TTS (`tts-say`):** Socket-activated `ptts-proxy.socket` (`127.0.0.1:8880`, Vulkan on Iris Xe) auto-unloads after 15 minutes idle to keep `16 GB` RAM free when silent.
-- **Agent Hooks:** `setup.sh` installs `SessionStart` hooks for Claude Code, Codex, and OpenCode, and keeps `SKILL.md` synced via `omarchy-automation setup --check`.
+Local smoke run on `i5-13500H` + Intel `Iris Xe` (`16 GB` RAM, Arch Linux, **battery / `powersave`**):
+
+| Metric | Observed | Notes |
+| :--- | ---: | :--- |
+| Cached OpenVINO + RapidOCR load | `558.0 ms` | `~/.cache/omarchy-automation/ov_cache` |
+| Full-frame perception `p50` | `974.0 ms` | `1920×1080` synthetic UI |
+| Dirty-crop `p50` | `645.6 ms` | `~1–3%` changed area |
+| Peak RSS | `893.7 MB` | Within `< 1.2 GB` target |
+| Grounding (`click_in_box` / `iou_50` / `ocr_cer`) | `1.000` / `1.000` / `0.000` | Synthetic UI suite |
 
 ---
 
-## Design Docs & Contributing
+## Built With
 
-- Architecture and design specs live in [docs/designs/](./docs/designs/) (`omarchy-automation-desktop-control.md`, `skydive-interactive-hud-and-crops.md`, `omarchy-hud-and-steering.md`, `wayscriber-human-drawing.md`, `benchmark-suite-and-storage.md`).
-- **High-value contributions:** Sway/Niri compositor geometry adapter, real-app screenshot entries for `benchmarks/fixtures/grounding_v1.jsonl`, and running/recording scenarios in [usecases.md](./usecases.md).
+<p>
+  <img src="https://skillicons.dev/icons?i=linux,python,bash,git,sqlite" alt="Built with Linux, Python, Bash, Git, SQLite" />
+</p>
+
+## Design Docs
+
+- [Desktop Control Architecture](./docs/designs/omarchy-automation-desktop-control.md)
+- [Interactive HUD & Dirty Crops](./docs/designs/skydive-interactive-hud-and-crops.md)
+- [HUD & Live Steering](./docs/designs/omarchy-hud-and-steering.md)
+- [Wayscriber Human Drawing](./docs/designs/wayscriber-human-drawing.md)
+- [Agent Skill Reference](./SKILL.md) · [Repository Guide](./AGENTS.md)
