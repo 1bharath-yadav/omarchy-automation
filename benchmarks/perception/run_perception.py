@@ -29,6 +29,7 @@ from common import (
 from fixtures.synthetic import (
     GroundingCase,
     generate_dirty_pair,
+    generate_scroll_pair,
     generate_synthetic_frames,
     load_local_cache_pack,
 )
@@ -122,6 +123,8 @@ def _aggregate_accuracy(cases: list[GroundingCase], engine: PerceptionEngine) ->
 def run_perception(
     *,
     device: str = "AUTO:GPU,CPU",
+    ocr_backend: str = "openvino",
+    ocr_threads: int = 4,
     runs: int = 30,
     warmup: int = 3,
     measure_cold_compile: bool = False,
@@ -129,6 +132,8 @@ def run_perception(
     cache_dir: Path | None = None,
 ) -> dict[str, Any]:
     os.environ["OMARCHY_AUTOMATION_OV_DEVICE"] = device
+    os.environ["OMARCHY_AUTOMATION_OCR_BACKEND"] = ocr_backend
+    os.environ["OMARCHY_AUTOMATION_OCR_THREADS"] = str(max(1, int(ocr_threads)))
     model_dir = default_models_dir()
     ov_cache = default_cache_dir()
     ov_cache_warm = ov_cache.is_dir() and any(ov_cache.iterdir())
@@ -162,6 +167,9 @@ def run_perception(
         primary = syn_cases[0]
         base_rgb = np.ascontiguousarray(np.asarray(primary.image))
         dirty_rgb = np.ascontiguousarray(np.asarray(generate_dirty_pair(primary.image)))
+        scroll_before, scroll_after = generate_scroll_pair(primary.image, dy=-42)
+        scroll_prev_rgb = np.ascontiguousarray(np.asarray(scroll_before))
+        scroll_curr_rgb = np.ascontiguousarray(np.asarray(scroll_after))
 
         for i in range(max(1, warmup)):
             engine.parse(base_rgb, window_key=f"warmup_{i}")
@@ -180,6 +188,14 @@ def run_perception(
             engine.parse(dirty_rgb, window_key=key)
             dirty_samples_ms.append((time.perf_counter_ns() - t0) / 1_000_000.0)
 
+        scroll_samples_ms: list[float] = []
+        for i in range(max(1, runs)):
+            key = f"scroll_{i}"
+            engine.parse(scroll_prev_rgb, window_key=key)
+            t0 = time.perf_counter_ns()
+            engine.parse(scroll_curr_rgb, window_key=key)
+            scroll_samples_ms.append((time.perf_counter_ns() - t0) / 1_000_000.0)
+
         syn_acc = _aggregate_accuracy(syn_cases, engine)
         real_acc = _aggregate_accuracy(real_cases, engine)
         accuracy = dict(real_acc if real_acc else syn_acc)
@@ -187,6 +203,7 @@ def run_perception(
             accuracy["synthetic"] = syn_acc
             accuracy["real_cache"] = real_acc
     finally:
+        engine.unload()
         shutil.rmtree(tmp_db_dir, ignore_errors=True)
 
     return build_run_payload(
@@ -197,6 +214,8 @@ def run_perception(
             "synthetic_cases": len(syn_cases),
             "real_cache_cases": len(real_cases),
             "openvino_device": device,
+            "ocr_backend": ocr_backend,
+            "ocr_threads": max(1, int(ocr_threads)),
             "ov_cache_warm": ov_cache_warm,
             "detector_model": "icon_detect_v3/model.xml",
             "detector_sha256": detector_sha,
@@ -209,6 +228,7 @@ def run_perception(
             "compile_cached_ms": compile_cached_ms,
             "full_frame_ms": summarize_samples(full_samples_ms),
             "dirty_crop_ms": summarize_samples(dirty_samples_ms),
+            "scroll_shift_ms": summarize_samples(scroll_samples_ms),
             "peak_rss_mb": peak_rss_mb(),
             "accuracy": accuracy,
         },
@@ -218,6 +238,8 @@ def run_perception(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run Tier 2 offline OpenVINO + RapidOCR benchmarks.")
     parser.add_argument("--device", default="AUTO:GPU,CPU", choices=["AUTO:GPU,CPU", "GPU", "CPU"])
+    parser.add_argument("--ocr-backend", default="openvino", choices=["openvino", "ort"])
+    parser.add_argument("--ocr-threads", type=int, default=4)
     parser.add_argument("--runs", type=int, default=30)
     parser.add_argument("--warmup", type=int, default=3)
     parser.add_argument("--measure-cold-compile", action="store_true")
@@ -228,6 +250,8 @@ def main(argv: list[str] | None = None) -> int:
 
     payload = run_perception(
         device=args.device,
+        ocr_backend=args.ocr_backend,
+        ocr_threads=args.ocr_threads,
         runs=args.runs,
         warmup=args.warmup,
         measure_cold_compile=args.measure_cold_compile,
@@ -240,7 +264,8 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"wrote {out_path} | compile_cached={m['compile_cached_ms']}ms "
         f"| full_p50={m['full_frame_ms']['p50']}ms | dirty_p50={m['dirty_crop_ms']['p50']}ms "
-        f"| rss={m['peak_rss_mb']}MB | click_in_box={m['accuracy']['click_in_box']}"
+        f"| scroll_p50={m['scroll_shift_ms']['p50']}ms | rss={m['peak_rss_mb']}MB "
+        f"| click_in_box={m['accuracy']['click_in_box']}"
     )
     return 0
 

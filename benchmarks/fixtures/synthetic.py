@@ -108,6 +108,42 @@ def generate_dirty_pair(base_img: Image.Image) -> Image.Image:
     return updated
 
 
+def generate_scroll_pair(
+    base_img: Image.Image,
+    *,
+    dy: int = -42,
+    chrome_px: int = 68,
+) -> tuple[Image.Image, Image.Image]:
+    """Return (before, after) pair with repeating interior text scrolled vertically by dy."""
+    import numpy as np
+
+    _w, h = base_img.size
+    before = base_img.copy()
+    draw = ImageDraw.Draw(before)
+    font = _load_font(20)
+    for row in range(18):
+        y = chrome_px + 24 + row * 40
+        if y + 28 < h - 40:
+            draw.text(
+                (250, y),
+                f"Row {row:02d} status: ready token=abc{row:02d}  path=/home/user/projects/omarchy-automation/file_{row:02d}.py",
+                fill=(224, 230, 238),
+                font=font,
+            )
+
+    prev_arr = np.asarray(before)
+    curr_arr = prev_arr.copy()
+    if dy < 0:
+        curr_arr[chrome_px : h + dy, :] = prev_arr[chrome_px - dy : h, :]
+        curr_arr[h + dy : h, :] = (28, 32, 38)
+    else:
+        curr_arr[chrome_px + dy : h, :] = prev_arr[chrome_px : h - dy, :]
+        curr_arr[chrome_px : chrome_px + dy, :] = (28, 32, 38)
+    after = Image.fromarray(curr_arr, mode="RGB")
+    ImageDraw.Draw(after).text((250, h - 34 if dy < 0 else chrome_px + 8), "New scrolled line", fill=(240, 245, 250), font=font)
+    return before, after
+
+
 def load_local_cache_pack(manifest_path: Path, cache_dir: Path) -> list[GroundingCase]:
     """Load locally cached real screenshots verified against committed manifest.jsonl SHA256s."""
     if not manifest_path.is_file() or not cache_dir.is_dir():

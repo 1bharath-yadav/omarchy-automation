@@ -40,7 +40,7 @@ def _extract_metrics(payload: dict[str, Any]) -> tuple[dict[str, float], dict[st
             if isinstance(stats, dict) and "p50" in stats:
                 lat[f"{name}.p50_ms"] = float(stats["p50"])
     elif tier == "perception":
-        for key in ("full_frame_ms", "dirty_crop_ms"):
+        for key in ("full_frame_ms", "dirty_crop_ms", "scroll_shift_ms"):
             block = metrics.get(key) or {}
             if "p50" in block:
                 lat[f"{key}.p50"] = float(block["p50"])

@@ -23,10 +23,19 @@ from common import (
     summarize_samples,
     write_json,
 )
-from fixtures.synthetic import generate_dirty_pair, generate_synthetic_frames
+from fixtures.synthetic import (
+    generate_dirty_pair,
+    generate_scroll_pair,
+    generate_synthetic_frames,
+)
 
 ensure_scripts_on_path()
-from dirty_crops import extract_padded_dirty_crops, merge_crop_detections
+from dirty_crops import (
+    detect_vertical_scroll,
+    extract_padded_dirty_crops,
+    merge_crop_detections,
+    verify_scroll_elements,
+)
 from grounding_layout import (
     enrich_neighbors,
     merge_ocr_and_icons,
@@ -55,11 +64,16 @@ def _build_cases() -> dict[str, Callable[[], object]]:
     ordered = sort_reading_order(list(merged), *base_img.size)
     crop_box = (200, 200, 580, 380)
     crop_results = [(crop_box, [((40, 40, 180, 88), "Updated Status", 0.95)], [((10, 10, 36, 36), 0.88)])]
+    scroll_before, scroll_after = generate_scroll_pair(base_img, dy=-42)
+    scroll_prev_rgb = np.ascontiguousarray(np.asarray(scroll_before))
+    scroll_curr_rgb = np.ascontiguousarray(np.asarray(scroll_after))
 
     return {
         "tile_hashes_1080p": lambda: tile_hashes(base_rgb),
         "dirty_tiles": lambda: dirty_tiles(hashes_a, hashes_b),
         "extract_padded_dirty_crops": lambda: extract_padded_dirty_crops(base_rgb, dirty_rgb),
+        "detect_vertical_scroll": lambda: detect_vertical_scroll(scroll_prev_rgb, scroll_curr_rgb),
+        "verify_scroll_elements": lambda: verify_scroll_elements(scroll_prev_rgb, scroll_curr_rgb, ordered, -42),
         "merge_crop_detections": lambda: merge_crop_detections(ordered, crop_results, base_img.size),
         "compute_dhash": lambda: compute_dhash(base_img, icon_boxes[0][0]),
         "merge_ocr_and_icons": lambda: merge_ocr_and_icons(ocr_items, icon_boxes),
