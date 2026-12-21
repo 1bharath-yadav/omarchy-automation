@@ -137,3 +137,53 @@ def test_rapid_ocr_clamps_thin_strip_det_upscale():
     assert seen_limits == [32]
     assert backend._ocr.text_det.limit_side_len == 736
     assert backend._ocr.text_det.preprocess_op is not None
+
+
+def test_multi_crop_runs_detector_once_and_scroll_skips_detector(tmp_path: Path):
+    det_calls = 0
+
+    class CountingOcr:
+        def detect(self, image: Image.Image):
+            return [((10, 10, 60, 30), "Txt", 0.99)]
+
+    class CountingDet:
+        def detect(self, image: Image.Image):
+            nonlocal det_calls
+            det_calls += 1
+            return [((200, 200, 232, 232), 0.9)]
+
+    cache = IconCache(tmp_path / "icons.db")
+    eng = PerceptionEngine(ocr=CountingOcr(), detector=CountingDet(), icon_cache=cache)
+
+    base = Image.new("RGB", (1280, 720), (24, 24, 28))
+    eng.parse(base, window_key="mc")
+    assert det_calls == 1
+
+    # Two disjoint small dirty regions -> OCR runs per crop, detector runs ONLY 1x full-frame.
+    dirty = base.copy()
+    d = ImageDraw.Draw(dirty)
+    d.rectangle((40, 40, 120, 70), fill=(220, 220, 220))
+    d.rectangle((900, 500, 980, 530), fill=(220, 220, 220))
+    res = eng.parse(dirty, window_key="mc")
+    assert res.crop_count == 2
+    assert det_calls == 2  # +1 total, NOT +2
+
+    # Verified vertical scroll -> detector is skipped completely (+0 calls).
+    font = _load_font(18)
+    s_prev = Image.new("RGB", (1280, 720), (24, 24, 28))
+    sd = ImageDraw.Draw(s_prev)
+    for row in range(22):
+        y = 60 + row * 28
+        sd.text((40, y), f"Row {row:02d} status ready path=/home/user/projects/omarchy-automation/file_{row:02d}.py extra_col_{row:02d} end", fill=(230, 230, 235), font=font)
+    s_arr = np.asarray(s_prev)
+    s_curr = s_arr.copy()
+    dy = -34
+    s_curr[50 : 720 + dy, :] = s_arr[50 - dy : 720, :]
+    s_curr[720 + dy : 720, :] = (24, 24, 28)
+
+    eng.parse(s_prev, window_key="sc")
+    before_scroll = det_calls
+    s_res = eng.parse(Image.fromarray(s_curr, mode="RGB"), window_key="sc")
+    assert s_res.crop_count >= 1
+    assert det_calls == before_scroll
+    cache.close()

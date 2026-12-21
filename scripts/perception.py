@@ -305,12 +305,14 @@ class PerceptionEngine:
         ocr: OcrBackend | None = None,
         detector: IconDetectorBackend | None = None,
         icon_cache: IconCache | None = None,
-        max_windows: int = 4,
+        max_windows: int | None = None,
     ) -> None:
         self._ocr = ocr
         self._detector = detector
         self._icon_cache = icon_cache or IconCache()
-        self._max_windows = max(1, max_windows)
+        env_max = os.environ.get("OMARCHY_AUTOMATION_MAX_WINDOWS")
+        resolved_max = max_windows if max_windows is not None else (int(env_max) if env_max else 32)
+        self._max_windows = max(1, resolved_max)
         self._lock = threading.RLock()
         self._prev_hashes: dict[str, list[str]] = {}
         self._prev_elements: dict[str, list[DetectedElement]] = {}
@@ -422,13 +424,28 @@ class PerceptionEngine:
                         if verified is not None:
                             scroll_base_els, crops = verified
                 if crops:
-                    crop_results = []
-                    for crop_box in crops:
-                        sub_img = pil_img.crop(crop_box)
-                        ocr_items, icon_boxes = self._run_parallel(sub_img)
-                        crop_results.append((crop_box, ocr_items, icon_boxes))
+                    is_scroll = scroll_base_els is not None
+                    ocr = self._get_ocr()
+                    if is_scroll:
+                        # Skip icon detector on verified text scrolls (eliminates N x YOLOv9-E penalty).
+                        crop_results = [(cb, ocr.detect(pil_img.crop(cb)), []) for cb in crops]
+                        full_icons: list[tuple[tuple[int, int, int, int], float]] | None = None
+                    else:
+                        # Run OCR per dirty crop alongside at most 1x full-frame icon pass.
+                        detector = self._get_detector()
+                        ex = self._get_executor()
+                        f_icons = ex.submit(detector.detect, pil_img)
+                        crop_results = [(cb, ocr.detect(pil_img.crop(cb)), []) for cb in crops]
+                        full_icons = f_icons.result()
                     base_els = scroll_base_els if scroll_base_els is not None else (cached_els or [])
                     elements = merge_crop_detections(base_els, crop_results, pil_img.size)
+                    if full_icons is not None:
+                        ocr_els = [el for el in elements if el.kind == "clickable_text"]
+                        icon_els = merge_ocr_and_icons([], full_icons)
+                        elements = merge_ocr_and_icons(
+                            [(el.box, el.label, el.confidence) for el in ocr_els],
+                            [(el.box, el.confidence) for el in icon_els],
+                        )
                     for el in elements:
                         if el.kind == "icon" and not el.dhash:
                             el.dhash = compute_dhash(pil_img, el.box)

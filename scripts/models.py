@@ -22,8 +22,15 @@ class ModelError(RuntimeError):
 
 
 def default_models_dir() -> Path:
+    override = os.environ.get("OMARCHY_AUTOMATION_DETECTOR_DIR")
+    if override:
+        return Path(override).expanduser()
     data_home = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
-    return data_home / "omarchy-automation" / "models" / "icon_detect_v3"
+    models_root = data_home / "omarchy-automation" / "models"
+    v2_dir = models_root / "omniparser_v2_icon"
+    if (v2_dir / "manifest.json").is_file():
+        return v2_dir
+    return models_root / "icon_detect_v3"
 
 
 def default_cache_dir() -> Path:

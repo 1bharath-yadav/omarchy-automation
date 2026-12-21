@@ -50,9 +50,78 @@ Tier 1 microbenchmark highlights (`micro_cpu_v1`, 30 iterations): `tile_hashes_1
 
 *(Note: Tier 3 `benchmarks/e2e/run_e2e.py` currently hits `.venv/bin/omarchy-automation` ahead of `~/.local/bin/omarchy-automation` under `uv run`, which fails with `ModuleNotFoundError: No module named 'cli'`; pre-existing packaging issue, not modified here.)*
 
+## Detail: Multi-Crop Decoupling & Real-World Icon Detector Shootout
+
+1. **Decoupled detector scheduling (`scripts/perception.py`, `max_windows=32`):**
+   - Synthetic `1920×1080` (`perception-v2.json`): `full_p50 = 281.5 ms`, `dirty_p50 = 284.6 ms`, **`scroll_p50 = 100.0 ms`** (down from `429.4 ms`, **4.3× faster**), `peak_rss_mb = 1,635.3 MB`, `click_in_box = 1.0`.
+   - Real-world Hyprland captures (`yazi-sp` `1498×842`, `foot` `1920×1050`):
+     - `yazi` full: **`572.3 ms`** (`83` els: `59` text, `24` icons)
+     - `foot` full: **`967.6 ms`** (`62` els: `36` text, `26` icons)
+     - `yazi` `2-crop` dirty (`9/144` tiles, `1×` full-frame YOLO): **`379.0 ms`**
+     - `foot` scroll (`-42 px`, `144/144` tiles, `0×` YOLO): **`150.2 ms`** (down from `3,212.0 ms` pre-clamp)
+2. **`laywens/uitag-yolo11s-ui-detect-v1`:**
+   - License verified from README YAML as **`mit`** (not AGPL-3.0).
+   - **Blocked:** gated repo — `hf download` as `Bharath4444` returned **HTTP 403** (`not in the authorized list`).
+3. **`microsoft/OmniParser-v2.0` (`icon_detect/model.pt` → `YOLO11m`, `38.8 MB` OpenVINO FP16 IR, `[1, 5, 8400]`):**
+
+| Detector (`640×640` letterbox, real frames) | Size | Device | Cached Compile | `yazi` | `foot` | `IoU@0.5` vs `v9e` |
+| --- | ---: | :--- | ---: | ---: | ---: | :--- |
+| **`icon_detect_v3` (`YOLOv9-E`)** | `111 MB` | `GPU` | `201.2 ms` | `184.5 ms` (`74` boxes) | `185.4 ms` (`30` boxes) | ref |
+| `OmniParser-v2` (`YOLO11m`) | `38.8 MB` | `GPU` | **`144.6 ms`** | **`51.6 ms`** (`64` boxes) | **`52.8 ms`** (`42` boxes) | `yazi=45/74`, `foot=14/30` |
+| `OmniParser-v2` (`YOLO11m`) | `38.8 MB` | `CPU t=4` | `359.9 ms` | `266.9 ms` (`64` boxes) | `265.3 ms` (`43` boxes) | `yazi=45/74`, `foot=14/30` |
+
+   - **Visual check on real `yazi-sp`:** `YOLOv9-E` gives tighter icon-only boxes and catches bottom status chips (`NOR`, `24B`, `.agent-browser`), with one bogus box spanning the empty left pane. `OmniParser-v2` (`YOLO11m`) is **3.57× faster** and drops the left-pane false box, but misses `.cache`/`.claude` rows and the bottom-left status chips and stretches several row boxes horizontally.
+
+## Detail: Real-World 3-Screenshot Suite (`reddit_dark`, `x_dark`, `gcal_light`)
+
+Full-resolution captures (`1918×1078` dark Chrome Reddit, `1918×1078` dark Chrome X, `1917×1078` light Google Calendar).
+
+### Pure OCR (`ch_PP-OCRv4` `det` + `rec`)
+
+| Config | `reddit_dark` (`101` txt) | `x_dark` (`107` txt) | `gcal_light` (`115` txt) |
+| --- | ---: | ---: | ---: |
+| `ORT t=0, b=6` | `3,531 ms` (`d=558/r=2,943`) | `3,531 ms` (`d=585/r=2,910`) | `3,028 ms` (`d=537/r=2,469`) |
+| `ORT t=4, b=6` | `2,682 ms` (`d=469/r=2,186`) | `2,662 ms` (`d=505/r=2,127`) | `2,079 ms` (`d=472/r=1,585`) |
+| **`OV_CPU t=4` (adaptive)** | **`1,192 ms`** (`d=255/r=936`) | **`1,206 ms`** (`d=231/r=975`) | **`1,027 ms`** (`d=223/r=804`) |
+
+### Icon Detector (`OV GPU.0`, `LATENCY`)
+
+| Detector | Size | Cached Compile | `reddit_dark` | `x_dark` | `gcal_light` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `icon_detect_v3` (`YOLOv9-E`) | `111 MB` | `173.2 ms` | `199.1 ms` (`55`) | `197.1 ms` (`66`) | `195.8 ms` (`33`) |
+| **`OmniParser-v2` (`YOLO11m`)** | **`38.8 MB`** | **`105.4 ms`** | **`66.0 ms`** (`99`) | **`65.4 ms`** (`107`) | **`67.1 ms`** (`109`) |
+
+`IoU@0.5` overlap (`YOLO11m` vs `v9e`): `reddit_dark=30/55`, `x_dark=48/66`, `gcal_light=13/33`.
+
+### End-to-End Full-Frame Wall-Clock (`OCR + Icon Detect + Merge/Sort`)
+
+| Pipeline | `reddit_dark` | `x_dark` | `gcal_light` |
+| --- | ---: | ---: | ---: |
+| Baseline `ORT t=0` + `v9e` (seq) | `3,706 ms` (`149e/48i`) | `3,653 ms` (`161e/54i`) | `3,161 ms` (`143e/28i`) |
+| `ORT t=4` + `v9e` (seq) | `2,869 ms` (`149e/48i`) | `3,174 ms` (`161e/54i`) | `2,263 ms` (`143e/28i`) |
+| Current `OV_t4 \|\| v9e` | `1,182 ms` (`149e/48i`) | `1,234 ms` (`161e/54i`) | `1,022 ms` (`143e/28i`) |
+| **`OV_t4 \|\| YOLO11m` (`38.8 MB`)** | **`1,168 ms`** (`196e/95i`) | **`1,207 ms`** (`213e/106i`) | **`1,018 ms`** (`223e/108i`) |
+
+**Visual & architectural findings:**
+- **`OV_t4` OCR (`1.03–1.21 s`) is now 100% of the critical path** on dense `1080p` web apps, so replacing `v9e` (`197 ms`) with `YOLO11m` (`66 ms`) saves only `~4–27 ms` end-to-end when run in parallel — **but `YOLO11m` wins decisively on real-world icon/button recall and size (`2.9×` smaller, `3.0×` faster GPU, `1.6×` faster cached compile).**
+- On `gcal_light`, `YOLOv9-E` missed `≡`, `<`/`>`, `Search`, `?`, `⚙`, `Week ▾`, the `Bharath Yadav` checkbox, Waybar tray icons, and all calendar event blocks; `YOLO11m` caught all of them (with minor wallpaper-dot boxes on the left margin and 1 empty 3 AM grid box).
+- On `x_dark`, `YOLOv9-E` missed `Profile`, `More`, Chrome extension icons, Waybar tray icons, tab/infobar `×` buttons, and post action icons; `YOLO11m` caught all of them (with 1 large box wrapping a text post body).
+
+## Detail: NNCF INT8 `ch_PP-OCRv4_rec` (Rejected)
+
+Quantized `ch_PP-OCRv4_rec_infer.onnx` (`10.86 MB`) with `nncf.quantize(..., preset=MIXED, subset_size=250, fast_bias_correction=True)` calibrated on real crops from all 5 screenshots (`3.16 MB` output):
+
+| Frame | FP32 (`OV_CPU t=4`) | INT8 (`OV_CPU t=4`) | Speedup | Exact Match | CER vs FP32 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `reddit_dark` (`109` crops) | `942.6 ms` | `758.9 ms` | `1.24×` | `65/109` (`59.6%`) | `5.66%` |
+| `x_dark` (`119` crops) | `970.6 ms` | `792.5 ms` | `1.22×` | `69/119` (`58.0%`) | `7.23%` |
+| `gcal_light` (`118` crops) | `798.1 ms` | `617.7 ms` | `1.29×` | `84/118` (`71.2%`) | `6.54%` |
+
+- **Rejected:** `1.22×–1.29×` speedup (`-180 ms`) is not worth `5.7–7.2%` CER (`Google → Gogle`, `0 → θ`, `98% → 98% +`). Keeping FP32 `ch_PP-OCRv4_rec` as default.
+
 ## Open Follow-Ups (Not Yet Tested)
 
-1. **Avoid duplicate `YOLOv9-E` passes across multiple dirty/scroll crops:** `YOLOv9-E` has a fixed `~215 ms` `640×640` cost per crop, so 2 crops cost `~430 ms` in YOLO alone (longer than a `~280 ms` full frame on sparse UIs). Skip YOLO on text-only scroll strips or merge into one pass.
-2. **Lighter icon detector (`YOLOv8n` / `YOLO11n` INT8 on OV GPU):** target `215 ms → 30–50 ms` warm once OCR drops below `~300 ms`.
-3. **NNCF INT8 quantization** of `ch_PP-OCRv4` (`det` + `rec`) calibrated on real desktop/terminal crops (Raptor Lake AVX-VNNI).
+1. **Request HF access for `laywens/uitag-yolo11s-ui-detect-v1` (MIT)** and re-run the real-world shootout (`yazi`, `foot`, and focused Chrome).
+2. **NNCF INT8 quantization** of `ch_PP-OCRv4` (`det` + `rec`) calibrated on real desktop/terminal crops (Raptor Lake AVX-VNNI).
+3. **Populate `~/.cache/omarchy-automation/bench-data/` + `grounding_v1.jsonl`** with labeled real-world screenshots (currently synthetic-only).
 4. **Tier 2 semantic fallback** (lazy-loaded `Holo2-4B` Vulkan or `LFM3-VL-2B` OpenVINO) strictly for unlabeled/ambiguous targets.
