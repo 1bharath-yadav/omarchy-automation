@@ -37,6 +37,7 @@ from safety import (
     resolve_app_rule,
 )
 from steering import AuditLogger, SteeringInbox
+from voice_bridge import notify_voice_interrupt
 from wayscriber_keymap import clear_confirm_reticle, draw_confirm_reticle, execute_annotate_rpc
 
 _LIBC: ctypes.CDLL | None = None
@@ -101,7 +102,7 @@ class AutomationService:
         self.compositor = compositor or HyprlandCompositor()
         self.perception = perception or PerceptionEngine()
         self.policy = policy or load_policy()
-        self.watcher = watcher or AbortWatcher(cursor_fn=self.compositor.cursor_pos)
+        self.watcher = watcher or AbortWatcher(cursor_fn=self.compositor.cursor_pos, on_abort=notify_voice_interrupt)
         has_layer_fn = getattr(self.compositor, "has_layer", None)
         self.executor = executor or InputExecutor(
             on_cursor_move=self.watcher.set_expected_cursor,

@@ -263,12 +263,14 @@ class AbortWatcher:
         esc_window_sec: float = 0.40,
         cursor_delta_px: int = 12,
         poll_interval_sec: float = 0.05,
+        on_abort: Callable[[], None] | None = None,
     ) -> None:
         self.abort_event = threading.Event()
         self.interrupt_event = threading.Event()
         self._active_run = threading.Event()
         self._stop = threading.Event()
         self._cursor_fn = cursor_fn
+        self._on_abort = on_abort
         self._esc_window = esc_window_sec
         self._cursor_delta = cursor_delta_px
         self._poll_interval = poll_interval_sec
@@ -338,6 +340,8 @@ class AbortWatcher:
                 if self._last_esc_ts and (now - self._last_esc_ts) <= self._esc_window:
                     self._last_esc_ts = 0.0
                     self.abort_event.set()
+                    if self._on_abort is not None:
+                        self._on_abort()
                     return True
                 self._last_esc_ts = now
             return False

@@ -249,7 +249,7 @@ def install_systemd(home: Path | None = None) -> dict[str, str]:
             p_path.unlink(missing_ok=True)
 
     installed: list[str] = []
-    for name in ("oa-warm.slice", "oa-session.target", "oa-lease.service", "omarchy-automation.service", "ptts-server.service"):
+    for name in ("oa-warm.slice", "oa-session.target", "oa-lease.service", "oa-voice.service", "omarchy-automation.service", "ptts-server.service"):
         src = repo_root() / "systemd" / name
         if src.is_file():
             dest = unit_dir / name
