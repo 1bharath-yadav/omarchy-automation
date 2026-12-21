@@ -196,5 +196,5 @@ def save_crop(
     crop = image.crop((x1, y1, x1 + crop_w, y1 + crop_h))
     target = out_path or (default_crops_dir() / f"crop_{center[0]}_{center[1]}.png")
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    crop.save(target, format="PNG")
+    crop.save(target, format="PNG", compress_level=1)
     return target

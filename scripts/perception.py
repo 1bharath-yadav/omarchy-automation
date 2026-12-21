@@ -10,7 +10,11 @@ from typing import Any, Protocol
 
 import numpy as np
 import xxhash
-from dirty_crops import extract_padded_dirty_crops, merge_crop_detections
+from dirty_crops import (
+    extract_padded_dirty_crops,
+    merge_crop_detections,
+    snap_dirty_rects_to_cached_boxes,
+)
 from grounding_layout import (
     DetectedElement,
     cell_bounds,
@@ -209,16 +213,20 @@ class RapidOcrBackend:
     def __init__(self) -> None:
         from rapidocr_onnxruntime import RapidOCR
 
-        self._ocr = RapidOCR(use_cls=False)
+        self._ocr = RapidOCR(use_cls=False, max_side_len=2560, det_unclip_ratio=1.35)
 
     def detect(self, image: Image.Image) -> list[tuple[tuple[int, int, int, int], str, float]]:
-        result, _ = self._ocr(np.asarray(image.convert("RGB")))
+        rgb = image.convert("RGB")
+        scale = 1.5 if (rgb.width < 640 and rgb.height < 480 and rgb.width > 0 and rgb.height > 0) else 1.0
+        if scale != 1.0:
+            rgb = rgb.resize((round(rgb.width * scale), round(rgb.height * scale)), Image.Resampling.BICUBIC)
+        result, _ = self._ocr(np.asarray(rgb))
         if not result:
             return []
         items: list[tuple[tuple[int, int, int, int], str, float]] = []
         for quad, text, conf in result:
-            xs = [int(pt[0]) for pt in quad]
-            ys = [int(pt[1]) for pt in quad]
+            xs = [round(pt[0] / scale) for pt in quad]
+            ys = [round(pt[1] / scale) for pt in quad]
             items.append(((min(xs), min(ys), max(xs), max(ys)), str(text), float(conf)))
         return items
 
@@ -238,10 +246,11 @@ class OpenVinoIconDetector:
         device = os.environ.get("OMARCHY_AUTOMATION_OV_DEVICE", "AUTO:GPU,CPU")
         self._compiled = core.compile_model(str(target_dir / "model.xml"), device)
         self._outputs = list(self._compiled.outputs)
+        self._infer_request = self._compiled.create_infer_request() if hasattr(self._compiled, "create_infer_request") else None
 
     def detect(self, image: Image.Image) -> list[tuple[tuple[int, int, int, int], float]]:
         inp, scale, pad = letterbox_image(image, 640)
-        res = self._compiled([inp])
+        res = self._infer_request.infer([inp]) if self._infer_request is not None else self._compiled([inp])
         tensors = [res[out] for out in self._outputs]
         if len(tensors) == 1:
             return decode_yolov9_output(tensors[0], scale=scale, pad=pad, img_size=image.size)
@@ -267,7 +276,7 @@ class PerceptionEngine:
         ocr: OcrBackend | None = None,
         detector: IconDetectorBackend | None = None,
         icon_cache: IconCache | None = None,
-        max_windows: int = 16,
+        max_windows: int = 4,
     ) -> None:
         self._ocr = ocr
         self._detector = detector
@@ -294,6 +303,9 @@ class PerceptionEngine:
         with self._lock:
             self._ocr = None
             self._detector = None
+            self._prev_hashes.clear()
+            self._prev_elements.clear()
+            self._prev_rgb.clear()
 
     def _detect_full_frame(self, pil_img: Image.Image, app_class: str) -> list[DetectedElement]:
         ocr_items = self._get_ocr().detect(pil_img)
@@ -355,6 +367,8 @@ class PerceptionEngine:
                     if prev_rgb is not None and cached_els is not None and 0 < len(dirty) <= max_dirty_tiles
                     else None
                 )
+                if crops and cached_els is not None:
+                    crops = snap_dirty_rects_to_cached_boxes(crops, cached_els, *pil_img.size)
                 if crops:
                     crop_results = []
                     ocr = self._get_ocr()

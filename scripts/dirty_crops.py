@@ -92,6 +92,42 @@ def extract_padded_dirty_crops(
     return merged
 
 
+def snap_dirty_rects_to_cached_boxes(
+    crops: list[tuple[int, int, int, int]],
+    cached_elements: list[DetectedElement],
+    img_w: int,
+    img_h: int,
+    *,
+    pad_x: int = 12,
+    pad_y: int = 4,
+    max_area_ratio: float = 0.50,
+) -> list[tuple[int, int, int, int]] | None:
+    """Expand dirty crop boxes to enclose intersecting cached element boxes so edge words are not clipped."""
+    if not crops or not cached_elements or img_w <= 0 or img_h <= 0:
+        return crops
+    snapped: list[tuple[int, int, int, int]] = []
+    for x1, y1, x2, y2 in crops:
+        changed = True
+        while changed:
+            changed = False
+            for el in cached_elements:
+                bx1, by1, bx2, by2 = el.box
+                if bx1 < x2 and bx2 > x1 and by1 < y2 and by2 > y1:
+                    nx1 = max(0, min(x1, bx1 - pad_x))
+                    ny1 = max(0, min(y1, by1 - pad_y))
+                    nx2 = min(img_w, max(x2, bx2 + pad_x))
+                    ny2 = min(img_h, max(y2, by2 + pad_y))
+                    if (nx1, ny1, nx2, ny2) != (x1, y1, x2, y2):
+                        x1, y1, x2, y2 = nx1, ny1, nx2, ny2
+                        changed = True
+        snapped.append((x1, y1, x2, y2))
+    merged = merge_overlapping_boxes(snapped)
+    total_area = sum((b[2] - b[0]) * (b[3] - b[1]) for b in merged)
+    if total_area / float(img_w * img_h) > max_area_ratio:
+        return None
+    return merged
+
+
 def crop_core_zone(
     crop_box: tuple[int, int, int, int],
     img_w: int,

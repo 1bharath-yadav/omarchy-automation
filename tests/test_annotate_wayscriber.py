@@ -170,3 +170,39 @@ def test_paste_from_existing_visible_overlay_normalizes_before_toggle(tmp_path: 
     assert calls[:3] == [["wayscriber", "--light-draw-on"], ["wayscriber", "--light-draw-off"], ["wayscriber", "--light-toggle"]]
     assert ["wtype", "--", "Paste"] in calls
     assert calls[-1] == ["wayscriber", "--light-draw-off"]
+
+
+def test_style_and_text_ops_use_full_wayscriber_mode():
+    calls: list[list[str]] = []
+    ctrl, _ = _make_controller(calls, overlay_active=False)
+
+    res = ctrl.run_batch(
+        ops=[
+            {"op": "style", "color": "yellow"},
+            {"op": "text", "xy": [200, 200], "text": "RPC flow"},
+        ],
+    )
+    assert res["status"] == "ok"
+    assert calls[0] == ["wayscriber", "--daemon-toggle"]
+    assert ["wtype", "-k", "y"] in calls
+    assert ["wtype", "-k", "t"] in calls
+    assert ["wtype", "--", "RPC flow"] in calls
+
+
+def test_batch_validates_missing_coords_and_accepts_rect_and_at_aliases():
+    import pytest
+
+    calls: list[list[str]] = []
+    ctrl, _ = _make_controller(calls, overlay_active=False)
+
+    with pytest.raises(InputExecutionError, match="requires 'from'"):
+        ctrl.run_batch(ops=[{"op": "box"}])
+
+    res = ctrl.run_batch(
+        ops=[
+            {"op": "box", "rect": [100, 100, 200, 200]},
+            {"op": "text", "at": [150, 90], "text": "Hi"},
+        ],
+    )
+    assert res["status"] == "ok"
+    assert res["ops_executed"] == 2

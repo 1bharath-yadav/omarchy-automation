@@ -158,4 +158,5 @@ def build_observe_response(win: Any, frame_id: str, parsed: ParseResult, params:
         out["crop_path"] = parsed.crop_path
     if parsed.crop_count > 0:
         out["crop_count"] = parsed.crop_count
+        out["dirty_crops"] = parsed.crop_count
     return out

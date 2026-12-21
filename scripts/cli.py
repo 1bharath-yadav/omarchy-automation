@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import subprocess
 import sys
 from collections import Counter
@@ -105,6 +106,17 @@ def _parser() -> argparse.ArgumentParser:
     wins.add_argument("--no-daemon", action="store_true", help="query Hyprland directly without daemon")
     wins.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="emit JSON instead of TOON")
 
+    ws = sub.add_parser("workspace", help="switch Hyprland workspace without raw hyprctl", allow_abbrev=False)
+    ws.add_argument("target", help="workspace number (e.g. 9) or name")
+    ws.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="emit JSON instead of TOON")
+
+    win = sub.add_parser("window", help="focus, move, or close a Hyprland window", allow_abbrev=False)
+    win.add_argument("window_action", choices=["focus", "move", "close"], help="window action")
+    win.add_argument("--window", help="window address (default: active/focused)")
+    win.add_argument("--workspace", help="destination workspace for move")
+    win.add_argument("--follow", action="store_true", help="follow window when moving workspace")
+    win.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="emit JSON instead of TOON")
+
     register_observe_parser(sub, AxiParser)
     register_act_parser(sub, AxiParser, _add_act_target_flags)
     register_annotate_parser(sub, AxiParser, _add_act_target_flags)
@@ -135,12 +147,13 @@ def _parser() -> argparse.ArgumentParser:
     aud_sub = aud.add_subparsers(dest="audit_cmd", parser_class=AxiParser)
     aud_tail = aud_sub.add_parser("tail", help="show recent audit entries", allow_abbrev=False)
     aud_tail.add_argument("--app", help="filter by app class substring")
-    aud_tail.add_argument("--limit", type=int, default=20, help="max entries")
+    aud_tail.add_argument("-n", "--limit", "--last", dest="limit", type=int, default=20, help="max entries")
     aud_tail.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="emit JSON instead of TOON")
     aud_cmp = aud_sub.add_parser("compile", help="compile recent ok acts into an act run macro", allow_abbrev=False)
     aud_cmp.add_argument("--app", help="filter by app class substring")
     aud_cmp.add_argument("--window", help="pin target window address")
     aud_cmp.add_argument("--last", type=int, default=20, help="max steps to include")
+    aud_cmp.add_argument("--since-min", type=float, help="only include entries from the last N minutes")
     aud_cmp.add_argument("--out", help="write compiled macro JSON to file")
     aud_cmp.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="emit JSON instead of TOON")
 
@@ -185,14 +198,44 @@ def _home(as_json: bool) -> int:
         rpc_call("safety_status", timeout=0.6)
     except (DaemonUnavailableError, RpcCallError):
         daemon_state = "stopped"
+    from safety import load_policy
+
+    pol = load_policy()
+    home_dir = Path.home()
+    prefs_file = home_dir / ".agents" / "memories" / "preferences.md"
+    mem_recall = home_dir / ".agents" / "scripts" / "mem-recall"
+    companion = [
+        name
+        for name, probe in (
+            ("omarchy-hud", shutil.which("omarchy-hud") is not None),
+            ("tts-say", shutil.which("tts-say") is not None),
+            ("omaviz", (home_dir / ".agents" / "skills" / "omaviz").exists()),
+        )
+        if probe
+    ]
     emit_home(
         bin_path=Path(sys.argv[0]).resolve(),
         description=DESCRIPTION,
-        data={"commands": len(commands), "group_count": len(groups), "daemon": daemon_state, "common_groups": focus_groups},
+        data={
+            "commands": len(commands),
+            "group_count": len(groups),
+            "daemon": daemon_state,
+            "action_speed": pol.action_speed,
+            "rules_path": str(pol.rules_path),
+            "spotlight": "Alt+a | omarchy-shell shell toggle io.github.maajix.spotlight '{}'",
+            "memory": {
+                "prefs": str(prefs_file) if prefs_file.is_file() else "",
+                "recall": str(mem_recall) if mem_recall.is_file() else "",
+            },
+            "skill": str(Path(__file__).resolve().parents[1] / "SKILL.md"),
+            "companion": companion,
+            "common_groups": focus_groups,
+        },
         as_json=as_json,
         helps=[
-            "Run `omarchy-automation commands --group hyprland` or `omarchy hyprland focus app <app>` for fast window routing.",
-            "Run `omarchy-automation observe --ascii` to inspect UI targets without raw coordinates.",
+            "Prefs & Memory: run `mem-recall \"<topic>\"` or read `~/.agents/memories/preferences.md`; check `oa safety rules`.",
+            "Quick Launch & Routing: press `Alt+a` for Spotlight, run `omarchy-automation commands --group hyprland` or `omarchy` routes (NEVER raw `hyprctl`).",
+            "Observe: run `oa observe --ascii` to inspect UI targets without raw coordinates.",
         ],
     )
     return 0
@@ -265,7 +308,46 @@ def _windows(args: argparse.Namespace) -> int:
 
     rows = res.get("windows", [])[: args.limit]
     payload = {"count": len(rows), "total": res.get("total", len(rows)), "windows": [{f: w.get(f) for f in fields if f in w} for w in rows]}
-    emit_result(payload, root_name="windows", as_json=args.json, helps=["Run `omarchy-automation observe --window <address> --ascii` to inspect a window."])
+    emit_result(payload, root_name="windows", as_json=args.json, helps=["Run `oa observe --window <address> --ascii` to inspect a window."])
+    return 0
+
+
+def _workspace(args: argparse.Namespace) -> int:
+    from compositor import CompositorError, HyprlandCompositor
+
+    try:
+        HyprlandCompositor().switch_workspace(args.target)
+    except CompositorError as exc:
+        emit_error(str(exc), as_json=args.json)
+        return 1
+    emit_result({"workspace": args.target, "status": "ok"}, root_name="workspace", as_json=args.json)
+    return 0
+
+
+def _window(args: argparse.Namespace) -> int:
+    from compositor import CompositorError, HyprlandCompositor
+
+    comp = HyprlandCompositor()
+    try:
+        if args.window_action == "focus":
+            if not args.window:
+                emit_error("focus requires --window <address>", as_json=args.json, help_cmd="oa windows")
+                return 2
+            comp.focus_window(args.window)
+            payload: dict[str, Any] = {"action": "focus", "window": args.window, "status": "ok"}
+        elif args.window_action == "move":
+            if not args.workspace:
+                emit_error("move requires --workspace <target>", as_json=args.json, help_cmd="oa window --help")
+                return 2
+            comp.move_window_workspace(args.workspace, address=args.window, follow=args.follow)
+            payload = {"action": "move", "workspace": args.workspace, "window": args.window or "active", "status": "ok"}
+        else:
+            comp.close_window(args.window)
+            payload = {"action": "close", "window": args.window or "active", "status": "ok"}
+    except CompositorError as exc:
+        emit_error(str(exc), as_json=args.json)
+        return 1
+    emit_result(payload, root_name="window", as_json=args.json)
     return 0
 
 
@@ -397,14 +479,14 @@ def _audit(args: argparse.Namespace) -> int:
         if args.app:
             entries = [e for e in entries if args.app.lower() in str(e.get("app") or "").lower()]
         rows = [
-            {k: e.get(k, "") for k in ("ts", "event", "app", "action", "target", "status")}
+            {k: e.get(k, "") for k in ("ts", "event", "app", "action", "target", "status", "rule")}
             for e in entries[-args.limit :]
         ]
         emit_result({"count": len(rows), "entries": rows}, root_name="audit", as_json=args.json)
         return 0
     if args.audit_cmd == "compile":
         entries = read_audit_entries(limit=500)
-        macro = compile_audit_macro(entries, app=args.app, window=args.window, last=args.last)
+        macro = compile_audit_macro(entries, app=args.app, window=args.window, last=args.last, since_min=args.since_min)
         if args.out:
             out_path = Path(args.out).expanduser()
             out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -426,7 +508,7 @@ def main(argv: list[str] | None = None) -> int:
     if not argv or argv == ["--json"]:
         return _home(argv == ["--json"])
     args = parser.parse_args(argv)
-    dispatch = {"commands": _list, "run": _run, "windows": _windows, "observe": _observe, "act": _act, "annotate": _annotate, "safety": _safety, "daemon": _daemon, "audit": _audit, "setup": _setup}
+    dispatch = {"commands": _list, "run": _run, "windows": _windows, "workspace": _workspace, "window": _window, "observe": _observe, "act": _act, "annotate": _annotate, "safety": _safety, "daemon": _daemon, "audit": _audit, "setup": _setup}
     handler = dispatch.get(args.command)
     return handler(args) if handler else (parser.print_help(sys.stdout) or 0)
 

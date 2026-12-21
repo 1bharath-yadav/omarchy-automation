@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import ctypes
+import gc
 import json
 import os
 import signal
 import socketserver
+import subprocess
 import threading
 import time
 import uuid
@@ -15,7 +18,7 @@ from typing import Any
 
 from audit_macro import build_audit_step
 from compositor import CompositorError, HyprlandCompositor, WindowInfo, image_px_to_logical
-from grounding_layout import DetectedElement, cell_bounds
+from grounding_layout import DetectedElement, cell_bounds, save_crop
 from hud_client import HudClient
 from input_exec import InputExecutionError, InputExecutor, verify_window_bounds
 from observe_ops import _grab_fast, build_observe_response, capture_with_wait
@@ -33,6 +36,20 @@ from safety import (
 )
 from steering import AuditLogger, SteeringInbox
 from wayscriber_keymap import clear_confirm_reticle, draw_confirm_reticle, execute_annotate_rpc
+
+_LIBC: ctypes.CDLL | None = None
+
+
+def _trim_rss() -> None:
+    """Return freed Python/NumPy/ORT heap pages to Linux via glibc malloc_trim."""
+    global _LIBC
+    gc.collect()
+    try:
+        if _LIBC is None:
+            _LIBC = ctypes.CDLL("libc.so.6")
+        _LIBC.malloc_trim(0)
+    except OSError:
+        pass
 
 
 def default_socket_path() -> Path:
@@ -96,6 +113,8 @@ class AutomationService:
                 return False
             if self._last_observe_ts and (cur - self._last_observe_ts) >= self.model_ttl_sec:
                 self.perception.unload()
+                self._frames.clear()
+                _trim_rss()
                 self._last_observe_ts = 0.0
                 return True
             return False
@@ -173,17 +192,52 @@ class AutomationService:
         interrupt_event: Any = None,
         consume_steering: bool = True,
     ) -> dict[str, Any]:
+        t_start = time.perf_counter_ns()
+        crop_only = bool(params.get("crop_only"))
         with self._obs_lock:
             self._active_observes += 1
-        self.hud.banner(state="observing", text="Observing window", ttl_ms=3000)
+        if not crop_only:
+            self.hud.banner(state="observing", text="Observing window", ttl_ms=3000)
+        hid_wayscriber = False
         try:
             req_win = params.get("window")
             win = self.compositor.resolve_window(req_win)
             if deny_rule := match_privacy_zone(self.policy, app=win.app, title=win.title):
-                self.audit.log("privacy_block", app=win.app, action="observe", rule=deny_rule, window=win.address)
+                self.audit.log("privacy_block", app=win.app, action="observe", status="denied", target=win.title[:120], rule=deny_rule, window=win.address)
                 raise InputExecutionError("denied_privacy_zone", f"blocked by privacy rule {deny_rule!r}")
             if (req_win or not win.focused) and self._ensure_visible_focus(win):
                 win = self.compositor.resolve_window(win.address)
+            has_layer_fn = getattr(self.compositor, "has_layer", None)
+            if not params.get("with_overlays") and callable(has_layer_fn) and has_layer_fn("wayscriber"):
+                subprocess.run(["wayscriber", "--daemon-toggle"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=0.6)
+                hid_wayscriber = True
+                time.sleep(0.025)
+            if crop_only:
+                crop_spec = str(params.get("crop") or "").strip()
+                if not crop_spec:
+                    raise InputExecutionError("invalid_args", "--crop-only requires --crop <id|cell>")
+                from PIL import Image
+
+                img = _grab_fast(self.compositor, win)
+                pil_img = img if isinstance(img, Image.Image) else Image.fromarray(img, mode="RGB")
+                cached = next((f for f in reversed(list(self._frames.values())) if f.window.address == win.address), None)
+                center = PerceptionEngine._resolve_crop_center(crop_spec, cached.elements if cached else [], *pil_img.size)
+                crop_path = str(save_crop(pil_img, center))
+                out = {
+                    "window": win.to_dict(),
+                    "frame_id": cached.frame_id if cached else "",
+                    "count": 0,
+                    "total": 0,
+                    "changed_tiles": 0,
+                    "cache_hit": False,
+                    "elements": [],
+                    "crop_only": True,
+                    "crop_path": crop_path,
+                    "latency_ms": round((time.perf_counter_ns() - t_start) / 1_000_000.0, 1),
+                }
+                if consume_steering and (note := self.steering.consume()):
+                    out["steering_note"] = note
+                return out
             wait_change = bool(params.get("wait_change", False))
             wait_text = params.get("wait_text")
             until_stable = bool(params.get("until_stable", False))
@@ -196,13 +250,17 @@ class AutomationService:
                 abort_event=abort_event, interrupt_event=interrupt_event,
             )
             img_size = (int(img.shape[1]), int(img.shape[0])) if hasattr(img, "shape") else img.size
+            del img
             frame_id = uuid.uuid4().hex[:12]
             self._frames[frame_id] = FrameSnapshot(frame_id=frame_id, window=win, img_size=img_size, elements=parsed.elements)
             self._last_frame_id = frame_id
-            while len(self._frames) > 12:
+            while len(self._frames) > 6:
                 self._frames.pop(next(iter(self._frames)), None)
 
             out = build_observe_response(win, frame_id, parsed, params)
+            out["latency_ms"] = round((time.perf_counter_ns() - t_start) / 1_000_000.0, 1)
+            if not parsed.cache_hit:
+                _trim_rss()
             if (app_rule := resolve_app_rule(self.policy, win.app)) and app_rule.instructions:
                 out["app_instructions"] = app_rule.instructions
             if wait_change or wait_text or until_stable:
@@ -211,10 +269,13 @@ class AutomationService:
                 out["steering_note"] = note
             return out
         finally:
+            if hid_wayscriber:
+                subprocess.run(["wayscriber", "--daemon-toggle"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=0.6)
             with self._obs_lock:
                 self._active_observes = max(0, self._active_observes - 1)
                 self._last_observe_ts = time.monotonic()
-            self.hud.clear()
+            if not crop_only:
+                self.hud.clear()
 
     def _resolve_spec(
         self,
@@ -268,19 +329,27 @@ class AutomationService:
             snap = None
         win_addr = req_win or (snap.window.address if snap else None)
 
-        target_xy, target_el = self._resolve_spec(snap=snap, target=params.get("target"), cell=params.get("cell"), xy=params.get("xy"))
-        from_xy, _ = self._resolve_spec(snap=snap, spec=params.get("from"))
-        to_xy, _ = self._resolve_spec(snap=snap, spec=params.get("to"))
-
         cur_win: WindowInfo | None = None
         if win_addr:
             expected_bounds = (snap.window.x, snap.window.y, snap.window.w, snap.window.h) if (snap is not None and win_addr == snap.window.address) else None
             cur_win = verify_window_bounds(self.compositor.list_windows(), str(win_addr), expected_bounds)
-            self._ensure_visible_focus(cur_win)
+        elif action not in ("wait",):
+            try:
+                cur_win = self.compositor.resolve_window(None)
+                win_addr = cur_win.address
+            except CompositorError:
+                cur_win = None
 
         if cur_win is not None and (deny_rule := match_privacy_zone(self.policy, app=cur_win.app, title=cur_win.title)):
-            self.audit.log("privacy_block", app=cur_win.app, action=action, rule=deny_rule, window=win_addr or "")
+            self.audit.log("privacy_block", app=cur_win.app, action=action, status="denied", target=cur_win.title[:120], rule=deny_rule, window=win_addr or "")
             return self.apply_strict({"status": "denied_privacy_zone", "window": win_addr or "", "matched_rule": deny_rule})
+
+        target_xy, target_el = self._resolve_spec(snap=snap, target=params.get("target"), cell=params.get("cell"), xy=params.get("xy"))
+        from_xy, _ = self._resolve_spec(snap=snap, spec=params.get("from"))
+        to_xy, _ = self._resolve_spec(snap=snap, spec=params.get("to"))
+
+        if cur_win is not None:
+            self._ensure_visible_focus(cur_win)
 
         app_name = cur_win.app if cur_win else (snap.window.app if snap else "")
         label = target_el.label if target_el else ""
@@ -290,8 +359,12 @@ class AutomationService:
             neighbor = f"{neighbor} {cur_win.title}".strip()
         matched = match_destructive_pattern(self.policy, app=app_name, label=label, neighbor=neighbor, text=str(params.get("text") or ""), key=key_val)
         if matched:
-            self.hud.banner(state="waiting_confirm", text=f"Confirm: {matched}", ttl_ms=max(2000, self.policy.prompt_timeout_sec * 1000))
             target_desc = label or neighbor or str(params.get("text") or key_val or matched)
+            self.hud.banner(
+                state="waiting_confirm",
+                text=f"Confirm {matched}: {target_desc[:36]} ({app_name or 'desktop'})",
+                ttl_ms=max(2000, self.policy.prompt_timeout_sec * 1000),
+            )
             drew_reticle = draw_confirm_reticle(
                 self.executor, self.compositor, snap=snap, target_el=target_el, target_xy=target_xy,
                 from_xy=from_xy, to_xy=to_xy, image_px_to_logical=image_px_to_logical, error_cls=InputExecutionError,
@@ -304,7 +377,8 @@ class AutomationService:
                     time.sleep(0.04)
             self.audit.log(
                 "confirm_allow" if approved else "confirm_cancel",
-                app=app_name, action=action, target=target_desc[:120], rule=matched, window=win_addr or "",
+                app=app_name, action=action, status="allowed" if approved else "cancelled",
+                target=target_desc[:120], rule=matched, window=win_addr or "",
             )
             if not approved:
                 if clear_hud:
@@ -346,11 +420,11 @@ class AutomationService:
                 self.hud.clear()
 
         if res.get("status") == "ok" and cur_win is not None and pre_hashes is not None:
-            time.sleep(0.05)
+            time.sleep(0.12 if action == "scroll" else 0.05)
             try:
                 changed = len(dirty_tiles(pre_hashes, tile_hashes(_grab_fast(self.compositor, cur_win))))
-                if changed == 0 and params.get("expect_change"):
-                    time.sleep(0.08)
+                if changed == 0 and (params.get("expect_change") or action == "scroll"):
+                    time.sleep(0.10)
                     changed = len(dirty_tiles(pre_hashes, tile_hashes(_grab_fast(self.compositor, cur_win))))
                 res["changed_tiles"] = changed
                 if changed == 0 and params.get("expect_change"):
@@ -451,8 +525,10 @@ class _RpcHandler(socketserver.StreamRequestHandler):
                 req_id = str(req.get("id") or "")
                 result = self.server.service.handle(str(req.get("method") or ""), req.get("params") or {})  # type: ignore[attr-defined]
                 resp = {"id": req_id, "ok": True, "result": result}
-            except (CompositorError, InputExecutionError, ValueError, json.JSONDecodeError) as exc:
-                resp = {"id": req_id, "ok": False, "error": {"code": getattr(exc, "code", "error"), "message": str(exc)}}
+            except (CompositorError, InputExecutionError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+                resp = {"id": req_id, "ok": False, "error": {"code": getattr(exc, "code", "invalid_args"), "message": str(exc)}}
+            except Exception as exc:  # noqa: BLE001
+                resp = {"id": req_id, "ok": False, "error": {"code": "internal_error", "message": str(exc)}}
             self.wfile.write((json.dumps(resp, separators=(",", ":")) + "\n").encode("utf-8"))
             self.wfile.flush()
 

@@ -33,11 +33,16 @@ fi
 exec "\${EXEC_BIN}" "\$@"
 EOF
 chmod +x "${BIN_DIR}/omarchy-automation"
+ln -sfn "${BIN_DIR}/omarchy-automation" "${BIN_DIR}/oa"
 
 if [[ -d "${SKILLS_DIR}/omarchy-automation" && ! -L "${SKILLS_DIR}/omarchy-automation" ]]; then
   rm -rf "${SKILLS_DIR}/omarchy-automation"
 fi
 ln -sfn "${REPO_DIR}" "${SKILLS_DIR}/omarchy-automation"
+if [[ -d "${HOME}/.claude" ]]; then
+  mkdir -p "${HOME}/.claude/skills"
+  ln -sfn "${REPO_DIR}" "${HOME}/.claude/skills/omarchy-automation"
+fi
 
 if [[ ! -f "${CFG_DIR}/rules.toml" ]]; then
   cat > "${CFG_DIR}/rules.toml" <<'TOML'
@@ -64,6 +69,27 @@ fi
 
 if [[ ! -f "${MODEL_XML}" ]]; then
   uv run scripts/omarchy-automation setup --models
+fi
+
+# Phonon TTS (socket-activated on :8880 with 15m idle unload; WAV playback via tts-say)
+ln -sfn "${REPO_DIR}/scripts/tts-say" "${BIN_DIR}/tts-say"
+if [[ ! -x "${BIN_DIR}/ptts-openai-server" ]] && command -v docker >/dev/null 2>&1; then
+  ptts_cid="$(docker create ghcr.io/gradium-ai/ptts-openai-server:latest-vulkan)"
+  docker cp "${ptts_cid}:/usr/local/libexec/ptts/ptts-openai-server-x86-64-v3" "${BIN_DIR}/ptts-openai-server"
+  docker rm "${ptts_cid}" >/dev/null
+  chmod +x "${BIN_DIR}/ptts-openai-server"
+fi
+UNIT_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/systemd/user"
+mkdir -p "${UNIT_DIR}"
+install -m 644 "${REPO_DIR}/systemd/ptts-server.service" "${REPO_DIR}/systemd/ptts-proxy.socket" "${REPO_DIR}/systemd/ptts-proxy.service" "${UNIT_DIR}/"
+systemctl --user daemon-reload
+if [[ -x "${BIN_DIR}/ptts-openai-server" ]]; then
+  if systemctl --user is-active --quiet ptts-proxy.socket || ! ss -ltn | grep -qE ':8880\b'; then
+    systemctl --user enable --now ptts-proxy.socket
+  else
+    systemctl --user enable ptts-proxy.socket
+    echo "ptts-proxy.socket enabled; stop existing listener on :8880 then run: systemctl --user start ptts-proxy.socket" >&2
+  fi
 fi
 
 uv run scripts/omarchy-automation setup --hypr --systemd

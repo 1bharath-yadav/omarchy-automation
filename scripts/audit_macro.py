@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -68,13 +69,25 @@ def compile_audit_macro(
     app: str | None = None,
     window: str | None = None,
     last: int = 20,
+    since_min: float | None = None,
 ) -> dict[str, Any]:
     """Compile recent ok `act` entries into a deterministic `act run` payload."""
     app_low = app.strip().lower() if app else None
+    cutoff = (datetime.now(UTC) - timedelta(minutes=float(since_min))) if since_min is not None else None
     matched: list[dict[str, Any]] = []
     for entry in entries:
         if entry.get("event") != "act" or entry.get("status") != "ok":
             continue
+        if cutoff is not None:
+            raw_ts = str(entry.get("ts") or "")
+            try:
+                ts = datetime.fromisoformat(raw_ts)
+                if ts.tzinfo is None:
+                    ts = ts.replace(tzinfo=UTC)
+                if ts < cutoff:
+                    continue
+            except ValueError:
+                continue
         step = entry.get("step")
         if not isinstance(step, dict) or not step.get("action"):
             continue

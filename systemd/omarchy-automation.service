@@ -8,6 +8,7 @@ Type=simple
 WorkingDirectory=%h/projects/omarchy-automation
 Environment=HOME=%h
 Environment=PATH=%h/.local/bin:%h/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin
+Environment=MALLOC_ARENA_MAX=2
 ExecStart=%h/projects/omarchy-automation/.venv/bin/python %h/projects/omarchy-automation/scripts/daemon.py
 Restart=on-failure
 RestartSec=2

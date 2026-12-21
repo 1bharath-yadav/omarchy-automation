@@ -125,3 +125,13 @@ def test_privacy_zones_and_per_app_rules(tmp_path: Path):
     rule = resolve_app_rule(pol, "genoffice")
     assert rule is not None and rule.speed == "deliberate"
     assert rule.instructions == "Use F2 for cell edits"
+
+
+def test_match_destructive_pattern_splits_camel_case_ocr():
+    from safety import match_destructive_pattern
+
+    pol = load_policy(Path("/nonexistent/rules.toml"))
+    assert match_destructive_pattern(pol, label="DeleteRule") == "delete"
+    assert match_destructive_pattern(pol, label="Rotate/DeleteAPlKey") == "delete"
+    assert match_destructive_pattern(pol, label="SubmitIssue") == "submit"
+    assert match_destructive_pattern(pol, label="SaveConfig") is None

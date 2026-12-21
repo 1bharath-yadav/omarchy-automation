@@ -121,6 +121,12 @@ def resolve_app_rule(policy: SafetyPolicy, app: str) -> AppRule | None:
     return None
 
 
+def _split_camel_case(text: str) -> str:
+    """Insert spaces at CamelCase/acronym boundaries for OCR-merged labels like DeleteRule."""
+    step1 = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", text)
+    return re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", " ", step1)
+
+
 def match_destructive_pattern(
     policy: SafetyPolicy,
     *,
@@ -135,8 +141,10 @@ def match_destructive_pattern(
     haystack = " ".join(part for part in (label, neighbor, text, key) if part)
     if not haystack:
         return None
+    split_haystack = _split_camel_case(haystack)
     for pat in policy.patterns:
-        if re.search(rf"(?i)(?<!\w){re.escape(pat)}(?!\w)", haystack):
+        rx = rf"(?i)(?<!\w){re.escape(pat)}(?!\w)"
+        if re.search(rx, haystack) or re.search(rx, split_haystack):
             return pat
     return None
 

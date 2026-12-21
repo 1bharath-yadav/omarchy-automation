@@ -258,6 +258,36 @@ class HyprlandCompositor:
             raise CompositorError(f"focuswindow failed for {address!r}: {reply}")
         return toggled_special
 
+    @staticmethod
+    def _workspace_expr(workspace: str | int) -> str:
+        raw = str(workspace).strip()
+        if not raw:
+            raise CompositorError("workspace must not be empty")
+        if raw.lstrip("-").isdigit():
+            return str(int(raw))
+        return f"hl.get_workspace({json.dumps(raw if ':' in raw else f'name:{raw}')})"
+
+    def switch_workspace(self, workspace: str | int) -> None:
+        expr = self._workspace_expr(workspace)
+        reply = send_hypr_dispatch(f"hl.dsp.focus({{workspace={expr}}})", self.sock_path)
+        if reply and reply != "ok":
+            raise CompositorError(f"workspace switch failed for {workspace!r}: {reply}")
+
+    def move_window_workspace(self, workspace: str | int, *, address: str | None = None, follow: bool = False) -> None:
+        expr = self._workspace_expr(workspace)
+        fields = [f"workspace={expr}", f"follow={'true' if follow else 'false'}"]
+        if address:
+            fields.append(f"window=hl.get_window({json.dumps(f'address:{address}')})")
+        reply = send_hypr_dispatch(f"hl.dsp.window.move({{{', '.join(fields)}}})", self.sock_path)
+        if reply and reply != "ok":
+            raise CompositorError(f"window move failed for {workspace!r}: {reply}")
+
+    def close_window(self, address: str | None = None) -> None:
+        arg = f"window=hl.get_window({json.dumps(f'address:{address}')})" if address else ""
+        reply = send_hypr_dispatch(f"hl.dsp.window.close({{{arg}}})", self.sock_path)
+        if reply and reply != "ok":
+            raise CompositorError(f"window close failed for {address or 'active'!r}: {reply}")
+
     def has_active_special(self) -> bool:
         mons = query_hypr_json("j/monitors", self.sock_path)
         if not isinstance(mons, list):

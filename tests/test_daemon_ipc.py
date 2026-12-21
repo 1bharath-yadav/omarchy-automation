@@ -6,6 +6,7 @@ import threading
 import time
 from pathlib import Path
 
+import pytest
 from compositor import WindowInfo
 from daemon import AutomationService, _UnixRpcServer
 from input_exec import InputExecutionError
@@ -645,3 +646,64 @@ def test_negative_monitor_annotate_restore_focus_and_audit_macro(tmp_path: Path)
     assert macro["step_count"] == 2
     assert [s["action"] for s in macro["steps"]] == ["click", "type"]
     assert macro["steps"][1]["text"] == "hello"
+
+
+def test_observe_crop_only_skips_perception(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+
+    class BoomOcr:
+        def detect(self, image):
+            raise AssertionError("OCR must not run during crop_only")
+
+    class BoomDetector:
+        def detect(self, image):
+            raise AssertionError("Detector must not run during crop_only")
+
+    img = Image.new("RGB", (800, 600), (20, 30, 40))
+    svc = AutomationService(
+        compositor=FakeCompositor(img, focused=True),
+        perception=PerceptionEngine(ocr=BoomOcr(), detector=BoomDetector()),
+        hud=FakeHud(),  # type: ignore[arg-type]
+    )
+    res = svc.handle("observe", {"window": "0x1", "crop": "B2", "crop_only": True})
+    assert res["crop_only"] is True
+    assert res["count"] == 0
+    assert Path(res["crop_path"]).is_file()
+
+
+def test_act_checks_privacy_zone_before_target_resolution_and_logs_status(tmp_path: Path):
+    from audit_macro import compile_audit_macro, read_audit_entries
+    from dirty_crops import snap_dirty_rects_to_cached_boxes
+    from grounding_layout import DetectedElement
+    from steering import AuditLogger
+
+    img = Image.new("RGB", (800, 600), (20, 30, 40))
+    comp = FakeCompositor(img, focused=True)
+    comp.win = WindowInfo("0x9", "chrome", "Unlock Keyring", "1", True, 0, 0, 800, 600, 1.0)
+    audit_path = tmp_path / "audit.jsonl"
+    svc = AutomationService(
+        compositor=comp,
+        perception=PerceptionEngine(ocr=FakeOcr(), detector=FakeDetector()),
+        audit=AuditLogger(audit_path),
+        hud=FakeHud(),  # type: ignore[arg-type]
+    )
+    res = svc.handle("act", {"action": "click", "window": "0x9", "cell": "A1"})
+    assert res["status"] == "denied_privacy_zone"
+    entries = read_audit_entries(audit_path)
+    assert entries[-1]["event"] == "privacy_block"
+    assert entries[-1]["status"] == "denied"
+
+    snapped = snap_dirty_rects_to_cached_boxes(
+        [(180, 10, 240, 40)],
+        [DetectedElement(id=1, kind="clickable_text", label="Program: Scene", box=(100, 12, 220, 36), confidence=0.9)],
+        800,
+        600,
+    )
+    assert snapped is not None and snapped[0][0] <= 100 - 12
+
+    stale_entries = [
+        {"ts": "2020-01-01T00:00:00+00:00", "event": "act", "app": "genoffice", "status": "ok", "window": "0x1", "step": {"action": "click", "xy": [10, 10]}},
+        {"ts": "2099-01-01T00:00:00+00:00", "event": "act", "app": "genoffice", "status": "ok", "window": "0x1", "step": {"action": "press", "key": "Return"}},
+    ]
+    macro = compile_audit_macro(stale_entries, app="genoffice", since_min=60)
+    assert [s["action"] for s in macro["steps"]] == ["press"]

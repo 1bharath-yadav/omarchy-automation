@@ -26,6 +26,8 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("commands: 1", output.getvalue())
         self.assertIn("group_count: 1", output.getvalue())
+        self.assertIn("spotlight:", output.getvalue())
+        self.assertIn("mem-recall", output.getvalue())
         self.assertIn("omarchy-automation commands --group hyprland", output.getvalue())
 
     def test_toon_uses_compact_tabular_rows_and_multiline_blocks(self):
@@ -180,10 +182,26 @@ class CliTests(unittest.TestCase):
 
         from setup_integrations import render_skill_md
         skill = render_skill_md()
+        self.assertIn("mem-recall", skill)
+        self.assertIn("references/bootstrap-and-memory.md", skill)
+        self.assertIn("Alt+a", skill)
         self.assertIn("act paste", skill)
+        self.assertIn("oa workspace 9", skill)
+        self.assertIn("--crop-only", skill)
         self.assertIn("--until-stable", skill)
         self.assertIn("daemon interrupt", skill)
         self.assertIn('"op":"box"', skill)
+
+        with patch("compositor.HyprlandCompositor") as comp_cls:
+            comp_inst = comp_cls.return_value
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cli.main(["workspace", "9", "--json"]), 0)
+                self.assertEqual(cli.main(["window", "move", "--workspace", "9", "--window", "0x2", "--json"]), 0)
+                self.assertEqual(cli.main(["window", "close", "--window", "0x2", "--json"]), 0)
+            comp_inst.switch_workspace.assert_called_once_with("9")
+            comp_inst.move_window_workspace.assert_called_once_with("9", address="0x2", follow=False)
+            comp_inst.close_window.assert_called_once_with("0x2")
 
         with patch.object(cli, "rpc_call", return_value={"interrupted": True, "had_active_run": True}) as rpc:
             out = io.StringIO()

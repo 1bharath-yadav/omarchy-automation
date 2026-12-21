@@ -221,7 +221,9 @@ class WayscriberController:
                 if op.get("closed", True) and len(pts) >= 2 and pts[0] != pts[-1]:
                     pts.append(pts[0])
                 return [pts]
-            cx, cy = map_points([tuple(float(v) for v in op["center"])], coord_space=coord_space, anchor_box=anchor_box, win=win, img_size=img_size)[0]  # type: ignore[index]
+            if not isinstance(op.get("center"), (list, tuple)) or len(op["center"]) != 2 or op.get("radius") is None:
+                raise self._err_cls("invalid_args", "poly requires 'points'/'vertices' or 'center' [x, y] and 'radius'")
+            cx, cy = map_points([(float(op["center"][0]), float(op["center"][1]))], coord_space=coord_space, anchor_box=anchor_box, win=win, img_size=img_size)[0]
             return [regular_polygon(cx, cy, float(op["radius"]), int(op.get("sides") or 5), float(op.get("rotation_deg") or -90.0))]
         if kind == "bezier":
             pts = map_points([(float(p[0]), float(p[1])) for p in op.get("points") or []], coord_space=coord_space, anchor_box=anchor_box, win=win, img_size=img_size)
@@ -231,7 +233,9 @@ class WayscriberController:
                 return [[pts[0], *flatten_cubic(pts[0], pts[1], pts[2], pts[3])]]
             raise self._err_cls("invalid_args", "bezier requires 3 (quadratic) or 4 (cubic) points")
         if kind == "arc":
-            cx, cy = map_points([tuple(float(v) for v in op["center"])], coord_space=coord_space, anchor_box=anchor_box, win=win, img_size=img_size)[0]  # type: ignore[index]
+            if not isinstance(op.get("center"), (list, tuple)) or len(op["center"]) != 2 or op.get("rx") is None:
+                raise self._err_cls("invalid_args", "arc requires 'center' [x, y] and 'rx'")
+            cx, cy = map_points([(float(op["center"][0]), float(op["center"][1]))], coord_space=coord_space, anchor_box=anchor_box, win=win, img_size=img_size)[0]
             return [elliptical_arc(cx, cy, float(op["rx"]), float(op.get("ry") or op["rx"]), float(op.get("start_deg") or 0.0), float(op.get("end_deg") or 90.0))]
         raise self._err_cls("invalid_args", f"unsupported path op {kind!r}")
 
@@ -316,12 +320,19 @@ class WayscriberController:
         state: dict[str, Any] = {"mode": "light" if self._overlay_visible() else "hidden", "board": "transparent", "frozen": False, "active_tool": "pen", "drag_held": False, "held_mods": [], "text_editor_open": False, "committed_undos": 0}
         try:
             first_op = str((ops[0] if ops else {}).get("op") or "").lower()
+            needs_full = any(
+                str(o.get("op") or "").strip().lower()
+                in ("style", "text", "sticky", "tool", "clear", "undo", "redo", "zoom", "page", "blur", "spotlight", "step_marker")
+                for o in ops
+            )
             if board and board != "transparent":
                 self._ensure_mode(state, "full", env)
                 if board not in BOARD_CHORDS:
                     raise self._err_cls("invalid_args", f"unknown board {board!r}")
                 self._exec(BOARD_CHORDS[board], env)
                 state["board"] = board
+            elif needs_full and first_op not in ("hide", "paste", "board", "freeze"):
+                self._ensure_mode(state, "full", env)
             elif first_op not in ("hide", "paste", "board", "freeze"):
                 self._ensure_mode(state, "light_draw", env)
 
@@ -382,7 +393,11 @@ class WayscriberController:
                     txt = str(raw_op.get("text") or "")
                     if not txt:
                         raise self._err_cls("invalid_args", f"{kind} op requires text")
-                    tx, ty = map_points([tuple(float(v) for v in raw_op["xy"])], coord_space=op_space, anchor_box=anchor_box, win=win, img_size=img_size)[0]  # type: ignore[index]
+                    self._ensure_mode(state, "full", env)
+                    pt_raw = raw_op.get("xy") if raw_op.get("xy") is not None else (raw_op.get("at") if raw_op.get("at") is not None else raw_op.get("from"))
+                    if not isinstance(pt_raw, (list, tuple)) or len(pt_raw) != 2:
+                        raise self._err_cls("invalid_args", f"{kind} op requires 'xy' [x, y]")
+                    tx, ty = map_points([(float(pt_raw[0]), float(pt_raw[1]))], coord_space=op_space, anchor_box=anchor_box, win=win, img_size=img_size)[0]
                     self._exec(["wtype", "-k", "n" if kind == "sticky" else "t"], env)
                     state["text_editor_open"] = True
                     self._sleep(0.04)
@@ -399,8 +414,13 @@ class WayscriberController:
                 elif kind in DRAG_MOD_CODES or kind in ("blur", "spotlight", "step_marker"):
                     if kind in ("blur", "spotlight", "step_marker"):
                         self._select_tool(state, kind, bindings, env)
-                    fx, fy = map_points([tuple(float(v) for v in raw_op["from"])], coord_space=op_space, anchor_box=anchor_box, win=win, img_size=img_size)[0]  # type: ignore[index]
-                    tx, ty = map_points([tuple(float(v) for v in (raw_op.get("to") or raw_op["from"]))], coord_space=op_space, anchor_box=anchor_box, win=win, img_size=img_size)[0]
+                    rect = raw_op.get("rect") or raw_op.get("box")
+                    raw_from = raw_op.get("from") or (rect[:2] if isinstance(rect, (list, tuple)) and len(rect) == 4 else None)
+                    raw_to = raw_op.get("to") or (rect[2:4] if isinstance(rect, (list, tuple)) and len(rect) == 4 else raw_from)
+                    if not isinstance(raw_from, (list, tuple)) or len(raw_from) != 2 or not isinstance(raw_to, (list, tuple)) or len(raw_to) != 2:
+                        raise self._err_cls("invalid_args", f"{kind} op requires 'from' [x, y] and 'to' [x, y]")
+                    fx, fy = map_points([(float(raw_from[0]), float(raw_from[1]))], coord_space=op_space, anchor_box=anchor_box, win=win, img_size=img_size)[0]
+                    tx, ty = map_points([(float(raw_to[0]), float(raw_to[1]))], coord_space=op_space, anchor_box=anchor_box, win=win, img_size=img_size)[0]
                     if kind == "step_marker":
                         self._move_abs(round(fx), round(fy), env)
                         self._sleep(0.015)
