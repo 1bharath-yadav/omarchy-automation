@@ -38,7 +38,7 @@
 
 ---
 
-Local-first Linux & Hyprland desktop control CLI (`oa` / `omarchy-automation`) for AI agents. Grounds any window using **OpenVINO `YOLOv9-E` + `RapidOCR` + `4x` `dirty_crops`**, previews intent via **Wayscriber**, and hands control back immediately on **`Esc`×2** — **no AT-SPI, no cloud VLM, no raw `hyprctl` guesswork.**
+Local-first Linux & Hyprland desktop control CLI (`oa` / `omarchy-automation`) for AI agents. Grounds any window using **parallel OpenVINO CPU `PP-OCRv4` + GPU `YOLOv9-E` + `4x` `dirty_crops` + scroll fast path**, previews intent via **Wayscriber**, and hands control back immediately on **`Esc`×2** — **no AT-SPI, no cloud VLM, no raw `hyprctl` guesswork.**
 
 <details>
 <summary><b>📺 6-Minute Live Showcase Chapters (1080p60, −14.7 LUFS)</b></summary>
@@ -120,9 +120,11 @@ oa audit compile --app genoffice --since-min 15 --out macro.json
 flowchart LR
     A["grim Capture"] --> B["16×9 xxhash Diff"]
     B -->|0 changed| C["Cache (0 ms)"]
-    B -->|"< 35% area"| D["4× dirty_crops"]
-    B -->|">= 35% / cold"| E["Full Frame"]
-    D --> F["OpenVINO YOLOv9-E + RapidOCR"]
+    B -->|"<= 35% tiles"| D["4× dirty_crops"]
+    B -->|"> 35% (scroll)"| S["Scroll-Shift Fast Path"]
+    B -->|"> 35% / cold"| E["Full Frame"]
+    D --> F["Parallel: OV CPU PP-OCRv4 + OV GPU YOLOv9-E"]
+    S --> F
     E --> F
     F --> G["dHash + Spatial Merge"]
     G --> H["TOON / JSON + ASCII"]
@@ -159,15 +161,18 @@ flowchart LR
 <a id="benchmarks"></a>
 ## Benchmarks
 
-Local smoke run on `i5-13500H` + Intel `Iris Xe` (`16 GB` RAM, Arch Linux, **battery / `powersave`**):
+Measured on `i5-13500H` (4P+8E) + Intel `Iris Xe` (`16 GB` RAM, Arch Linux, `powersave` governor, `OpenVINO 2026.5.1`, `RapidOCR 1.4.4`):
 
-| Metric | Observed | Notes |
-| :--- | ---: | :--- |
-| Cached OpenVINO + RapidOCR load | `558.0 ms` | `~/.cache/omarchy-automation/ov_cache` |
-| Full-frame perception `p50` | `974.0 ms` | `1920×1080` synthetic UI |
-| Dirty-crop `p50` | `645.6 ms` | `~1–3%` changed area |
-| Peak RSS | `893.7 MB` | Within `< 1.2 GB` target |
-| Grounding (`click_in_box` / `iou_50` / `ocr_cer`) | `1.000` / `1.000` / `0.000` | Synthetic UI suite |
+| Metric | Prior (ORT OCR) | Current (`OV_CPU t=4` + Parallel) | Notes |
+| :--- | ---: | ---: | :--- |
+| Cached model load | `558.0 ms` | **`535.5 ms`** | `~/.cache/omarchy-automation/ov_cache` |
+| Full-frame `p50` (`1080p` synthetic) | `974.0 ms` (`707.9 ms` ORT `t=4`) | **`293.6 ms`** | **3.3×** faster (**2.4×** vs ORT `t=4`) |
+| Dirty-crop `p50` (`~1–3%` changed) | `645.6 ms` (`749.5 ms` ORT `t=4`) | **`306.1 ms`** | **2.1×** faster |
+| Scroll-shift `p50` (`-42 px`, `68/144` dirty) | `1,618.3 ms` (ORT `t=4`) | **`429.4 ms`** | Inner-strip match + thin-strip clamp |
+| Live `oa observe` (dense terminal, warm) | `6.8–7.3 s` | **`1.04 s`** | `89/144` dirty tiles |
+| Grounding (`click_in_box` / `iou_50` / `ocr_cer`) | `1.000` / `1.000` / `0.000` | `1.000` / `1.000` / `0.000` | Synthetic UI suite |
+
+Env overrides: `OMARCHY_AUTOMATION_OCR_BACKEND=openvino|ort` (default `openvino`), `OMARCHY_AUTOMATION_OCR_THREADS=4`. See [benchmarks/README.md](./benchmarks/README.md) and [benchmarks/EXPERIMENTS.md](./benchmarks/EXPERIMENTS.md) for the full log of adopted & rejected experiments (including Ollama `d3:4b`, `en_PP-OCRv4/v5`, and OpenVINO GPU `det`).
 
 ---
 
