@@ -16,6 +16,7 @@ from typing import Any
 from hud_hub import publish_hud_event
 from lease_client import touch_lease, wake_lease
 from voice_backends import AgentBackend, BackendError, create_backend
+from voice_stdio import format_meter
 from voice_tts import (
     DEFAULT_TTS_HOST,
     DEFAULT_TTS_PORT,
@@ -322,7 +323,11 @@ class VoiceBridge:
                 "stt_ms": round(stt_ms, 1),
                 "agent_ttft_ms": round(ttft_ms, 1) if ttft_ms is not None else None,
                 "first_tts_ms": round(first_tts_ms, 1) if first_tts_ms is not None else None,
+                "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
             }
+            meter_line = format_meter(self.last_metrics)
+            if meter_line:
+                self._emit_hud({"t": "meter", "text": meter_line, **self.last_metrics})
             if self.turn_id == my_turn:
                 await asyncio.sleep(POST_TTS_COOLDOWN_SEC)
                 if self.turn_id == my_turn and self._mic_open:

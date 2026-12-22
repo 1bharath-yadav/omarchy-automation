@@ -126,3 +126,32 @@ def test_codex_start_persists_resumes_and_falls_back(tmp_path: Path) -> None:
         await a3.close()
 
     asyncio.run(_run())
+
+
+def test_agent_event_meter_and_approval_callback() -> None:
+    from voice_stdio import AgentEvent, format_meter
+
+    assert format_meter({"stt_ms": 250.4, "agent_ttft_ms": 810.0, "first_tts_ms": 1150.0, "elapsed_ms": 4200.0}) == (
+        "[stt:250ms | ttft:810ms | tts:1150ms | total:4.2s]"
+    )
+
+    events: list[AgentEvent] = []
+    sent: list[dict[str, Any]] = []
+
+    async def _approve(req_id: str, cmd: str) -> bool:
+        assert req_id == "r7" and "ls" in cmd
+        return True
+
+    async def _run() -> None:
+        adapter = CodexAppServerAdapter(on_event=events.append, on_approval=_approve)
+
+        async def _fake_write(obj: dict[str, Any]) -> None:
+            sent.append(obj)
+
+        adapter._write_json = _fake_write  # type: ignore[method-assign]
+        await adapter._handle_approval({"id": "r7", "method": "item/commandExecution/requestApproval", "params": {"command": "ls -la"}})
+        assert sent == [{"id": "r7", "result": {"decision": "accept"}}]
+        assert events[0].kind == "approval_request"
+        assert events[0].meta["id"] == "r7"
+
+    asyncio.run(_run())

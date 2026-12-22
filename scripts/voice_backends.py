@@ -23,6 +23,7 @@ from voice_stdio import (
     MAX_LINE_BYTES,
     STDERR_MAXLINES,
     AgentBackend,
+    AgentEvent,
     BackendError,
     BackendNotInstalledError,
 )
@@ -80,6 +81,7 @@ class OmpRpcAdapter:
         binary: str = "omp",
         abort_timeout_sec: float = DEFAULT_ABORT_TIMEOUT_SEC,
         spawn_fn: Callable[..., Any] | None = None,
+        on_event: Callable[[AgentEvent], None] | None = None,
     ) -> None:
         self.model = model
         self.tools = (tools or "none").strip()
@@ -91,6 +93,7 @@ class OmpRpcAdapter:
         self.binary = binary
         self.abort_timeout_sec = abort_timeout_sec
         self._spawn_fn = spawn_fn or asyncio.create_subprocess_exec
+        self._on_event = on_event
         self._proc: asyncio.subprocess.Process | None = None
         self._stderr_buf: collections.deque[str] = collections.deque(maxlen=STDERR_MAXLINES)
         self._stderr_task: asyncio.Task[None] | None = None
@@ -203,8 +206,11 @@ class OmpRpcAdapter:
                     raise BackendError("omp closed stdout mid-turn")
                 mtype = obj.get("type")
                 if mtype == "tool_execution_start":
+                    tname = str(obj.get("toolName") or obj.get("name") or "")
                     if self.tools not in ("", "none"):
-                        _log(f"omp tool_execution_start: {json.dumps(obj.get('toolName') or obj.get('name'))}")
+                        _log(f"omp tool_execution_start: {json.dumps(tname)}")
+                    if self._on_event is not None:
+                        self._on_event(AgentEvent(kind="tool_start", text=tname))
                     if not self._aborted and self._active_turn_id == turn_id:
                         yield "\n"
                 elif mtype == "message_update":
@@ -274,6 +280,8 @@ class CodexAppServerAdapter:
         codex_home: Path | None = None,
         abort_timeout_sec: float = DEFAULT_ABORT_TIMEOUT_SEC,
         spawn_fn: Callable[..., Any] | None = None,
+        on_event: Callable[[AgentEvent], None] | None = None,
+        on_approval: Callable[[str, str], Any] | None = None,
     ) -> None:
         self.model = model
         self.tools = (tools or "none").strip()
@@ -285,6 +293,8 @@ class CodexAppServerAdapter:
         self.codex_home = codex_home
         self.abort_timeout_sec = abort_timeout_sec
         self._spawn_fn = spawn_fn or asyncio.create_subprocess_exec
+        self._on_event = on_event
+        self._on_approval = on_approval
         self._proc: asyncio.subprocess.Process | None = None
         self._stderr_buf: collections.deque[str] = collections.deque(maxlen=STDERR_MAXLINES)
         self._stderr_task: asyncio.Task[None] | None = None
@@ -380,8 +390,16 @@ class CodexAppServerAdapter:
     async def _handle_approval(self, obj: dict[str, Any]) -> None:
         req_id = obj.get("id")
         params = obj.get("params") or {}
-        cmd_str = params.get("command") or obj.get("method")
-        decision = "accept" if self.auto_approve else "decline"
+        cmd_str = str(params.get("command") or obj.get("method") or "")
+        if self._on_event is not None:
+            self._on_event(AgentEvent(kind="approval_request", text=cmd_str, meta={"id": str(req_id)}))
+        if self.auto_approve:
+            decision = "accept"
+        elif self._on_approval is not None:
+            allowed = await self._on_approval(str(req_id), cmd_str)
+            decision = "accept" if allowed else "decline"
+        else:
+            decision = "decline"
         _log(f"codex approval {obj.get('method')} cmd={cmd_str!r} decision={decision}")
         await self._write_json({"id": req_id, "result": {"decision": decision}})
 

@@ -7,11 +7,37 @@ import collections
 import json
 import sys
 from collections.abc import AsyncIterator
-from typing import Any, Protocol
+from dataclasses import dataclass, field
+from typing import Any, Literal, Protocol
 
 MAX_LINE_BYTES = 4 * 1024 * 1024
 STDERR_MAXLINES = 200
 DEFAULT_ABORT_TIMEOUT_SEC = 1.5
+
+AgentEventKind = Literal["text_delta", "tool_start", "approval_request", "meter", "done", "error"]
+
+
+@dataclass(frozen=True, slots=True)
+class AgentEvent:
+    """Normalized backend-agnostic event emitted during a voice turn."""
+
+    kind: AgentEventKind
+    text: str = ""
+    meta: dict[str, Any] = field(default_factory=dict)
+
+
+def format_meter(metrics: dict[str, Any]) -> str:
+    """Compact FreeHand-inspired 1-line turn meter string."""
+    parts: list[str] = []
+    if metrics.get("stt_ms") is not None:
+        parts.append(f"stt:{round(float(metrics['stt_ms']))}ms")
+    if metrics.get("agent_ttft_ms") is not None:
+        parts.append(f"ttft:{round(float(metrics['agent_ttft_ms']))}ms")
+    if metrics.get("first_tts_ms") is not None:
+        parts.append(f"tts:{round(float(metrics['first_tts_ms']))}ms")
+    if metrics.get("elapsed_ms") is not None:
+        parts.append(f"total:{float(metrics['elapsed_ms']) / 1000.0:.1f}s")
+    return "[" + " | ".join(parts) + "]" if parts else ""
 
 
 class BackendError(RuntimeError):
