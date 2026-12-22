@@ -1,0 +1,128 @@
+"""Tests for scripts/voice_sessions.py and persistent session/prompt wiring in voice_backends.py."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+
+from voice_backends import CodexAppServerAdapter, OmpRpcAdapter
+from voice_sessions import DEFAULT_VOICE_PROMPT, VoiceSessionStore, load_voice_prompt
+
+
+def test_load_voice_prompt_default_and_override(tmp_path: Path) -> None:
+    missing = tmp_path / "missing.txt"
+    assert load_voice_prompt(missing) == DEFAULT_VOICE_PROMPT
+    custom = tmp_path / "voice_prompt.txt"
+    custom.write_text("  Keep answers to one short sentence.  \n", encoding="utf-8")
+    assert load_voice_prompt(custom) == "Keep answers to one short sentence."
+
+
+def test_voice_session_store_roundtrip(tmp_path: Path) -> None:
+    store = VoiceSessionStore(tmp_path / "voice_sessions.json")
+    assert store.get("codex") is None
+    store.set("codex", "thr-123")
+    assert store.get("codex") == "thr-123"
+    assert (store.path.stat().st_mode & 0o777) == 0o600
+    store.clear("codex")
+    assert store.get("codex") is None
+
+
+def test_omp_build_cmd_uses_append_prompt_and_persistent_session(tmp_path: Path) -> None:
+    store = VoiceSessionStore(tmp_path / "sessions.json")
+    sdir = tmp_path / "omp-sessions"
+    adapter = OmpRpcAdapter(system_prompt="Speak briefly.", session_store=store, session_dir=sdir)
+    cmd1 = adapter.build_cmd()
+    assert "--append-system-prompt" in cmd1
+    assert "--system-prompt" not in cmd1
+    assert "--no-session" not in cmd1
+    assert "--session-dir" in cmd1 and str(sdir) in cmd1
+    assert "--session-id" in cmd1
+    sid = store.get("omp")
+    assert sid
+
+    cmd2 = adapter.build_cmd()
+    assert "--resume" in cmd2 and sid in cmd2
+
+
+def test_codex_start_persists_resumes_and_falls_back(tmp_path: Path) -> None:
+    class _FakeStream:
+        def __init__(self) -> None:
+            self.q: asyncio.Queue[bytes] = asyncio.Queue()
+
+        def write(self, data: bytes) -> None:
+            obj = json.loads(data.decode("utf-8"))
+            method = obj.get("method")
+            rid = obj.get("id")
+            if method == "initialize":
+                self.q.put_nowait((json.dumps({"id": rid, "result": {}}) + "\n").encode("utf-8"))
+            elif method == "thread/start":
+                recorded.append(obj)
+                self.q.put_nowait((json.dumps({"id": rid, "result": {"thread": {"id": "thr-new"}}}) + "\n").encode("utf-8"))
+            elif method == "thread/resume":
+                recorded.append(obj)
+                if fail_resume["flag"]:
+                    self.q.put_nowait((json.dumps({"id": rid, "error": {"message": "not found"}}) + "\n").encode("utf-8"))
+                else:
+                    self.q.put_nowait((json.dumps({"id": rid, "result": {"thread": {"id": obj["params"]["threadId"]}}}) + "\n").encode("utf-8"))
+
+        async def drain(self) -> None:
+            return None
+
+        async def readline(self) -> bytes:
+            return await self.q.get()
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.stdin = _FakeStream()
+            self.stdout = self.stdin
+            self.stderr = None
+            self.returncode = None
+
+        def terminate(self) -> None:
+            self.returncode = 0
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+        async def wait(self) -> int:
+            return 0
+
+    recorded: list[dict[str, Any]] = []
+    fail_resume = {"flag": False}
+
+    async def _spawn(*_args: Any, **_kwargs: Any) -> _FakeProc:
+        return _FakeProc()
+
+    async def _run() -> None:
+        store = VoiceSessionStore(tmp_path / "sessions.json")
+        codex_home = tmp_path / "codex-home"
+        a1 = CodexAppServerAdapter(system_prompt="Voice rules.", session_store=store, codex_home=codex_home, spawn_fn=_spawn)
+        a1.probe = lambda: (True, "/usr/bin/codex")  # type: ignore[method-assign]
+        await a1.start()
+        assert recorded[0]["method"] == "thread/start"
+        assert recorded[0]["params"]["ephemeral"] is False
+        assert recorded[0]["params"]["developerInstructions"] == "Voice rules."
+        assert store.get("codex") == "thr-new"
+        await a1.close()
+
+        # Second start resumes saved thread ID.
+        a2 = CodexAppServerAdapter(system_prompt="Voice rules.", session_store=store, codex_home=codex_home, spawn_fn=_spawn)
+        a2.probe = lambda: (True, "/usr/bin/codex")  # type: ignore[method-assign]
+        await a2.start()
+        assert recorded[1]["method"] == "thread/resume"
+        assert recorded[1]["params"]["threadId"] == "thr-new"
+        await a2.close()
+
+        # If resume fails (e.g. deleted rollout), clears stale ID and falls back to thread/start.
+        fail_resume["flag"] = True
+        a3 = CodexAppServerAdapter(system_prompt="Voice rules.", session_store=store, codex_home=codex_home, spawn_fn=_spawn)
+        a3.probe = lambda: (True, "/usr/bin/codex")  # type: ignore[method-assign]
+        await a3.start()
+        assert recorded[2]["method"] == "thread/resume"
+        assert recorded[3]["method"] == "thread/start"
+        assert store.get("codex") == "thr-new"
+        await a3.close()
+
+    asyncio.run(_run())

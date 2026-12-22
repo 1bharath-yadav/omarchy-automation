@@ -7,10 +7,17 @@ import collections
 import json
 import os
 import shutil
+import uuid
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
 
+from voice_sessions import (
+    DEFAULT_VOICE_PROMPT,
+    VoiceSessionStore,
+    load_voice_prompt,
+    omp_voice_session_dir,
+)
 from voice_stdio import (
     DEFAULT_ABORT_TIMEOUT_SEC,
     MAX_LINE_BYTES,
@@ -25,6 +32,7 @@ from voice_stdio import read_jsonl_line as _read_jsonl_line
 from voice_stdio import stop_proc as _stop_proc
 
 __all__ = [
+    "DEFAULT_VOICE_PROMPT",
     "AgentBackend",
     "BackendError",
     "BackendNotInstalledError",
@@ -35,11 +43,6 @@ __all__ = [
     "create_backend",
     "prepare_codex_voice_home",
 ]
-
-DEFAULT_VOICE_PROMPT = (
-    "You are a concise voice assistant. Answer in plain spoken sentences. "
-    "Avoid markdown, tables, and long code blocks unless asked."
-)
 
 
 def _default_codex_voice_home() -> Path:
@@ -71,7 +74,9 @@ class OmpRpcAdapter:
         model: str | None = None,
         tools: str = "none",
         auto_approve: bool = False,
-        system_prompt: str = DEFAULT_VOICE_PROMPT,
+        system_prompt: str | None = None,
+        session_store: VoiceSessionStore | None = None,
+        session_dir: Path | None = None,
         binary: str = "omp",
         abort_timeout_sec: float = DEFAULT_ABORT_TIMEOUT_SEC,
         spawn_fn: Callable[..., Any] | None = None,
@@ -79,7 +84,10 @@ class OmpRpcAdapter:
         self.model = model
         self.tools = (tools or "none").strip()
         self.auto_approve = auto_approve
-        self.system_prompt = system_prompt
+        self.system_prompt = system_prompt if system_prompt is not None else load_voice_prompt()
+        self.session_store = session_store
+        self.session_dir = session_dir
+        self._session_id: str | None = None
         self.binary = binary
         self.abort_timeout_sec = abort_timeout_sec
         self._spawn_fn = spawn_fn or asyncio.create_subprocess_exec
@@ -105,11 +113,23 @@ class OmpRpcAdapter:
             "--no-context-files",
             "--no-rules",
             "--no-skills",
-            "--no-session",
             "--no-judge",
             "--no-spotlight",
-            "--system-prompt", self.system_prompt,
+            "--append-system-prompt", self.system_prompt,
         ]
+        if self.session_store is not None:
+            sdir = self.session_dir or omp_voice_session_dir()
+            saved = self.session_store.get("omp")
+            cmd.extend(["--session-dir", str(sdir)])
+            if saved:
+                self._session_id = saved
+                cmd.extend(["--resume", saved])
+            else:
+                self._session_id = str(uuid.uuid4())
+                cmd.extend(["--session-id", self._session_id])
+                self.session_store.set("omp", self._session_id)
+        else:
+            cmd.append("--no-session")
         if self.model:
             cmd.extend(["--model", self.model])
         if self.tools in ("", "none"):
@@ -248,6 +268,8 @@ class CodexAppServerAdapter:
         tools: str = "none",
         auto_approve: bool = False,
         effort: str = "low",
+        system_prompt: str | None = None,
+        session_store: VoiceSessionStore | None = None,
         binary: str = "codex",
         codex_home: Path | None = None,
         abort_timeout_sec: float = DEFAULT_ABORT_TIMEOUT_SEC,
@@ -257,6 +279,8 @@ class CodexAppServerAdapter:
         self.tools = (tools or "none").strip()
         self.auto_approve = auto_approve
         self.effort = effort
+        self.system_prompt = system_prompt if system_prompt is not None else load_voice_prompt()
+        self.session_store = session_store
         self.binary = binary
         self.codex_home = codex_home
         self.abort_timeout_sec = abort_timeout_sec
@@ -326,13 +350,30 @@ class CodexAppServerAdapter:
             await self._rpc_call("initialize", {"clientInfo": {"name": "oa-voice", "version": "1.0.0"}})
             sandbox = "read-only" if self.tools in ("", "none") else "workspace-write"
             approval = "never" if self.auto_approve else "on-request"
-            t_params: dict[str, Any] = {"ephemeral": True, "approvalPolicy": approval, "sandbox": sandbox}
+            common_params: dict[str, Any] = {
+                "approvalPolicy": approval,
+                "sandbox": sandbox,
+                "developerInstructions": self.system_prompt,
+            }
             if self.model:
-                t_params["model"] = self.model
-            res = await self._rpc_call("thread/start", t_params)
+                common_params["model"] = self.model
+
+            res: dict[str, Any] | None = None
+            saved_tid = self.session_store.get("codex") if self.session_store is not None else None
+            if saved_tid:
+                try:
+                    res = await self._rpc_call("thread/resume", {"threadId": saved_tid, **common_params})
+                except BackendError as exc:
+                    _log(f"codex thread/resume failed ({exc}); starting fresh thread")
+                    if self.session_store is not None:
+                        self.session_store.clear("codex")
+            if res is None:
+                res = await self._rpc_call("thread/start", {"ephemeral": False, **common_params})
             self._thread_id = str((res.get("thread") or {}).get("id") or "")
             if not self._thread_id:
                 raise BackendError("codex thread/start returned no thread id")
+            if self.session_store is not None:
+                self.session_store.set("codex", self._thread_id)
             self._settled.set()
             self._aborted = False
 
@@ -464,9 +505,10 @@ def create_backend(
     fallback: str = "omp",
 ) -> AgentBackend:
     """Instantiate configured backend after probing PATH availability."""
+    session_store = VoiceSessionStore()
     registry: dict[str, Callable[[], AgentBackend]] = {
-        "omp": lambda: OmpRpcAdapter(model=model, tools=tools, auto_approve=auto_approve),
-        "codex": lambda: CodexAppServerAdapter(model=model, tools=tools, auto_approve=auto_approve),
+        "omp": lambda: OmpRpcAdapter(model=model, tools=tools, auto_approve=auto_approve, session_store=session_store),
+        "codex": lambda: CodexAppServerAdapter(model=model, tools=tools, auto_approve=auto_approve, session_store=session_store),
         "claude": ClaudeStreamJsonAdapter,
     }
     choice = (backend or "codex").strip().lower()
