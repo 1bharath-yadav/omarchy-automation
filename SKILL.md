@@ -14,7 +14,7 @@ Notation: `{a|b}` = required choice, `[a|b]` = optional, `<x>` = value.
 
 ## Core Loop
 
-1. **Focus/launch fast:** Focus running windows with `omarchy hyprland focus app <app>`. To open any app, command, or plugin on the current workspace, open Spotlight via IPC (`omarchy-shell shell toggle io.github.maajix.spotlight '{}'`), then type + `Return`.
+1. **Focus/launch fast:** Focus running windows with `omarchy hyprland focus app <app>`. To open any app, command, or plugin on the current workspace, open Spotlight via IPC (`omarchy-shell shell toggle io.github.maajix.spotlight '{}'`), then type + `Enter`.
 2. **Ground:** Run `oa observe --ascii` (or `--find <q>`) to read element `<id>`s and `A1..H8` grid cells; add `--crop <id|cell> [--crop-only]` for a 512x512 close-up.
 3. **Act & batch:** Pass `--observe` (or `--expect-change`) to verify in one call. For multi-step flows, send one JSON script via `oa act run --stdin` or `oa annotate run --stdin` synchronized with `wait_text`, `--until-stable`, or `--wait-change`.
 
@@ -61,10 +61,10 @@ oa safety {status|rules}
 
 ```bash
 oa workspace 9
-omarchy-shell shell toggle io.github.maajix.spotlight '{}' && oa act run --stdin <<< '{"steps":[{"action":"type","text":"GenOffice"},{"action":"press","key":"Return"}]}'
+omarchy-shell shell toggle io.github.maajix.spotlight '{}' && oa act run --stdin <<< '{"steps":[{"action":"type","text":"GenOffice"},{"action":"press","key":"Enter"}]}'
 oa observe --ascii --find "Submit"
 oa act click --target 14 --observe --speed balanced
-oa act run --observe --stdin <<< '{"steps":[{"action":"click","target":14},{"action":"wait_text","text":"Ready","timeout_ms":1500},{"action":"paste","target":15,"text":"=SUM(A1:A5)"},{"action":"press","key":"Return"}]}'
+oa act run --observe --stdin <<< '{"steps":[{"action":"click","target":14},{"action":"wait_text","text":"Ready","timeout_ms":1500},{"action":"paste","target":15,"text":"=SUM(A1:A5)"},{"action":"press","key":"Enter"}]}'
 oa annotate run --stdin <<< '{"coord_space":"norm","anchor":"cell:C3","ops":[{"op":"style","color":"yellow"},{"op":"box","from":[0.05,0.05],"to":[0.95,0.95]},{"op":"arrow","from":[0.1,0.9],"to":[0.6,0.5]},{"op":"text","xy":[0.5,0.9],"text":"Label"}]}'
 ```
 
