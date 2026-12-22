@@ -150,8 +150,9 @@ flowchart LR
 <summary><b>⚙️ Companion Integrations & Config (<code>~/.config/omarchy-automation/rules.toml</code>)</b></summary>
 
 - **Wayscriber live drawing:** `annotate run --stdin` draws SVG paths, Beziers, arcs, polygons, and labels in transparent click-through mode with partial-stroke undo on abort; `annotate paste --image` restores the clipboard afterward.
-- **`omarchy-hud`:** Non-blocking status pills, Allow/Cancel prompts, and `SUPER + H` steering drawer.
-- **Local Phonon TTS (`tts-say`):** Socket-activated `ptts-proxy.socket` (`127.0.0.1:8880`, Vulkan on Iris Xe) auto-unloads after 15 min idle.
+- **`archer.oa-hud` (Handover 3D Tesseract + Single-Line Pill):** Dedicated Quickshell / `QtQuick3D` plugin (`ui/omarchy-shell-plugin/`, separate from `archer.hud`) connected to `$XDG_RUNTIME_DIR/oa/hud.sock`. Shows a transparent, borderless 4D tesseract with soft radial dark inverse vignette and neon center glow just below the bar; all loading/voice states live on the tesseract + monospace ASCII/Braille micro-glyphs, while the single-line auto-sizing pill opens only for real transcription/response text or guardrail/P1/error prompts.
+- **`oa-voice` (6-State Single-Source-of-Truth Voice Bridge):** Keeps one persistent `pw-record --raw` stream open across turns with adaptive hysteresis VAD (`320 ms` pre-roll, `>= 150 ms` start, `>= 1000 ms` silence auto-submit, `< 300 ms` blip discard, `12 s` initial / `7 s` follow-up `no_speech_timer`), headless `hex transcribe /dev/shm/oa-utt-*.wav` (zero overlapping Hex pill, zero History clutter), half-duplex PCM frame dropping during `PROCESSING`/`SPEAKING` (no desktop speaker muting/ducking), and `300 ms` post-TTS cooldown.
+- **`oa-lease` + Phonon TTS (`127.0.0.1:8880`):** 15-minute rolling warm session (`oa-session.target`) toggled with `SUPER + H` (wakes + starts listening; closes + interrupts cleanly). Direct chunked `audio/pcm` streaming to `pw-play` on Vulkan Iris Xe.
 - **Agent hooks:** `setup.sh` installs `SessionStart` hooks for Claude Code, Codex, and OpenCode, keeping [SKILL.md](./SKILL.md) synced.
 
 </details>
@@ -185,6 +186,10 @@ Env overrides: `OMARCHY_AUTOMATION_OCR_BACKEND=openvino|ort` (default `openvino`
 ## Design Docs
 
 - [Desktop Control Architecture](./docs/designs/omarchy-automation-desktop-control.md)
+- [On-Demand Warm Session Pool](./docs/designs/on-demand-warm-pool.md)
+- [Multi-Agent Voice Bridge](./docs/designs/multi-agent-voice-bridge.md)
+- [Handover 3D Tesseract Pill (`archer.oa-hud`)](./docs/designs/oa-handover-pill.md)
+- [UI Framework: Rune vs Quickshell](./docs/designs/ui-framework-rune-vs-quickshell.md)
 - [Interactive HUD & Dirty Crops](./docs/designs/skydive-interactive-hud-and-crops.md)
 - [HUD & Live Steering](./docs/designs/omarchy-hud-and-steering.md)
 - [Wayscriber Human Drawing](./docs/designs/wayscriber-human-drawing.md)

@@ -1,0 +1,145 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="760" viewBox="0 0 1280 760" font-family="Inter, system-ui, -apple-system, sans-serif">
+  <defs>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#1E242D" stroke-width="1"/>
+    </pattern>
+    <filter id="sh" x="-15%" y="-25%" width="130%" height="170%">
+      <feDropShadow dx="0" dy="8" stdDeviation="12" flood-color="#000000" flood-opacity="0.5"/>
+    </filter>
+    <linearGradient id="txtSheen" x1="0" x2="1" y1="0" y2="0">
+      <stop offset="0%" stop-color="#94A3B8"/>
+      <stop offset="40%" stop-color="#94A3B8"/>
+      <stop offset="52%" stop-color="#F8FAFC"/>
+      <stop offset="64%" stop-color="#94A3B8"/>
+      <stop offset="100%" stop-color="#94A3B8"/>
+    </linearGradient>
+    <linearGradient id="txtSheenWarn" x1="0" x2="1" y1="0" y2="0">
+      <stop offset="0%" stop-color="#CBD5E1"/>
+      <stop offset="46%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#CBD5E1"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1280" height="760" fill="#0F1216"/>
+  <rect width="1280" height="760" fill="url(#grid)" opacity="0.6"/>
+
+  <text x="56" y="54" fill="#F1F5F9" font-size="24" font-weight="600">archer.oa-hud — Single Auto-Sizing Pill System (One Surface Only)</text>
+  <text x="56" y="80" fill="#94A3B8" font-size="13.5">Fixed PanelWindow (704 px) + mask: Region { item: pill } · 24 px width buckets · OutCubic 180 ms · MultiEffect glyph shimmer (0 fps idle)</text>
+
+  <!-- 1. STANDBY -->
+  <g transform="translate(56, 122)">
+    <text x="0" y="0" fill="#94A3B8" font-size="11.5" font-weight="600" letter-spacing="0.08em">1. STANDBY · 52×26 · r=13 · 0 FPS · WlrLayer.Top</text>
+    <g transform="translate(0, 14)" filter="url(#sh)">
+      <rect width="84" height="36" rx="18" fill="#0B0D10" fill-opacity="0.92" stroke="#FFFFFF" stroke-opacity="0.10"/>
+      <circle cx="26" cy="18" r="4" fill="#64748B"/>
+      <path d="M50 15 L56 21 L62 15" fill="none" stroke="#94A3B8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+    <text x="108" y="37" fill="#64748B" font-size="12">Static dot · widens to 76×26 amber when lease TTL &lt; 2:00</text>
+  </g>
+
+  <!-- 2. ACTING / STREAMING + SHIMMER -->
+  <g transform="translate(56, 206)">
+    <text x="0" y="0" fill="#38BDF8" font-size="11.5" font-weight="600" letter-spacing="0.08em">2. PROCESSING / STREAMING RESPONSE · AUTO-WIDTH 96–680×28 · r=14 · WlrLayer.Overlay</text>
+    <g transform="translate(0, 14)" filter="url(#sh)">
+      <rect width="468" height="38" rx="19" fill="#0B0D10" fill-opacity="0.92" stroke="#38BDF8" stroke-opacity="0.30"/>
+      <circle cx="22" cy="19" r="8" fill="#38BDF8" opacity="0.18"/>
+      <circle cx="22" cy="19" r="4" fill="#38BDF8"/>
+      <text x="40" y="24" fill="url(#txtSheen)" font-size="13.5" font-weight="500">Checking your calendar and drafting a short reply…</text>
+      <text x="424" y="24" fill="#64748B" font-size="12" font-family="JetBrains Mono, monospace">0:04</text>
+    </g>
+    <text x="492" y="37" fill="#64748B" font-size="12">Sliding glyph sheen (1.6s InOutSine + 0.45s pause) · left-aligned text</text>
+  </g>
+
+  <!-- 3. VOICE + RESPONSE -->
+  <g transform="translate(56, 292)">
+    <text x="0" y="0" fill="#60A5FA" font-size="11.5" font-weight="600" letter-spacing="0.08em">3. VOICE SPEAKING / LISTENING · AUTO-WIDTH 128–680×30 · r=15</text>
+    <g transform="translate(0, 14)" filter="url(#sh)">
+      <rect width="412" height="40" rx="20" fill="#0B0D10" fill-opacity="0.92" stroke="#60A5FA" stroke-opacity="0.35"/>
+      <circle cx="22" cy="20" r="4" fill="#38BDF8"/>
+      <rect x="38" y="15" width="3.5" height="10" rx="1.75" fill="#60A5FA"/>
+      <rect x="45" y="10" width="3.5" height="20" rx="1.75" fill="#93C5FD"/>
+      <rect x="52" y="12" width="3.5" height="16" rx="1.75" fill="#60A5FA"/>
+      <rect x="59" y="16" width="3.5" height="8" rx="1.75" fill="#60A5FA"/>
+      <line x1="74" y1="10" x2="74" y2="30" stroke="#FFFFFF" stroke-opacity="0.12"/>
+      <text x="88" y="25" fill="url(#txtSheen)" font-size="13.5" font-weight="500">You have two meetings tomorrow morning.</text>
+      <circle cx="390" cy="20" r="12" fill="#FFFFFF" fill-opacity="0.08"/>
+      <path d="M385 15 L395 25 M395 15 L385 25" stroke="#E2E8F0" stroke-width="1.8" stroke-linecap="round"/>
+    </g>
+    <text x="436" y="39" fill="#64748B" font-size="12">True s16le PCM RMS (≤20 fps) · [×] barge-in mute</text>
+  </g>
+
+  <!-- 4. GUARDRAIL / PERMISSION (1-LINE RECT PILL WITH ✓ AND ✗) -->
+  <g transform="translate(56, 382)">
+    <text x="0" y="0" fill="#F59E0B" font-size="11.5" font-weight="600" letter-spacing="0.08em">4. GUARDRAIL / PERMISSION (SAME PILL · MORPHS TO RECT r=10 · 240–680×36)</text>
+    <g transform="translate(0, 14)" filter="url(#sh)">
+      <rect width="500" height="44" rx="11" fill="#0B0D10" fill-opacity="0.95" stroke="#F59E0B" stroke-opacity="0.60" stroke-width="1.5"/>
+      <text x="16" y="27" fill="#F59E0B" font-size="13">▲</text>
+      <text x="36" y="27" fill="#F1F5F9" font-size="13" font-family="JetBrains Mono, monospace">rm -rf ~/tmp/build-cache</text>
+      <line x1="414" y1="10" x2="414" y2="34" stroke="#FFFFFF" stroke-opacity="0.12"/>
+      <!-- Crossmark [✗] -->
+      <rect x="426" y="9" width="28" height="26" rx="7" fill="#FFFFFF" fill-opacity="0.06"/>
+      <path d="M434 17 L446 27 M446 17 L434 27" stroke="#CBD5E1" stroke-width="2" stroke-linecap="round"/>
+      <!-- Tickmark [✓] -->
+      <rect x="462" y="9" width="28" height="26" rx="7" fill="#F59E0B"/>
+      <path d="M470 22 L475 27 L483 17" fill="none" stroke="#0B0D10" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+    <text x="524" y="40" fill="#64748B" font-size="12">Esc/N active at 0ms · Enter/Y locked 300ms</text>
+    <text x="0" y="76" fill="#F59E0B" font-size="11.5">Safety rule: if command truncates past 2 lines @ 680 px, [✓] stays LOCKED until click/Space expands the same pill vertically (≤140 px) to show full text.</text>
+  </g>
+
+  <!-- 5. P1 INLINE CHOICE & SERVICE ERROR -->
+  <g transform="translate(56, 496)">
+    <text x="0" y="0" fill="#94A3B8" font-size="11.5" font-weight="600" letter-spacing="0.08em">5. P1 INLINE CHOICE &amp; DEGRADED ERROR (SAME PILL · r=10)</text>
+    <!-- P1 -->
+    <g transform="translate(0, 14)" filter="url(#sh)">
+      <rect width="460" height="42" rx="11" fill="#0B0D10" fill-opacity="0.94" stroke="#38BDF8" stroke-opacity="0.45"/>
+      <text x="16" y="26" fill="#94A3B8" font-size="12.5" font-weight="500">Target:</text>
+      <rect x="70" y="9" width="102" height="24" rx="6" fill="#38BDF8" fill-opacity="0.18"/>
+      <text x="80" y="25" fill="#7DD3FC" font-size="12" font-weight="600">1 Neovim</text>
+      <rect x="180" y="9" width="114" height="24" rx="6" fill="#1E242D"/>
+      <text x="190" y="25" fill="#CBD5E1" font-size="12">2 Chromium</text>
+      <rect x="302" y="9" width="106" height="24" rx="6" fill="#1E242D"/>
+      <text x="312" y="25" fill="#CBD5E1" font-size="12">3 foot</text>
+      <rect x="420" y="9" width="28" height="24" rx="6" fill="#FFFFFF" fill-opacity="0.06"/>
+      <path d="M429 16 L439 26 M439 16 L429 26" stroke="#94A3B8" stroke-width="1.8" stroke-linecap="round"/>
+    </g>
+    <!-- Error -->
+    <g transform="translate(500, 14)" filter="url(#sh)">
+      <rect width="340" height="42" rx="11" fill="#0B0D10" fill-opacity="0.94" stroke="#EF4444" stroke-opacity="0.55" stroke-width="1.5"/>
+      <circle cx="18" cy="21" r="4" fill="#EF4444"/>
+      <text x="32" y="26" fill="#FCA5A5" font-size="12.5" font-weight="500">TTS offline (:8880)</text>
+      <rect x="262" y="9" width="28" height="24" rx="6" fill="#FFFFFF" fill-opacity="0.06"/>
+      <text x="271" y="26" fill="#E2E8F0" font-size="13">↻</text>
+      <rect x="298" y="9" width="28" height="24" rx="6" fill="#FFFFFF" fill-opacity="0.06"/>
+      <path d="M307 16 L317 26 M317 16 L307 26" stroke="#94A3B8" stroke-width="1.8" stroke-linecap="round"/>
+    </g>
+  </g>
+
+  <!-- 6. EXPANDED INLINE SETTINGS (CLICK PILL) -->
+  <g transform="translate(56, 588)">
+    <text x="0" y="0" fill="#CBD5E1" font-size="11.5" font-weight="600" letter-spacing="0.08em">6. CLICK PILL → 2-ROW INLINE CONTROLS (SAME PILL · 520×78 · r=12)</text>
+    <g transform="translate(0, 14)" filter="url(#sh)">
+      <rect width="540" height="80" rx="12" fill="#0B0D10" fill-opacity="0.95" stroke="#FFFFFF" stroke-opacity="0.12"/>
+      <!-- Row 1 -->
+      <rect x="12" y="10" width="84" height="26" rx="6" fill="#38BDF8" fill-opacity="0.18"/>
+      <text x="24" y="27" fill="#7DD3FC" font-size="11.5" font-weight="600">codex ▾</text>
+      <rect x="104" y="10" width="90" height="26" rx="6" fill="#1E242D"/>
+      <text x="116" y="27" fill="#CBD5E1" font-size="11.5">tools: none</text>
+      <rect x="202" y="10" width="98" height="26" rx="6" fill="#1E242D"/>
+      <text x="214" y="27" fill="#CBD5E1" font-size="11.5">auto: off ▾</text>
+      <text x="318" y="27" fill="#94A3B8" font-size="11.5" font-family="JetBrains Mono, monospace">12:14 left</text>
+      <rect x="412" y="10" width="116" height="26" rx="6" fill="#1E242D" stroke="#FFFFFF" stroke-opacity="0.10"/>
+      <text x="434" y="27" fill="#E2E8F0" font-size="11.5" font-weight="500">Extend +15m</text>
+      <line x1="12" y1="44" x2="528" y2="44" stroke="#FFFFFF" stroke-opacity="0.06"/>
+      <!-- Row 2 -->
+      <text x="14" y="65" fill="#64748B" font-size="11.5" font-family="JetBrains Mono, monospace">Last: click(842,410) · 3s ago</text>
+      <rect x="372" y="50" width="156" height="24" rx="6" fill="#EF4444" fill-opacity="0.16" stroke="#EF4444" stroke-opacity="0.40"/>
+      <rect x="372" y="50" width="52" height="24" rx="6" fill="#EF4444" fill-opacity="0.28"/>
+      <text x="386" y="66" fill="#FCA5A5" font-size="11.5" font-weight="600">Hold to Stop (0.6s)</text>
+    </g>
+    <text x="566" y="46" fill="#64748B" font-size="12">Clicking pill during ACTING yields first, then expands.</text>
+    <text x="566" y="66" fill="#64748B" font-size="12">Hold-to-Stop sends STOP to lease.sock (stops full session).</text>
+  </g>
+
+  <text x="56" y="726" fill="#475569" font-size="11.5">Theme tokens strictly from Omarchy Commons.Color (popups.background, popups.text, muted, accent, warning, urgent) + Style.font.menuFamily + Style.space()</text>
+</svg>
