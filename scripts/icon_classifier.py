@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import ctypes
+import gc
 import json
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -13,10 +16,22 @@ from PIL import Image
 
 INPUT_SIZE = 224
 DEFAULT_BATCH_SIZE = 8
+DEFAULT_IDLE_TTL_SEC = 90.0
 # Calibrated against GenOffice Whiteboard monochrome toolbar icons with vocab-mean-centered embeddings.
 DEFAULT_ACCEPT_SIM = 0.125
 DEFAULT_UNCERTAIN_SIM = 0.085
 DEFAULT_MIN_MARGIN = 0.015
+
+
+def _trim_heap() -> None:
+    """Return freed glibc heap arenas to the OS after unloading OpenVINO models."""
+    gc.collect()
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        if hasattr(libc, "malloc_trim"):
+            libc.malloc_trim(0)
+    except OSError:
+        pass
 
 
 def default_siglip_dir() -> Path:
@@ -137,6 +152,7 @@ class SiglipIconClassifier:
         accept_sim: float = DEFAULT_ACCEPT_SIM,
         uncertain_sim: float = DEFAULT_UNCERTAIN_SIM,
         min_margin: float = DEFAULT_MIN_MARGIN,
+        idle_ttl_sec: float | None = None,
         model_path: Path | None = None,
     ) -> None:
         self.model_dir = model_dir or default_siglip_dir()
@@ -146,11 +162,30 @@ class SiglipIconClassifier:
         self.accept_sim = accept_sim
         self.uncertain_sim = uncertain_sim
         self.min_margin = min_margin
+        env_ttl = os.environ.get("OMARCHY_AUTOMATION_ICON_CLS_TTL_SEC")
+        self.idle_ttl_sec = (
+            idle_ttl_sec if idle_ttl_sec is not None else (float(env_ttl) if env_ttl else DEFAULT_IDLE_TTL_SEC)
+        )
         self._compiled: Any = None
         self._outputs: list[Any] = []
         self._infer_request: Any = None
         self._vocab_emb: np.ndarray | None = None
         self._labels: list[str] = []
+        self._last_used: float = 0.0
+
+    @property
+    def is_loaded(self) -> bool:
+        return self._compiled is not None and self._vocab_emb is not None
+
+    def maybe_unload(self, *, now: float | None = None) -> bool:
+        """Unload compiled OpenVINO state and trim heap if idle longer than idle_ttl_sec."""
+        if not self.is_loaded or self.idle_ttl_sec <= 0:
+            return False
+        ts = time.monotonic() if now is None else now
+        if (ts - self._last_used) >= self.idle_ttl_sec:
+            self.unload()
+            return True
+        return False
 
     def available(self) -> bool:
         if os.environ.get("OMARCHY_AUTOMATION_ICON_CLS", "auto").strip().lower() in ("0", "off", "false", "no"):
@@ -188,14 +223,19 @@ class SiglipIconClassifier:
         self._compiled = core.compile_model(model, device)
         self._outputs = list(self._compiled.outputs)
         self._infer_request = self._compiled.create_infer_request()
+        self._last_used = time.monotonic()
         return True
 
     def unload(self) -> None:
+        was_loaded = self._compiled is not None or self._vocab_emb is not None
         self._compiled = None
         self._outputs = []
         self._infer_request = None
         self._vocab_emb = None
         self._labels = []
+        self._last_used = 0.0
+        if was_loaded:
+            _trim_heap()
 
     def classify_crops(self, image: Image.Image, boxes: list[tuple[int, int, int, int]]) -> list[str]:
         """Classify a list of icon boxes; returns '' for abstained/unavailable entries."""
@@ -203,6 +243,7 @@ class SiglipIconClassifier:
             return []
         if not self._ensure_loaded():
             return [""] * len(boxes)
+        self._last_used = time.monotonic()
         assert self._vocab_emb is not None
         tensors = [preprocess_icon_crop(image, b) for b in boxes]
         embeds: list[np.ndarray] = []

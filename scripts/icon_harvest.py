@@ -11,7 +11,7 @@ from typing import Any
 import numpy as np
 from compositor import CompositorError, WindowInfo, image_px_to_logical, parse_ppm_rgb
 from grounding_layout import DetectedElement
-from icon_cache import IconCache, compute_dhash
+from icon_cache import IconCache, compute_dhash, compute_icon_vec
 from PIL import Image
 
 _SHORTCUT_RE = re.compile(r"\s*[\(\[]?((?:Ctrl|Alt|Shift|Meta|Cmd)\+[A-Za-z0-9]+|[A-Z0-9])[\)\]]?$")
@@ -197,8 +197,9 @@ def harvest_icon_tooltip(
         return None
     label, shortcut = cleaned
     dhash = icon_el.dhash or compute_dhash(base_img, icon_el.box)
+    vec = compute_icon_vec(base_img, icon_el.box)
     icon_el.dhash = dhash
-    icon_cache.store(dhash, win.app, label, shortcut)
+    icon_cache.store(dhash, win.app, label, shortcut, vec=vec)
     return f"{label} [{shortcut}]" if shortcut else label
 
 

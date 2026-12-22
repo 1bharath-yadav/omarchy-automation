@@ -81,3 +81,64 @@ def test_perception_calls_classifier_only_on_cache_misses(tmp_path: Path) -> Non
     # Zero-shot guesses must NEVER pollute ground-truth IconCache.
     assert cache.lookup(compute_dhash(img, (86, 16, 126, 56)), "genoffice") is None
     cache.close()
+
+
+def test_icon_vec_jitter_polarity_and_legacy_migration(tmp_path: Path) -> None:
+    import sqlite3
+
+    from icon_cache import compute_icon_vec
+
+    # Light icon with tight box
+    light = Image.new("RGB", (60, 60), (245, 245, 245))
+    dr = ImageDraw.Draw(light)
+    dr.rectangle((18, 18, 42, 42), outline=(20, 20, 20), width=3)
+
+    # Dark polarity + asymmetric YOLO box jitter (shifted/padded by 4-5px)
+    dark = Image.new("RGB", (60, 60), (24, 28, 34))
+    dr2 = ImageDraw.Draw(dark)
+    dr2.rectangle((18, 18, 42, 42), outline=(240, 240, 240), width=3)
+
+    # Distinct shape (diagonal X)
+    cross = Image.new("RGB", (60, 60), (245, 245, 245))
+    dr3 = ImageDraw.Draw(cross)
+    dr3.line((18, 18, 42, 42), fill=(20, 20, 20), width=3)
+    dr3.line((42, 18, 18, 42), fill=(20, 20, 20), width=3)
+
+    # Create legacy DB without `vec` column to verify automatic migration
+    db_path = tmp_path / "legacy_icons.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE icon_labels (dhash TEXT NOT NULL, app_class TEXT NOT NULL, "
+        "label TEXT NOT NULL, hits INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (dhash, app_class))"
+    )
+    conn.execute("INSERT INTO icon_labels VALUES ('0000000000000001', 'app', 'Legacy', 1)")
+    conn.commit()
+    conn.close()
+
+    cache = IconCache(db_path)
+    assert cache.lookup("0000000000000001", "app") == "Legacy"
+
+    v_light = compute_icon_vec(light, (10, 10, 50, 50))
+    assert len(v_light) == 16 * 16 * 2  # float16[256] = 512 bytes
+    cache.store("aaaaaaaaaaaaaaaa", "genoffice", "Rectangle", "R", vec=v_light)
+
+    v_dark_jitter = compute_icon_vec(dark, (8, 12, 52, 50))
+    # Force dHash miss to verify 16x16 cosine matcher resolves it cleanly
+    assert cache.lookup("ffffffffffffffff", "genoffice", vec=v_dark_jitter) == "Rectangle [R]"
+
+    v_cross = compute_icon_vec(cross, (10, 10, 50, 50))
+    assert cache.lookup("ffffffffffffffff", "genoffice", vec=v_cross) is None
+    cache.close()
+
+
+def test_siglip_classifier_lazy_unload_ttl(tmp_path: Path) -> None:
+    clf = SiglipIconClassifier(model_dir=tmp_path / "missing", idle_ttl_sec=90.0)
+    clf._compiled = object()
+    clf._vocab_emb = np.zeros((1, 4), dtype=np.float32)
+    clf._last_used = 100.0
+
+    assert clf.is_loaded is True
+    assert clf.maybe_unload(now=150.0) is False
+    assert clf.is_loaded is True
+    assert clf.maybe_unload(now=195.0) is True
+    assert clf.is_loaded is False

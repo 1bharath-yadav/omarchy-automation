@@ -27,7 +27,7 @@ from grounding_layout import (
     save_crop,
     sort_reading_order,
 )
-from icon_cache import IconCache, compute_dhash
+from icon_cache import IconCache, compute_dhash, compute_icon_vec
 from models import default_cache_dir, default_models_dir, verify_manifest
 from ov_ocr import create_rapidocr, run_adaptive_rec
 from PIL import Image
@@ -372,6 +372,8 @@ class PerceptionEngine:
     def _classify_uncached_icons(self, pil_img: Image.Image, elements: list[DetectedElement]) -> None:
         misses = [el for el in elements if el.kind == "icon" and not el.label]
         if not misses:
+            if self._icon_classifier is not None and hasattr(self._icon_classifier, "maybe_unload"):
+                self._icon_classifier.maybe_unload()
             return
         clf = self._get_icon_classifier()
         if clf is None:
@@ -412,7 +414,8 @@ class PerceptionEngine:
         for el in elements:
             if el.kind == "icon":
                 el.dhash = compute_dhash(pil_img, el.box)
-                cached_label = self._icon_cache.lookup(el.dhash, app_class)
+                vec = compute_icon_vec(pil_img, el.box)
+                cached_label = self._icon_cache.lookup(el.dhash, app_class, vec=vec)
                 if cached_label:
                     el.label = cached_label
         self._classify_uncached_icons(pil_img, elements)
@@ -456,6 +459,8 @@ class PerceptionEngine:
                 self._prev_hashes[window_key] = self._prev_hashes.pop(window_key)
                 if window_key in self._prev_rgb:
                     self._prev_rgb[window_key] = self._prev_rgb.pop(window_key)
+                if self._icon_classifier is not None and hasattr(self._icon_classifier, "maybe_unload"):
+                    self._icon_classifier.maybe_unload()
                 cache_hit = True
             else:
                 prev_rgb = self._prev_rgb.get(window_key)
@@ -499,7 +504,8 @@ class PerceptionEngine:
                     for el in elements:
                         if el.kind == "icon" and not el.dhash:
                             el.dhash = compute_dhash(pil_img, el.box)
-                            cached_label = self._icon_cache.lookup(el.dhash, app_class)
+                            vec = compute_icon_vec(pil_img, el.box)
+                            cached_label = self._icon_cache.lookup(el.dhash, app_class, vec=vec)
                             if cached_label:
                                 el.label = cached_label
                     enrich_neighbors(elements)

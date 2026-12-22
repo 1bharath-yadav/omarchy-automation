@@ -35,3 +35,13 @@ Measured on `i5-13500H` / Intel `Iris Xe` (`15.3 GB` RAM, `OpenVINO 2026.5.1`, `
 | `click_in_box` / `iou_50` / `ocr_cer` | `1.000` / `0.7778` / `0.000` | `1.000` / `0.7778` / `0.000` | identical |
 
 *(Raw JSON artifacts saved under `.artifacts/benchmarks/`.)*
+
+## Lazy-Unload TTL & 16×16 Inset Tight-Ink Cosine Matcher (2026-12-22)
+
+- **SigLIP 2 `maybe_unload()` + `malloc_trim(0)` (`idle_ttl_sec=90.0` default):**
+  `rss_before = 44.2 MB` → `rss_loaded = 520.9 MB (+476.7 MB)` → `rss_after_trim = 150.7 MB` (**`370.3 MB` reclaimed**, ~78%).
+- **16×16 inset tight-ink cosine (`inset=0.12, ink_thresh=35.0, min_cosine=0.90`, `512 B` `float16[256]`) vs `dHash` (`<= 4` bits) on 16 GenOffice Whiteboard toolbar icons:**
+  - `±3 px` asymmetric YOLO box jitter: `dHash = 6/16` vs **`cos16 = 13/16` (`median = 1.00`)**
+  - `0.8× → 1.0×` fractional scale roundtrip: `dHash = 15/16` vs `cos16 = 12/16` (`median = 0.95`)
+  - Distinct icon false positives (`120` pairs): `dHash = 0` vs `cos16 = 0` (`max_offdiag_cos = 0.826`)
+  - Cost: `0.218 ms/icon` (`compute_icon_vec`)
