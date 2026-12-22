@@ -84,3 +84,37 @@ def test_smart_manual_and_autonomous_modes() -> None:
 
     auto = SafetyPolicy(mode="autonomous")
     assert evaluate_gate(auto, app="kitty", label="DeleteRule").action == "allow"
+
+
+def test_daemon_execute_step_uses_evaluate_gate(tmp_path: Path) -> None:
+    from unittest.mock import MagicMock
+
+    from compositor import WindowInfo
+    from daemon import AutomationService
+    from steering import AuditLogger
+
+    win = WindowInfo(address="0x1", app="kitty", title="shell", x=0, y=0, w=800, h=600, workspace=1, focused=True)
+    comp = MagicMock()
+    comp.resolve_window.return_value = win
+    comp.list_windows.return_value = [win]
+    exe = MagicMock()
+    exe.press.return_value = None
+    policy = SafetyPolicy(mode="smart", deny_commands=("rm -rf /",))
+    svc = AutomationService(
+        compositor=comp,
+        executor=exe,
+        perception=MagicMock(),
+        policy=policy,
+        audit=AuditLogger(tmp_path / "audit.jsonl"),
+        hud=MagicMock(),
+        confirm_fn=lambda **_kw: False,
+    )
+    res = svc.execute_step({"action": "type", "text": "rm -rf /"}, manage_watcher=False)
+    assert res["status"] == "denied_by_policy"
+    assert "deny_command" in res["matched_rule"]
+    exe.type_text.assert_not_called()
+
+    svc.policy = SafetyPolicy(mode="manual")
+    res2 = svc.execute_step({"action": "type", "text": "hello"}, manage_watcher=False)
+    assert res2["status"] == "cancelled_by_user"
+    assert res2["matched_rule"] == "manual"

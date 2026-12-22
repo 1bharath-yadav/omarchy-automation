@@ -30,8 +30,8 @@ from safety import (
     AbortWatcher,
     SafetyPolicy,
     confirm_desktop_action,
+    evaluate_gate,
     load_policy,
-    match_destructive_pattern,
     match_privacy_zone,
     normalize_action_speed,
     resolve_app_rule,
@@ -385,8 +385,21 @@ class AutomationService:
         key_val = str(params.get("key") or "")
         if action == "press" and not target_el and key_val.strip().lower() in ("return", "enter") and cur_win:
             neighbor = f"{neighbor} {cur_win.title}".strip()
-        matched = match_destructive_pattern(self.policy, app=app_name, label=label, neighbor=neighbor, text=str(params.get("text") or ""), key=key_val)
-        if matched:
+        decision = evaluate_gate(
+            self.policy,
+            app=app_name,
+            title=cur_win.title if cur_win else "",
+            label=label,
+            neighbor=neighbor,
+            text=str(params.get("text") or ""),
+            key=key_val,
+        )
+        if decision.action == "deny":
+            status_code = "denied_privacy_zone" if decision.reason.startswith(("app:", "title:")) else "denied_by_policy"
+            self.audit.log("privacy_block", app=app_name, action=action, status="denied", target=(cur_win.title if cur_win else label)[:120], rule=decision.reason, window=win_addr or "")
+            return self.apply_strict({"status": status_code, "window": win_addr or "", "matched_rule": decision.reason})
+        if decision.action == "ask":
+            matched = decision.reason.split(":", 1)[-1]
             target_desc = label or neighbor or str(params.get("text") or key_val or matched)
             self.hud.banner(
                 state="waiting_confirm",
