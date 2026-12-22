@@ -58,3 +58,15 @@ Measured on `i5-13500H` / Intel `Iris Xe` (`15.3 GB` RAM, `OpenVINO 2026.5.1`, `
 | `scroll_shift_ms` (p50) | `110.296 ms` | `109.359 ms` | **`107.239 ms`** |
 | `peak_rss_mb` | `1738.9 MB` | `1738.5 MB` | **`1725.0 MB`** |
 | `click_in_box` / `iou_50` / `ocr_cer` | `1.000` / `0.7778` / `0.000` | `1.000` / `0.7778` / `0.000` | `1.000` / `0.7778` / `0.000` |
+
+## MobileCLIP2-S0 vs SigLIP 2 Base FP16 (2026-12-22, Rejected)
+
+Benchmarked `felixhrdyn/mobileclip2-s0-onnx` (`44 MB` vision, `243 MB` text, `256×256`, `512`-dim) against the same 16 GenOffice Whiteboard left-toolbar icons and 216-label vocabulary:
+
+| Model | Compile | Warm Batch-16 | RSS Delta | Top-1 | Top-3 | Median Gap |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **SigLIP 2 Base FP16** (`AUTO:GPU,CPU`, active) | `1095.7 ms` | **`330.5 ms` (`20.6 ms/icon`)** | `~285–477 MB` | **`9–10/16`** | **`12–13/16`** | **`0.011`** (centered) |
+| MobileCLIP2-S0 (`OV-CPU`) | `476.9 ms` | `408.8 ms` (`25.6 ms/icon`) | `+178.4 MB` | `0/16` | `2–3/16` | `0.002` / `0.006` |
+| MobileCLIP2-S0 (`OV-AUTO:GPU,CPU`) | `489.7 ms` | `617.7 ms` (`38.6 ms/icon`) | `+376.2 MB` | `0/16` | `2–3/16` | `0.002` / `0.006` |
+
+**Decision:** Keep `SigLIP 2 Base FP16` with idle-unload TTL (`90 s`) + `malloc_trim(0)`. Temporary download `/tmp/mobileclip2_s0_bench` removed.

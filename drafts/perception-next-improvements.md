@@ -18,7 +18,7 @@ Source: Gemini Neon audit on 2026-12-22 against `badc026` (i5-13500H, Intel Iris
 - **Check:** Compare OCR accuracy, spacing, latency, and whether CJK-suppression heuristics in `grounding_layout.py` can be simplified (while still keeping an opt-in CJK mode if needed).
 - **Prior-benchmark note:** `drafts/perception-speed-v2.md` recorded that earlier `en_PP-OCRv4_mobile_rec_onnx` and `en_PP-OCRv5_mobile_rec` tests were `1.5×–1.9×` slower and lost dotfiles in `benchmarks/EXPERIMENTS.md` — re-verify carefully against `ch_PP-OCRv4` before switching.
 
-### 2. Replace `dHash` with tight-ink 16×16 L2-normalized cosine matching in `icons.db`
+### 2. [DONE — `1d43ef3`] Replace `dHash` with tight-ink 16×16 L2-normalized cosine matching in `icons.db`
 - **Goal:** Cache hit rate & robustness to Hyprland `1.25×` fractional scaling / YOLO box-padding jitter.
 - **Current issue:** Same 14 GenOffice icons showed `Hamming 7–14` between static PNG blob and live `grim` capture.
 - **Mechanism (zero ML overhead):**
@@ -29,10 +29,10 @@ Source: Gemini Neon audit on 2026-12-22 against `badc026` (i5-13500H, Intel Iris
 - **Benchmark:** Compare hit rate and false-positive rate across live `grim` capture vs static PNG blob vs dark/light theme flip.
 
 ### 3. Reduce `1748 MB` peak RSS (two options to compare)
-- **Option A — Lazy load + idle unload TTL (60–120 s) + `libc.malloc_trim(0)`:** Load `SiglipIconClassifier` only on `icons.db` misses; after idle TTL, `del compiled_model`, `gc.collect()`, and call `ctypes.CDLL("libc.so.6").malloc_trim(0)` so glibc returns freed heap pages to Linux.
-- **Option B — Swap encoder to `MobileCLIP2-S0` (~12 M FastViT, ~22 MB FP16 / 43 MB FP32, 512-dim) or `MobileCLIP2-S2` (~70 MB FP16):** Check accuracy on our 216-label icon vocabulary and warm/cold RSS vs SigLIP 2 Base (`211 MB`).
+- **[DONE — `1d43ef3`] Option A — Lazy load + idle unload TTL (60–120 s) + `libc.malloc_trim(0)`:** Reclaimed `370.3 MB` (`520.9 MB` → `150.7 MB`, ~78%).
+- **[REJECTED — benchmarked]** Option B — `MobileCLIP2-S0` (`felixhrdyn/mobileclip2-s0-onnx`, `44 MB` vision): slower warm batch-16 (`408.8 ms` CPU / `617.7 ms` GPU vs `330.5 ms` SigLIP 2 Base FP16) and `0/16` top-1 / `2–3/16` top-3 on GenOffice Whiteboard icons. Keeping SigLIP 2 Base FP16 + idle unload TTL.
 
-### 4. Gate dirty-crop `icon_detect` by geometry + wire fallback on new icons
+### 4. [DONE — `49c04b1`] Gate dirty-crop `icon_detect` by geometry + wire fallback on new icons
 - **Goal:** Faster dirty-crop edits & consistent labels.
 - **Mechanism:**
   - Skip `icon_detect` when dirty crop is `<48×48` or text-line shaped (e.g. `h < 28` and `w > 120`); carry forward cached icons outside the dirty region.
