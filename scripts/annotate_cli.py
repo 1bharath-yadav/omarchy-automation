@@ -113,6 +113,12 @@ def register_annotate_parser(
     math_p.add_argument("--color", help="quick color")
     add_target_flags(math_p)
 
+    sw_p = ann_sub.add_parser("setup-wayscriber", help="check or merge clean-overlay settings into wayscriber config.toml", allow_abbrev=False)
+    sw_grp = sw_p.add_mutually_exclusive_group()
+    sw_grp.add_argument("--check", action="store_true", help="verify config.toml without editing (default)")
+    sw_grp.add_argument("--apply", action="store_true", help="back up and merge clean-overlay keys into config.toml")
+    sw_p.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="emit JSON instead of TOON")
+
     for name in ("undo", "redo"):
         up = ann_sub.add_parser(name, help=f"{name} strokes", allow_abbrev=False)
         up.add_argument("--steps", type=int, default=1, help="number of steps")
@@ -147,6 +153,17 @@ def handle_annotate(args: argparse.Namespace, *, rpc_call_fn: Any, emit_error_fn
     if not shape:
         emit_error_fn("annotate subcommand required (box|circle|line|arrow|text|sticky|path|poly|pen|marker|laser|eraser|paste|style|board|freeze|undo|redo|clear|hide|run)", as_json=args.json, help_cmd="omarchy-automation annotate --help")
         return 2
+
+    if shape == "setup-wayscriber":
+        from wayscriber_setup import apply_wayscriber_config, check_wayscriber_config
+
+        try:
+            res = apply_wayscriber_config() if getattr(args, "apply", False) else check_wayscriber_config()
+        except (OSError, ValueError) as exc:
+            emit_error_fn(f"setup-wayscriber failed: {exc}", as_json=args.json)
+            return 1
+        emit_result_fn(res, root_name="setup_wayscriber", as_json=args.json)
+        return 0 if res.get("in_sync") or getattr(args, "apply", False) else 1
 
     params: dict[str, Any] = {"shape": shape, "window": getattr(args, "window", None), "frame_id": getattr(args, "frame", None)}
     timeout = 30.0

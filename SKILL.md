@@ -47,9 +47,11 @@ oa act {type|paste} {--text <s>|--stdin} [--target <id>]   # type: --raw; paste:
 oa act press --key <chord> [--target <id>]
 oa act run {--stdin|--file <p>} [--observe] [--restore-focus] [--speed fast|balanced|deliberate]
 
-# Overlays (annotate run op keys: box|circle|line|arrow=from/to, text|sticky=xy/text, path=d, poly=center/radius/sides, paste=image, style=color)
+# Overlays (annotate run op keys: box|circle|line|arrow=from/to, text|sticky=xy/text, handwrite=text/box/style, math=latex/box/style, path=d, poly=center/radius/sides, paste=image, style=color)
 oa annotate {box|circle|line|arrow} {--target <id>|--cell <A1>|--from <loc> --to <loc>}
 oa annotate {text|sticky} {--target <id>|--cell <A1>} --text <s>
+oa annotate handwrite --text <s> --box <x,y,w,h> [--style tech|neat|script] [--speed fast|normal|slow] [--align left|center|right]
+oa annotate math --latex <s> --box <x,y,w,h> [--style tech|neat|script] [--speed fast|normal|slow]
 oa annotate run {--stdin|--file <p>}
 oa annotate {clear|hide|freeze|undo|redo}
 
@@ -80,4 +82,4 @@ oa annotate run --stdin <<< '{"coord_space":"norm","anchor":"cell:C3","ops":[{"o
 - **Bootstrap, memory (`mem-recall`/`mem-log`), `rules.toml`, & hardware:** [references/bootstrap-and-memory.md](references/bootstrap-and-memory.md)
 - **Omarchy OS routes & config:** `~/.agents/skills/omarchy/SKILL.md`
 - **2D/3D explainers & TTS:** `~/.agents/skills/omaviz/SKILL.md` (`omaviz-build`) · `tts-say "<s>"`
-- **More flags/subcommands:** `oa <cmd> --help` (`audit`, `run`, `setup`, `annotate path|paste|pen|marker|laser|eraser|board`)
+- **More flags/subcommands:** `oa <cmd> --help` (`audit`, `run`, `setup`, `annotate path|paste|pen|marker|laser|eraser|board|setup-wayscriber`)
