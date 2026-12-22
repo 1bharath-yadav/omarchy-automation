@@ -15,9 +15,8 @@ from voice_duplex import (
     DEFAULT_DUCK_VOLUME,
     DEFAULT_TTS_NODE_NAME,
     fade_out_pcm,
-    find_stream_node_id,
     last_pcm_sample,
-    set_stream_volume,
+    set_pid_volume,
 )
 
 DEFAULT_TTS_HOST = "127.0.0.1"
@@ -346,7 +345,6 @@ class PcmSpeaker:
         self.node_name = node_name
         self._spawn_fn = spawn_fn or asyncio.create_subprocess_exec
         self._proc: asyncio.subprocess.Process | None = None
-        self._node_id: str | None = None
         self._ducked = False
         self.bytes_written = 0
         self.last_sample = 0
@@ -360,7 +358,6 @@ class PcmSpeaker:
 
     async def _ensure_player(self) -> asyncio.subprocess.Process:
         if self._proc is None or self._proc.returncode is not None:
-            self._node_id = None
             self._ducked = False
             self._proc = await self._spawn_fn(
                 "pw-play", "--raw",
@@ -375,15 +372,11 @@ class PcmSpeaker:
         return self._proc
 
     async def set_ducked(self, ducked: bool, *, volume: float = DEFAULT_DUCK_VOLUME) -> bool:
-        """Smoothly duck or restore live pw-play stream volume without SIGSTOP XRUNs."""
+        """Smoothly duck or restore live pw-play stream volume by PID without XRUNs."""
         if self._proc is None or self._proc.returncode is not None:
             return False
-        if self._node_id is None:
-            self._node_id = await find_stream_node_id(self.node_name)
-        if not self._node_id:
-            return False
         target = volume if ducked else 1.0
-        ok = await set_stream_volume(self._node_id, target)
+        ok = await set_pid_volume(self._proc.pid, target)
         if ok:
             self._ducked = ducked
         return ok
@@ -424,7 +417,6 @@ class PcmSpeaker:
     async def finish(self) -> None:
         proc = self._proc
         self._proc = None
-        self._node_id = None
         self.current_raw_rms = 0.0
         self._ducked = False
         if proc is None:
@@ -440,7 +432,6 @@ class PcmSpeaker:
         proc = self._proc
         last_s = self.last_sample
         self._proc = None
-        self._node_id = None
         self.current_raw_rms = 0.0
         self.last_sample = 0
         self._ducked = False

@@ -202,35 +202,12 @@ def detect_output_is_headset() -> bool:
         return False
 
 
-async def find_stream_node_id(node_name: str = DEFAULT_TTS_NODE_NAME) -> str | None:
-    """Locate the numeric PipeWire node ID for an active playback stream by node.name."""
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "pw-dump",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout=1.0)
-        if proc.returncode != 0:
-            return None
-        nodes = json.loads(out.decode("utf-8", errors="replace"))
-        for obj in nodes:
-            if obj.get("type") != "PipeWire:Interface:Node":
-                continue
-            props = ((obj.get("info") or {}).get("props") or {})
-            if props.get("node.name") == node_name and obj.get("id") is not None:
-                return str(obj["id"])
-    except (OSError, TimeoutError, json.JSONDecodeError):
-        return None
-    return None
-
-
-async def set_stream_volume(node_id: str, volume: float) -> bool:
-    """Adjust a PipeWire stream's linear volume via wpctl without pausing/XRUNs."""
+async def set_pid_volume(pid: int, volume: float) -> bool:
+    """Adjust a PipeWire stream's linear volume directly by PID (zero pw-dump scraping/XRUNs)."""
     vol = max(0.0, min(1.5, float(volume)))
     try:
         proc = await asyncio.create_subprocess_exec(
-            "wpctl", "set-volume", str(node_id), f"{vol:.2f}",
+            "wpctl", "set-volume", "--pid", str(int(pid)), f"{vol:.2f}",
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
         )
