@@ -202,12 +202,15 @@ class CliTests(unittest.TestCase):
         self.assertIn("mem-recall", skill)
         self.assertIn("references/bootstrap-and-memory.md", skill)
         self.assertIn("Alt+a", skill)
-        self.assertIn("act paste", skill)
+        self.assertIn("{type|paste}", skill)
         self.assertIn("oa workspace 9", skill)
         self.assertIn("--crop-only", skill)
         self.assertIn("--until-stable", skill)
-        self.assertIn("daemon interrupt", skill)
+        self.assertIn("interrupt", skill)
         self.assertIn('"op":"box"', skill)
+        self.assertNotIn("omarchy-hud", skill)
+        self.assertNotIn("AT-SPI", skill)
+        self.assertNotIn("hyprctl", skill)
 
         with patch("compositor.HyprlandCompositor") as comp_cls:
             comp_inst = comp_cls.return_value
