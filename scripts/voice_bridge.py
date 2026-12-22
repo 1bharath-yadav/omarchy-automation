@@ -135,6 +135,7 @@ class VoiceBridge:
                 self.backend_name,
                 model=os.environ.get("OA_VOICE_MODEL") or None,
                 tools=os.environ.get("OA_VOICE_TOOLS", "none"),
+                sandbox=os.environ.get("OA_VOICE_SANDBOX", "auto"),
                 auto_approve=os.environ.get("OA_VOICE_AUTO_APPROVE", "0").lower() in ("1", "true", "yes"),
                 oa_session_id=self.session_id,
                 on_event=self._on_backend_event,

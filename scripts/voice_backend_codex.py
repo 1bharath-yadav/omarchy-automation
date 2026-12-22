@@ -27,6 +27,20 @@ from voice_stdio import read_jsonl_line as _read_jsonl_line
 from voice_stdio import stop_proc as _stop_proc
 
 
+def normalize_codex_sandbox(value: str | bool | None, *, tools: str = "none") -> str:
+    """Map OA_VOICE_SANDBOX values (false/off/none/read-only/workspace-write/auto) to Codex SandboxMode."""
+    if value is False:
+        return "danger-full-access"
+    raw = str(value or "auto").strip().lower()
+    if raw in ("false", "0", "off", "none", "disabled", "no", "full-access", "danger-full-access"):
+        return "danger-full-access"
+    if raw in ("workspace-write", "read-only"):
+        return raw
+    if raw in ("auto", "true", "1", "on", "default"):
+        return "read-only" if (tools or "none").strip() in ("", "none") else "workspace-write"
+    raise ValueError(f"unknown sandbox mode {value!r}; expected false, read-only, workspace-write, danger-full-access, or auto")
+
+
 class CodexAppServerAdapter:
     """Adapter for `codex app-server --listen stdio://` (codex-cli 0.179.0 verified schema)."""
 
@@ -37,6 +51,7 @@ class CodexAppServerAdapter:
         *,
         model: str | None = None,
         tools: str = "none",
+        sandbox: str | bool = "auto",
         auto_approve: bool = False,
         effort: str = "low",
         system_prompt: str | None = None,
@@ -51,6 +66,7 @@ class CodexAppServerAdapter:
     ) -> None:
         self.model = model
         self.tools = (tools or "none").strip()
+        self.sandbox = sandbox
         self.auto_approve = auto_approve
         self.effort = effort
         self.system_prompt = system_prompt if system_prompt is not None else load_voice_prompt()
@@ -125,7 +141,7 @@ class CodexAppServerAdapter:
             self._stderr_buf.clear()
             self._stderr_task = asyncio.create_task(_drain_stderr(self._proc.stderr, self._stderr_buf, "codex"))
             await self._rpc_call("initialize", {"clientInfo": {"name": "oa-voice", "version": "1.0.0"}})
-            sandbox = "read-only" if self.tools in ("", "none") else "workspace-write"
+            sandbox = normalize_codex_sandbox(self.sandbox, tools=self.tools)
             approval = "never" if self.auto_approve else "on-request"
             common_params: dict[str, Any] = {
                 "approvalPolicy": approval,

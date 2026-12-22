@@ -280,6 +280,7 @@ def create_backend(
     *,
     model: str | None = None,
     tools: str = "none",
+    sandbox: str | bool = "auto",
     auto_approve: bool = False,
     fallback: str = "omp",
     oa_session_id: str | None = None,
@@ -294,7 +295,7 @@ def create_backend(
             session_store=session_store, on_event=on_event,
         ),
         "codex": lambda: CodexAppServerAdapter(
-            model=model, tools=tools, auto_approve=auto_approve,
+            model=model, tools=tools, sandbox=sandbox, auto_approve=auto_approve,
             session_store=session_store, oa_session_id=oa_session_id,
             on_event=on_event, on_approval=on_approval,
         ),

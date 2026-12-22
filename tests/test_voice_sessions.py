@@ -159,6 +159,22 @@ def test_codex_start_persists_resumes_and_falls_back(tmp_path: Path) -> None:
         assert store.get_for_session("sess-stale", "codex") == "thr-new"
         await a6.close()
 
+        # Setting sandbox="false" disables bwrap (danger-full-access) and invalidates workspace-write thread.
+        a7 = CodexAppServerAdapter(
+            tools="bash",
+            sandbox="false",
+            system_prompt="Updated voice rules with oa observe.",
+            session_store=store,
+            oa_session_id="sess-stale",
+            codex_home=codex_home,
+            spawn_fn=_spawn,
+        )
+        a7.probe = lambda: (True, "/usr/bin/codex")  # type: ignore[method-assign]
+        await a7.start()
+        assert recorded[7]["method"] == "thread/start"
+        assert recorded[7]["params"]["sandbox"] == "danger-full-access"
+        await a7.close()
+
     asyncio.run(_run())
 
 
