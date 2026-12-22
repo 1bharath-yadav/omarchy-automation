@@ -169,3 +169,57 @@ def test_canonical_session_log_list_and_summary(tmp_path: Path) -> None:
     summary = recent_session_summary("abc123", log_dir=log_dir)
     assert "user: Check disk space" in summary
     assert "assistant: You have 42 GB free." in summary
+
+    # Truncated JSONL tail line is tolerated cleanly.
+    (log_dir / "abc123.jsonl").write_text(
+        (log_dir / "abc123.jsonl").read_text(encoding="utf-8") + '{"ts":1,"role":"assista',
+        encoding="utf-8",
+    )
+    assert list_session_logs(log_dir)[0]["turns"] == 2
+
+
+def test_active_session_id_persists(tmp_path: Path) -> None:
+    store = VoiceSessionStore(tmp_path / "sessions.json")
+    assert store.get_active_session_id() is None
+    store.set_active_session_id("sess-42")
+    assert store.get_active_session_id() == "sess-42"
+
+
+def test_hud_gate_client_approve_and_timeout_clear(tmp_path: Path) -> None:
+    from voice_hud_gate import HudGateClient
+
+    sock_path = tmp_path / "hud.sock"
+    mode = {"reply": True}
+    cleared: list[dict[str, Any]] = []
+
+    async def _server(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        while True:
+            raw = await reader.readline()
+            if not raw:
+                break
+            msg = json.loads(raw.decode("utf-8"))
+            if msg.get("t") == "gate":
+                if msg.get("kind") == "clear":
+                    cleared.append(msg)
+                elif mode["reply"]:
+                    writer.write((json.dumps({"t": "gate_reply", "id": msg["id"], "value": "approve"}) + "\n").encode("utf-8"))
+                    await writer.drain()
+        writer.close()
+
+    async def _run() -> None:
+        srv = await asyncio.start_unix_server(_server, path=str(sock_path))
+        try:
+            client = HudGateClient(sock_path=sock_path, timeout_sec=0.15, turn_id_fn=lambda: 1)
+            assert await client.request_approval("42", "rm foo", turn_id=1) is True
+            assert cleared == []
+
+            # Timeout defaults to False and clears stale gate on HUD.
+            mode["reply"] = False
+            assert await client.request_approval("43", "rm bar", turn_id=1) is False
+            await asyncio.sleep(0.05)
+            assert len(cleared) == 1
+        finally:
+            srv.close()
+            await srv.wait_closed()
+
+    asyncio.run(_run())

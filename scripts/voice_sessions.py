@@ -48,6 +48,20 @@ def omp_voice_session_dir() -> Path:
     return path
 
 
+def prepare_codex_voice_home(target: Path | None = None) -> Path:
+    """Create a 0700 isolated CODEX_HOME outside /tmp with only auth.json symlinked."""
+    data = os.environ.get("XDG_DATA_HOME")
+    base = Path(data) if data else (Path.home() / ".local" / "share")
+    home = target or (base / "omarchy-automation" / "codex-voice-home")
+    home.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(home, 0o700)
+    src_auth = Path.home() / ".codex" / "auth.json"
+    dst_auth = home / "auth.json"
+    if src_auth.is_file() and not dst_auth.exists() and not dst_auth.is_symlink():
+        dst_auth.symlink_to(src_auth)
+    return home
+
+
 def load_voice_prompt(path: Path | None = None) -> str:
     """Load custom voice system prompt if present and non-empty, else DEFAULT_VOICE_PROMPT."""
     target = path or default_voice_prompt_path()
@@ -76,9 +90,21 @@ class VoiceSessionStore:
     def _save(self, data: dict[str, Any]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        with tmp.open("w", encoding="utf-8") as fh:
+            fh.write(json.dumps(data, indent=2, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
         os.chmod(tmp, 0o600)
         os.replace(tmp, self.path)
+
+    def get_active_session_id(self) -> str | None:
+        val = self._load().get("_active_session_id")
+        return val.strip() if isinstance(val, str) and val.strip() else None
+
+    def set_active_session_id(self, session_id: str) -> None:
+        data = self._load()
+        data["_active_session_id"] = session_id
+        self._save(data)
 
     def get(self, backend: str) -> str | None:
         entry = self._load().get(backend)
@@ -141,6 +167,24 @@ def append_session_turn(
     return path
 
 
+def _safe_parse_jsonl_lines(path: Path) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    try:
+        for ln in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = ln.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+            except json.JSONDecodeError:
+                continue  # Ignore truncated tail line after power loss.
+            if isinstance(obj, dict):
+                items.append(obj)
+    except OSError:
+        return []
+    return items
+
+
 def list_session_logs(log_dir: Path | None = None, *, limit: int = 20) -> list[dict[str, Any]]:
     """Return newest canonical session logs with turn count and last timestamp."""
     target_dir = log_dir or default_sessions_log_dir()
@@ -149,17 +193,14 @@ def list_session_logs(log_dir: Path | None = None, *, limit: int = 20) -> list[d
     files = sorted(target_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)[:limit]
     items: list[dict[str, Any]] = []
     for p in files:
-        try:
-            lines = [ln for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
-            last = json.loads(lines[-1]) if lines else {}
-            items.append({
-                "session_id": p.stem,
-                "turns": len(lines),
-                "backend": last.get("backend", ""),
-                "updated_at": last.get("ts", round(p.stat().st_mtime, 1)),
-            })
-        except (OSError, json.JSONDecodeError):
-            continue
+        records = _safe_parse_jsonl_lines(p)
+        last = records[-1] if records else {}
+        items.append({
+            "session_id": p.stem,
+            "turns": len(records),
+            "backend": last.get("backend", ""),
+            "updated_at": last.get("ts", round(p.stat().st_mtime, 1)),
+        })
     return items
 
 
@@ -169,15 +210,11 @@ def recent_session_summary(session_id: str, *, log_dir: Path | None = None, max_
     path = target_dir / f"{session_id}.jsonl"
     if not path.is_file():
         return ""
-    try:
-        lines = [ln for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()][-max_turns:]
-        parts = []
-        for ln in lines:
-            obj = json.loads(ln)
-            role = obj.get("role", "user")
-            txt = str(obj.get("text", "")).strip().replace("\n", " ")[:120]
-            if txt:
-                parts.append(f"{role}: {txt}")
-        return " | ".join(parts)
-    except (OSError, json.JSONDecodeError):
-        return ""
+    records = _safe_parse_jsonl_lines(path)[-max_turns:]
+    parts = []
+    for obj in records:
+        role = obj.get("role", "user")
+        txt = str(obj.get("text", "")).strip().replace("\n", " ")[:120]
+        if txt:
+            parts.append(f"{role}: {txt}")
+    return " | ".join(parts)

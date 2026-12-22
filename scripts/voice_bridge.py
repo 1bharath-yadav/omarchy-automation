@@ -2,12 +2,8 @@
 
 from __future__ import annotations
 
-import argparse
 import asyncio
-import json
 import os
-import signal
-import socket
 import sys
 import time
 import uuid
@@ -17,13 +13,15 @@ from typing import Any
 from hud_hub import publish_hud_event
 from lease_client import touch_lease, wake_lease
 from voice_backends import AgentBackend, BackendError, create_backend
+from voice_hud_gate import HudGateClient
+from voice_ipc import cli_main, notify_voice_interrupt, voice_socket_path
 from voice_sessions import (
     VoiceSessionStore,
     append_session_turn,
     list_session_logs,
     recent_session_summary,
 )
-from voice_stdio import format_meter
+from voice_stdio import AgentEvent, format_meter
 from voice_tts import (
     DEFAULT_TTS_HOST,
     DEFAULT_TTS_PORT,
@@ -34,31 +32,14 @@ from voice_tts import (
 )
 from voice_vad import SpeechEndpointDetector, run_persistent_mic_vad, write_wav_file
 
+__all__ = ["VoiceBridge", "main", "notify_voice_interrupt", "voice_socket_path"]
+
 HEARTBEAT_INTERVAL_SEC = 60.0
 INITIAL_NO_SPEECH_MS = 12_000.0
 FOLLOWUP_NO_SPEECH_MS = 7_000.0
 POST_TTS_COOLDOWN_SEC = 0.30
+PROCESSING_WATCHDOG_SEC = 30.0
 ERROR_RECOVER_SEC = 1.5
-
-
-def voice_socket_path() -> Path:
-    runtime = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
-    return Path(runtime) / "oa" / "voice.sock"
-
-
-def notify_voice_interrupt(*, sock_path: Path | None = None, timeout: float = 0.05) -> bool:
-    """Fire-and-forget interrupt sent by AbortWatcher on Esc x2; never raises."""
-    target = sock_path or voice_socket_path()
-    if not target.exists():
-        return False
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as cli:
-            cli.settimeout(timeout)
-            cli.connect(str(target))
-            cli.sendall(b'{"cmd":"interrupt"}\n')
-        return True
-    except OSError:
-        return False
 
 
 def _log(msg: str) -> None:
@@ -105,8 +86,12 @@ class VoiceBridge:
         self.state = "IDLE"
         self.turn_id = 0
         self.backend_name = os.environ.get("OA_VOICE_BACKEND", "codex").strip().lower()
-        self.session_id = uuid.uuid4().hex[:12]
         self._session_store = VoiceSessionStore()
+        self.session_id = self._session_store.get_active_session_id() or uuid.uuid4().hex[:12]
+        if self._hud_enabled:
+            self._session_store.set_active_session_id(self.session_id)
+        self._gate_client = HudGateClient(turn_id_fn=lambda: self.turn_id)
+        self._active_watchdog: asyncio.Timeout | None = None
         self._handoff_note = ""
         self._cmd_lock = asyncio.Lock()
         self._vad = SpeechEndpointDetector(max_initial_silence_ms=INITIAL_NO_SPEECH_MS)
@@ -135,6 +120,20 @@ class VoiceBridge:
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
 
+    def _on_backend_event(self, event: AgentEvent) -> None:
+        if self._active_watchdog is not None and event.kind in ("tool_start", "text_delta"):
+            self._active_watchdog.reschedule(asyncio.get_running_loop().time() + PROCESSING_WATCHDOG_SEC)
+
+    async def _on_backend_approval(self, req_id: str, cmd_str: str) -> bool:
+        wd = self._active_watchdog
+        if wd is not None:
+            wd.reschedule(None)  # Pause watchdog while waiting on human decision.
+        try:
+            return await self._gate_client.request_approval(req_id, cmd_str, turn_id=self.turn_id)
+        finally:
+            if wd is not None and not wd.expired():
+                wd.reschedule(asyncio.get_running_loop().time() + PROCESSING_WATCHDOG_SEC)
+
     def _ensure_backend(self) -> AgentBackend:
         if self.backend is None:
             self.backend = create_backend(
@@ -142,6 +141,8 @@ class VoiceBridge:
                 model=os.environ.get("OA_VOICE_MODEL") or None,
                 tools=os.environ.get("OA_VOICE_TOOLS", "none"),
                 auto_approve=os.environ.get("OA_VOICE_AUTO_APPROVE", "0").lower() in ("1", "true", "yes"),
+                on_event=self._on_backend_event,
+                on_approval=self._on_backend_approval,
             )
         return self.backend
 
@@ -310,26 +311,32 @@ class VoiceBridge:
         tts_task = asyncio.create_task(_tts_consumer())
         streamed = ""
         reply_chunks: list[str] = []
+        turn_logged = False
         prompt_text = f"[Prior context: {self._handoff_note}]\n{text}" if self._handoff_note else text
         self._handoff_note = ""
         if self._hud_enabled:
             append_session_turn(self.session_id, role="user", text=text, backend=backend.name)
         try:
             await self._touch_fn()
-            async for delta in backend.send_user(prompt_text, turn_id=my_turn):
-                if self.turn_id != my_turn:
-                    return
-                if ttft_ms is None:
-                    ttft_ms = (time.monotonic() - t0) * 1000.0
-                reply_chunks.append(delta)
-                streamed = (streamed + delta)[-140:]
-                self._emit_hud({
-                    "t": "state",
-                    "voice": "SPEAKING" if self.state == "SPEAKING" else "PROCESSING",
-                    "text": streamed,
-                })
-                for sent in chunker.feed(delta):
-                    await q.put(sent)
+            loop = asyncio.get_running_loop()
+            async with asyncio.timeout(PROCESSING_WATCHDOG_SEC) as watchdog:
+                self._active_watchdog = watchdog
+                async for delta in backend.send_user(prompt_text, turn_id=my_turn):
+                    if self.turn_id != my_turn:
+                        return
+                    watchdog.reschedule(loop.time() + PROCESSING_WATCHDOG_SEC)
+                    if ttft_ms is None:
+                        ttft_ms = (time.monotonic() - t0) * 1000.0
+                    reply_chunks.append(delta)
+                    streamed = (streamed + delta)[-140:]
+                    self._emit_hud({
+                        "t": "state",
+                        "voice": "SPEAKING" if self.state == "SPEAKING" else "PROCESSING",
+                        "text": streamed,
+                    })
+                    for sent in chunker.feed(delta):
+                        await q.put(sent)
+            self._active_watchdog = None
             if self.turn_id == my_turn:
                 for sent in chunker.flush():
                     await q.put(sent)
@@ -345,7 +352,8 @@ class VoiceBridge:
             meter_line = format_meter(self.last_metrics)
             if meter_line:
                 self._emit_hud({"t": "meter", "text": meter_line, **self.last_metrics})
-            if self._hud_enabled and reply_chunks:
+            if self._hud_enabled and reply_chunks and not turn_logged:
+                turn_logged = True
                 append_session_turn(
                     self.session_id,
                     role="assistant",
@@ -360,15 +368,26 @@ class VoiceBridge:
                 elif self.turn_id == my_turn:
                     self._set_state("IDLE", text="")
         except asyncio.CancelledError:
+            partial = "".join(reply_chunks).strip()
+            if self._hud_enabled and partial and not turn_logged:
+                turn_logged = True
+                append_session_turn(
+                    self.session_id,
+                    role="assistant",
+                    text=partial,
+                    backend=backend.name,
+                    interrupted=True,
+                )
             await self.speaker.abort()
             tts_task.cancel()
             raise
-        except (BackendError, OSError, RuntimeError) as exc:
+        except (BackendError, OSError, RuntimeError, TimeoutError) as exc:
             await self.speaker.abort()
             tts_task.cancel()
             if self.turn_id == my_turn:
-                await self._recover_from_error(my_turn, str(exc))
+                await self._recover_from_error(my_turn, str(exc) or "agent stalled")
         finally:
+            self._active_watchdog = None
             hb.cancel()
 
     async def cmd_start(self) -> dict[str, Any]:
@@ -428,6 +447,8 @@ class VoiceBridge:
                 self.backend = None
             self._session_store.clear(self.backend_name)
             self.session_id = uuid.uuid4().hex[:12]
+            if self._hud_enabled:
+                self._session_store.set_active_session_id(self.session_id)
             self._handoff_note = ""
             return {"ok": True, "session_id": self.session_id, "backend": self.backend_name}
 
@@ -470,74 +491,8 @@ class VoiceBridge:
             await self.backend.close()
 
 
-async def _serve_async(sock_path: Path) -> None:
-    sock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    sock_path.unlink(missing_ok=True)
-    bridge = VoiceBridge()
-    stop_event = asyncio.Event()
-
-    async def _client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        try:
-            raw = await asyncio.wait_for(reader.readline(), timeout=5.0)
-            if not raw:
-                return
-            req = json.loads(raw.decode("utf-8"))
-            resp = await bridge.handle_command(str(req.get("cmd") or ""), arg=str(req.get("arg") or ""))
-            writer.write((json.dumps(resp, separators=(",", ":")) + "\n").encode("utf-8"))
-            await writer.drain()
-        except (OSError, TimeoutError, json.JSONDecodeError, ValueError) as exc:
-            try:
-                writer.write((json.dumps({"ok": False, "error": str(exc)}) + "\n").encode("utf-8"))
-                await writer.drain()
-            except OSError:
-                pass
-        finally:
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except OSError:
-                pass
-
-    server = await asyncio.start_unix_server(_client, path=str(sock_path))
-    os.chmod(sock_path, 0o600)
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(sig, stop_event.set)
-    try:
-        await stop_event.wait()
-    finally:
-        server.close()
-        await server.wait_closed()
-        await bridge.shutdown()
-        sock_path.unlink(missing_ok=True)
-
-
-def _send_cli_cmd(cmd: str, sock_path: Path, *, arg: str = "") -> int:
-    if not sock_path.exists():
-        print(json.dumps({"ok": False, "error": f"voice socket missing: {sock_path}"}))
-        return 1
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as cli:
-        cli.settimeout(25.0)
-        cli.connect(str(sock_path))
-        payload: dict[str, str] = {"cmd": cmd}
-        if arg:
-            payload["arg"] = arg
-        cli.sendall((json.dumps(payload) + "\n").encode("utf-8"))
-        resp = cli.makefile("r", encoding="utf-8").readline().strip()
-        print(resp)
-        return 0 if '"ok":true' in resp or '"ok": true' in resp else 1
-
-
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="voice_bridge")
-    parser.add_argument("action", choices=("serve", "start", "stop", "toggle", "interrupt", "status", "new", "sessions", "switch"))
-    parser.add_argument("arg", nargs="?", default="")
-    parser.add_argument("--socket", type=Path, default=voice_socket_path())
-    args = parser.parse_args(argv)
-    if args.action == "serve":
-        asyncio.run(_serve_async(args.socket))
-        return 0
-    return _send_cli_cmd(args.action, args.socket, arg=args.arg)
+    return cli_main(VoiceBridge, argv)
 
 
 if __name__ == "__main__":
