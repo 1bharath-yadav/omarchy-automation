@@ -155,3 +155,17 @@ def test_agent_event_meter_and_approval_callback() -> None:
         assert events[0].meta["id"] == "r7"
 
     asyncio.run(_run())
+
+
+def test_canonical_session_log_list_and_summary(tmp_path: Path) -> None:
+    from voice_sessions import append_session_turn, list_session_logs, recent_session_summary
+
+    log_dir = tmp_path / "sessions"
+    append_session_turn("abc123", role="user", text="Check disk space", backend="codex", log_dir=log_dir)
+    append_session_turn("abc123", role="assistant", text="You have 42 GB free.", backend="codex", latency_ms=900.0, log_dir=log_dir)
+    items = list_session_logs(log_dir)
+    assert len(items) == 1
+    assert items[0]["session_id"] == "abc123" and items[0]["turns"] == 2 and items[0]["backend"] == "codex"
+    summary = recent_session_summary("abc123", log_dir=log_dir)
+    assert "user: Check disk space" in summary
+    assert "assistant: You have 42 GB free." in summary

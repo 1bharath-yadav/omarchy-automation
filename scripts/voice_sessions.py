@@ -101,3 +101,83 @@ class VoiceSessionStore:
         if backend in data:
             del data[backend]
             self._save(data)
+
+
+def default_sessions_log_dir() -> Path:
+    state = os.environ.get("XDG_STATE_HOME")
+    base = Path(state) if state else (Path.home() / ".local" / "state")
+    path = base / "omarchy-automation" / "sessions"
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(path, 0o700)
+    return path
+
+
+def append_session_turn(
+    session_id: str,
+    *,
+    role: str,
+    text: str,
+    backend: str,
+    latency_ms: float | None = None,
+    interrupted: bool = False,
+    log_dir: Path | None = None,
+) -> Path:
+    """Append one compact high-level turn event to the canonical session JSONL log."""
+    target_dir = log_dir or default_sessions_log_dir()
+    target_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path = target_dir / f"{session_id}.jsonl"
+    rec: dict[str, Any] = {
+        "ts": round(time.time(), 1),
+        "role": role,
+        "text": text,
+        "backend": backend,
+        "interrupted": interrupted,
+    }
+    if latency_ms is not None:
+        rec["latency_ms"] = round(latency_ms, 1)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
+    os.chmod(path, 0o600)
+    return path
+
+
+def list_session_logs(log_dir: Path | None = None, *, limit: int = 20) -> list[dict[str, Any]]:
+    """Return newest canonical session logs with turn count and last timestamp."""
+    target_dir = log_dir or default_sessions_log_dir()
+    if not target_dir.is_dir():
+        return []
+    files = sorted(target_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)[:limit]
+    items: list[dict[str, Any]] = []
+    for p in files:
+        try:
+            lines = [ln for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            last = json.loads(lines[-1]) if lines else {}
+            items.append({
+                "session_id": p.stem,
+                "turns": len(lines),
+                "backend": last.get("backend", ""),
+                "updated_at": last.get("ts", round(p.stat().st_mtime, 1)),
+            })
+        except (OSError, json.JSONDecodeError):
+            continue
+    return items
+
+
+def recent_session_summary(session_id: str, *, log_dir: Path | None = None, max_turns: int = 4) -> str:
+    """Compact plain-text summary of recent turns for cross-agent handoff."""
+    target_dir = log_dir or default_sessions_log_dir()
+    path = target_dir / f"{session_id}.jsonl"
+    if not path.is_file():
+        return ""
+    try:
+        lines = [ln for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()][-max_turns:]
+        parts = []
+        for ln in lines:
+            obj = json.loads(ln)
+            role = obj.get("role", "user")
+            txt = str(obj.get("text", "")).strip().replace("\n", " ")[:120]
+            if txt:
+                parts.append(f"{role}: {txt}")
+        return " | ".join(parts)
+    except (OSError, json.JSONDecodeError):
+        return ""
