@@ -8,6 +8,7 @@ import re
 import uuid
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from hud_hub import hud_socket_path
 
@@ -31,6 +32,31 @@ def parse_gate_voice_reply(text: str) -> bool | None:
     if has_yes and not has_no:
         return True
     return None
+
+
+async def transcribe_and_resolve_gate(
+    client: HudGateClient,
+    pcm: bytes,
+    *,
+    turn_id: int,
+    transcribe_fn: Callable[..., Any],
+    write_wav_fn: Callable[..., Path],
+) -> None:
+    """Transcribe a spoken gate confirmation via /dev/shm WAV and resolve the pending gate if unambiguous."""
+    import os
+
+    wav_path = Path(f"/dev/shm/oa-gate-{os.getpid()}-{turn_id}.wav")
+    try:
+        await asyncio.to_thread(write_wav_fn, pcm, wav_path)
+        rc, text, _err = await transcribe_fn(wav_path)
+        if rc == 0 and client.awaiting:
+            decision = parse_gate_voice_reply(text)
+            if decision is not None:
+                client.resolve_active(decision, turn_id=turn_id)
+    except (asyncio.CancelledError, OSError, TimeoutError):
+        pass
+    finally:
+        wav_path.unlink(missing_ok=True)
 
 
 class HudGateClient:

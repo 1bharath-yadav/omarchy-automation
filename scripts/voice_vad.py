@@ -45,6 +45,21 @@ def write_wav_file(pcm: bytes, path: Path, *, sample_rate: int = SAMPLE_RATE) ->
     return path
 
 
+async def run_hex_transcribe(wav_path: Path, timeout: float = 20.0) -> tuple[int, str, str]:
+    """Headless transcription using Hex's warm model (no UI pill, no History write)."""
+    proc = await asyncio.create_subprocess_exec(
+        "hex", "transcribe", str(wav_path),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    return (
+        proc.returncode or 0,
+        out.decode("utf-8", errors="replace").strip(),
+        err.decode("utf-8", errors="replace").strip(),
+    )
+
+
 class SpeechEndpointDetector:
     """Adaptive noise-floor + dual-threshold hysteresis detector for utterance endpointing."""
 

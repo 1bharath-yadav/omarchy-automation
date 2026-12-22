@@ -40,6 +40,7 @@ class CodexAppServerAdapter:
         effort: str = "low",
         system_prompt: str | None = None,
         session_store: VoiceSessionStore | None = None,
+        oa_session_id: str | None = None,
         binary: str = "codex",
         codex_home: Path | None = None,
         abort_timeout_sec: float = DEFAULT_ABORT_TIMEOUT_SEC,
@@ -53,6 +54,7 @@ class CodexAppServerAdapter:
         self.effort = effort
         self.system_prompt = system_prompt if system_prompt is not None else load_voice_prompt()
         self.session_store = session_store
+        self.oa_session_id = oa_session_id
         self.binary = binary
         self.codex_home = codex_home
         self.abort_timeout_sec = abort_timeout_sec
@@ -133,21 +135,31 @@ class CodexAppServerAdapter:
                 common_params["model"] = self.model
 
             res: dict[str, Any] | None = None
-            saved_tid = self.session_store.get("codex") if self.session_store is not None else None
+            store = self.session_store
+            saved_tid = (
+                (store.get_for_session(self.oa_session_id, "codex") if self.oa_session_id else store.get("codex"))
+                if store is not None else None
+            )
             if saved_tid:
                 try:
                     res = await self._rpc_call("thread/resume", {"threadId": saved_tid, **common_params})
                 except BackendError as exc:
                     _log(f"codex thread/resume failed ({exc}); starting fresh thread")
-                    if self.session_store is not None:
-                        self.session_store.clear("codex")
+                    if store is not None:
+                        if self.oa_session_id:
+                            store.clear_for_session(self.oa_session_id, "codex")
+                        else:
+                            store.clear("codex")
             if res is None:
                 res = await self._rpc_call("thread/start", {"ephemeral": False, **common_params})
             self._thread_id = str((res.get("thread") or {}).get("id") or "")
             if not self._thread_id:
                 raise BackendError("codex thread/start returned no thread id")
-            if self.session_store is not None:
-                self.session_store.set("codex", self._thread_id)
+            if store is not None:
+                if self.oa_session_id:
+                    store.set_for_session(self.oa_session_id, "codex", self._thread_id)
+                else:
+                    store.set("codex", self._thread_id)
             self._settled.set()
             self._aborted = False
 

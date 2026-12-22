@@ -12,6 +12,33 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from voice_sessions import list_session_logs, search_session_logs
+
+
+async def dispatch_command(bridge: Any, cmd: str, *, arg: str = "") -> dict[str, Any]:
+    """Dispatch one voice.sock JSON command to a VoiceBridge instance."""
+    c = cmd.strip().lower()
+    if c == "status":
+        return bridge.status()
+    if c == "sessions":
+        return {"ok": True, "sessions": list_session_logs()}
+    if c == "search":
+        return {"ok": True, "hits": search_session_logs(arg)}
+    async_cmds = {
+        "start": bridge.cmd_start,
+        "stop": bridge.cmd_stop,
+        "toggle": bridge.cmd_toggle,
+        "interrupt": bridge.cmd_interrupt,
+        "new": bridge.cmd_new_session,
+    }
+    if c in async_cmds:
+        return await async_cmds[c]()
+    if c == "switch":
+        return await bridge.cmd_switch_backend(arg)
+    if c == "resume":
+        return await bridge.cmd_resume_session(arg)
+    return {"ok": False, "error": f"unknown command: {cmd!r}"}
+
 
 def voice_socket_path() -> Path:
     runtime = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
@@ -45,7 +72,7 @@ async def serve_async(sock_path: Path, bridge_factory: Callable[[], Any]) -> Non
             if not raw:
                 return
             req = json.loads(raw.decode("utf-8"))
-            resp = await bridge.handle_command(str(req.get("cmd") or ""), arg=str(req.get("arg") or ""))
+            resp = await dispatch_command(bridge, str(req.get("cmd") or ""), arg=str(req.get("arg") or ""))
             writer.write((json.dumps(resp, separators=(",", ":")) + "\n").encode("utf-8"))
             await writer.drain()
         except (OSError, TimeoutError, json.JSONDecodeError, ValueError) as exc:
@@ -95,7 +122,7 @@ def cli_main(bridge_factory: Callable[[], Any], argv: list[str] | None = None) -
     parser = argparse.ArgumentParser(prog="voice_bridge")
     parser.add_argument(
         "action",
-        choices=("serve", "start", "stop", "toggle", "interrupt", "status", "new", "sessions", "switch"),
+        choices=("serve", "start", "stop", "toggle", "interrupt", "status", "new", "sessions", "switch", "resume", "search"),
     )
     parser.add_argument("arg", nargs="?", default="")
     parser.add_argument("--socket", type=Path, default=voice_socket_path())

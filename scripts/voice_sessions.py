@@ -128,6 +128,43 @@ class VoiceSessionStore:
             del data[backend]
             self._save(data)
 
+    def get_for_session(self, session_id: str, backend: str) -> str | None:
+        """Look up native thread/session id scoped to a specific canonical oa_session_id."""
+        data = self._load()
+        scoped = data.get("_session_threads")
+        if isinstance(scoped, dict):
+            row = scoped.get(session_id)
+            if isinstance(row, dict) and isinstance(row.get(backend), str) and row[backend].strip():
+                return row[backend].strip()
+        return None
+
+    def set_for_session(self, session_id: str, backend: str, native_id: str) -> None:
+        data = self._load()
+        scoped = data.setdefault("_session_threads", {})
+        if not isinstance(scoped, dict):
+            scoped = {}
+            data["_session_threads"] = scoped
+        row = scoped.setdefault(session_id, {})
+        if not isinstance(row, dict):
+            row = {}
+            scoped[session_id] = row
+        row[backend] = native_id
+        data[backend] = {"backend": backend, "session_id": native_id, "updated_at": round(time.time(), 1)}
+        self._save(data)
+
+    def clear_for_session(self, session_id: str, backend: str) -> None:
+        data = self._load()
+        scoped = data.get("_session_threads")
+        changed = False
+        if isinstance(scoped, dict) and isinstance(scoped.get(session_id), dict) and backend in scoped[session_id]:
+            del scoped[session_id][backend]
+            changed = True
+        if backend in data:
+            del data[backend]
+            changed = True
+        if changed:
+            self._save(data)
+
 
 def default_sessions_log_dir() -> Path:
     state = os.environ.get("XDG_STATE_HOME")
@@ -218,3 +255,29 @@ def recent_session_summary(session_id: str, *, log_dir: Path | None = None, max_
         if txt:
             parts.append(f"{role}: {txt}")
     return " | ".join(parts)
+
+
+def search_session_logs(query: str, log_dir: Path | None = None, *, limit: int = 20) -> list[dict[str, Any]]:
+    """Case-insensitive substring search across canonical session JSONL logs (newest-first)."""
+    needle = query.strip().lower()
+    if not needle:
+        return []
+    target_dir = log_dir or default_sessions_log_dir()
+    if not target_dir.is_dir():
+        return []
+    hits: list[dict[str, Any]] = []
+    files = sorted(target_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for p in files:
+        for obj in reversed(_safe_parse_jsonl_lines(p)):
+            txt = str(obj.get("text") or "")
+            if needle in txt.lower():
+                hits.append({
+                    "session_id": p.stem,
+                    "role": str(obj.get("role") or ""),
+                    "backend": str(obj.get("backend") or ""),
+                    "ts": obj.get("ts", 0),
+                    "snippet": txt.replace("\n", " ").strip()[:120],
+                })
+                if len(hits) >= limit:
+                    return hits
+    return hits
