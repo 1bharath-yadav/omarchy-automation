@@ -109,9 +109,26 @@ Keep the Python `Protocol` tiny (~6 methods) so `codex`, `omp`, `claude`, and fu
 
 ---
 
-## Recommended Rollout Order (Smallest High-Value Slices)
+## Why We Chose This Harness Architecture
+
+Our constraints are specific: **Arch Linux + Hyprland/Wayland, `16 GB` shared RAM (`i5-13500H` + Iris Xe), zero extra API keys (reuse local OAuth/subscriptions), sub-second voice barge-in, and mandatory desktop takeover safety.** That ruled out off-the-shelf frameworks and shaped every decision:
+
+- **Thin stdlib `asyncio` bridge over Python agent frameworks:** Frameworks like PydanticAI, LangGraph, smolagents, LiteLLM, or OpenAI Agents SDK assume raw HTTP API keys and want to own the tool loop, adding `60–250 MB` RAM and `250–1200 ms` startup to duplicate what `codex`, `omp`, and `opencode` already do natively with existing subscriptions.
+- **Native adapters for `codex` & `omp`, `AcpAdapter` only for native-ACP agents:** Only `omp` (`omp acp`) and `opencode` (`opencode acp`) ship native built-in ACP locally; `codex` and `claude` still require wrapper processes (`codex-acp` / `claude-agent-acp`). Keeping `codex` and `omp` native preserves append-style voice prompts (`developerInstructions` / `--append-system-prompt`), zero extra IPC hops, and immediate barge-in cancellation, while `AcpAdapter` adds native-ACP CLIs (`opencode acp` today) with ~258 lines of stdlib Python.
+- **Native session persistence + tiny canonical JSONL pointer log:** Letting each CLI own its rollout keeps prompt caching and compaction intact; our `voice_sessions.json` scopes native thread IDs per `oa_session_id` (preventing cross-session leaks), while `sessions/<id>.jsonl` enables `<5 ms` stdlib search and compact cross-agent handoff summaries without SQLite migrations.
+- **Shared 3-tier `evaluate_gate()` (`deny > ask > allow > mode`):** Desktop takeover requires hard non-overridable privacy/command denies even in `autonomous` mode (unlike FreeHand's zero-approval design), plus shell-chain/wrapper/subshell/ANSI hardening on `allow_commands`.
+- **Zero-LLM local voice self-control:** Phrases like `"bye"`, `"close"`, `"pause"`, `"new chat"`, and `"switch to opencode"` plus active gate `"confirm"`/`"cancel"` resolve locally in milliseconds without burning an LLM round-trip, gated by strict `<= 5`-word matching and negation guards so normal prompts pass through untouched.
+
+---
+
+## Rollout Status
 1. **Done (`9bc9fbf`):** Persistent native sessions + `voice_sessions.json` pointer + descriptive `DEFAULT_VOICE_PROMPT` (`voice_prompt.txt` override) for `codex` & `omp`.
 2. **Done (`c64f0b3`):** Normalized `AgentEvent` (`format_meter()` footer + `on_approval` callback).
-3. **Done (`0c4ac03`):** Canonical `~/.local/state/omarchy-automation/sessions/<id>.jsonl` log + `voice_bridge.py new | switch <backend> | sessions` with compact cross-agent handoff summary.
-4. **Done (`6e93493`):** FIFO `HudGateClient` approval round-trip over `hud.sock` (default-deny, `turn_id` fencing, stale-gate cleanup), `asyncio.timeout(30)` watchdog paused during approval, persistent `active_session_id` + interrupted turn logging, `<500L` module splits (`voice_backend_codex.py`, `voice_ipc.py`), and pruned unused legacy QML files.
-5. **Decision — Native Adapters vs. ACP (verified late 2026):** Stay on native per-CLI adapters for `codex` (`app-server`), `omp` (`--mode rpc`), and future `claude` (`stream-json`). Only `omp` ships native built-in ACP (`omp acp`); `codex` and `claude` still require external wrapper binaries (`codex-acp` / `claude-agent-acp`) that add extra processes, IPC hops, and lose native append-style system prompts and direct barge-in control. Add a generic `AcpAdapter` only when integrating a 4th+ *native*-ACP agent (`gemini --acp`, `opencode acp`, `goose acp`, `freehand acp`).
+3. **Done (`0c4ac03`):** Canonical `~/.local/state/omarchy-automation/sessions/<id>.jsonl` log + `voice_bridge.py new | switch <backend> | sessions`.
+4. **Done (`6e93493`):** FIFO `HudGateClient` approval round-trip over `hud.sock`, `asyncio.timeout(30)` watchdog paused on approval, persistent `active_session_id` + interrupted turn logging, module splits, pruned legacy QML.
+5. **Done (`ba6c192`):** Voice confirmation for active `p0_confirm` gates, inline single-line turn meter in `SinglePill.qml` (`PROCESSING`/`RECORDING` width fix), and 5-line session-payload section in `README.md`.
+6. **Done (this series):**
+   - Shared 3-tier `evaluate_gate()` policy engine (`scripts/gate_policy.py`, `scripts/safety.py`, `tests/test_gate_policy.py`).
+   - Scoped per-`oa_session_id` thread pointers + `resume <id>` / `search <query>` (`scripts/voice_sessions.py`, `scripts/voice_backend_codex.py`, `scripts/voice_ipc.py`).
+   - Native ACP v1 adapter for `opencode acp` (`scripts/voice_backend_acp.py`, `scripts/voice_backends.py`).
+   - Local zero-LLM voice self-control commands (`scripts/voice_self_control.py`, `scripts/voice_bridge.py`, `tests/test_voice_self_control.py`).
