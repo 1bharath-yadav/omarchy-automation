@@ -38,7 +38,7 @@
 
 ---
 
-Local-first Linux & Hyprland desktop control CLI (`oa` / `omarchy-automation`) for AI agents. Grounds any window using **parallel OpenVINO CPU `PP-OCRv4` + GPU `YOLOv9-E` + `4x` `dirty_crops` + scroll fast path**, previews intent via **Wayscriber**, and hands control back immediately on **`Esc`×2** — **no AT-SPI, no cloud VLM, no raw `hyprctl` guesswork.**
+Local-first Linux & Hyprland desktop control CLI (`oa` / `omarchy-automation`) for AI agents. Grounds any window using **parallel OpenVINO CPU `PP-OCRv4` + GPU `OmniParser v2 icon_detect` + `icons.db` (`--learn-icons`) + SigLIP 2 fallback + `4x` `dirty_crops` + scroll fast path**, previews intent via **Wayscriber**, and hands control back immediately on **`Esc`×2** — **no AT-SPI, no cloud VLM, no raw `hyprctl` guesswork.**
 
 <details>
 <summary><b>📺 6-Minute Live Showcase Chapters (1080p60, −14.7 LUFS)</b></summary>
@@ -126,10 +126,10 @@ flowchart LR
     B -->|"<= 35% tiles"| D["4× dirty_crops"]
     B -->|"> 35% (scroll)"| S["Scroll-Shift Fast Path"]
     B -->|"> 35% / cold"| E["Full Frame"]
-    D --> F["Parallel: OV CPU PP-OCRv4 + OV GPU YOLOv9-E"]
+    D --> F["Parallel: OV CPU PP-OCRv4 + OV GPU OmniParser v2"]
     S --> F
     E --> F
-    F --> G["dHash + Spatial Merge"]
+    F --> G["dHash + SigLIP 2 Fallback + Spatial Merge"]
     G --> H["TOON / JSON + ASCII"]
     H --> I["Agent CLI"]
     I --> J{"rules.toml Gate"}
@@ -154,7 +154,7 @@ flowchart LR
 
 - **Wayscriber live drawing:** `annotate run --stdin` draws SVG paths, Beziers, arcs, polygons, and labels in transparent click-through mode with partial-stroke undo on abort; `annotate paste --image` restores the clipboard afterward.
 - **`archer.oa-hud` (Handover 3D Tesseract + Single-Line Pill):** Dedicated Quickshell / `QtQuick3D` plugin (`ui/omarchy-shell-plugin/`, separate from `archer.hud`) connected to `$XDG_RUNTIME_DIR/oa/hud.sock`. Shows a transparent, borderless 4D tesseract with soft radial dark inverse vignette and neon center glow just below the bar; all loading/voice states live on the tesseract + monospace ASCII/Braille micro-glyphs, while the single-line auto-sizing pill opens only for real transcription/response text or guardrail/P1/error prompts.
-- **`oa-voice` (6-State Single-Source-of-Truth Voice Bridge):** Keeps one persistent `pw-record --raw` stream open across turns with adaptive hysteresis VAD (`320 ms` pre-roll, `>= 150 ms` start, `>= 1000 ms` silence auto-submit, `< 300 ms` blip discard, `12 s` initial / `7 s` follow-up `no_speech_timer`), headless `hex transcribe /dev/shm/oa-utt-*.wav` (zero overlapping Hex pill, zero History clutter), half-duplex PCM frame dropping during `PROCESSING`/`SPEAKING` (no desktop speaker muting/ducking), and `300 ms` post-TTS cooldown. Uses native per-CLI stdio adapters (`codex app-server`, `omp --mode rpc`, future `claude`) with persistent sessions (`voice_sessions.json` + `~/.local/state/omarchy-automation/sessions/<id>.jsonl`), `new | switch <backend> | sessions` commands, FIFO `hud.sock` approval gating (`HudGateClient`), and an `asyncio.timeout(30)` progress watchdog.
+- **`oa-voice` (6-State Full-Duplex Voice Bridge):** Keeps one persistent `pw-record --raw` stream open across turns targeting `oa_aec_source` (PipeWire 1.6 WebRTC AEC3, auto-fallback to default mic) with `TEN-VAD` (`16 ms` hops, RMS fallback), continuous listening while open, headless `hex transcribe /dev/shm/oa-utt-*.wav`, and two-stage barge-in during `PROCESSING`/`SPEAKING` (`wpctl set-volume --pid` soft-ducking, backchannel resume on `"yeah"`/`"mm-hmm"`/`"okay"`, 15 ms zero-click fade-out on hard cancel, byte-accurate `heard_so_far [interrupted by user]` logging, and cancel-only `"stop"`/`"wait"` support). Also skips emoji/non-speakable TTS chunks and keeps the mic open on transient errors. Uses native per-CLI stdio adapters (`codex app-server`, `omp --mode rpc`, `opencode acp`, future `claude`) with persistent sessions (`voice_sessions.json` + `~/.local/state/omarchy-automation/sessions/<id>.jsonl`), voice self-control (`close`/`bye`, `new session`, `switch to <agent>`), FIFO `hud.sock` approval gating (`HudGateClient`), and an `asyncio.timeout(30)` progress watchdog.
 - **`oa-lease` + Phonon TTS (`127.0.0.1:8880`):** 15-minute rolling warm session (`oa-session.target`) toggled with `SUPER + H` (wakes + starts listening; closes + interrupts cleanly). Direct chunked `audio/pcm` streaming to `pw-play` on Vulkan Iris Xe.
 - **Agent hooks:** `setup.sh` installs `SessionStart` hooks for Claude Code, Codex, and OpenCode, keeping [SKILL.md](./SKILL.md) synced.
 
@@ -164,7 +164,7 @@ flowchart LR
 1. **Once on session start/resume:** `DEFAULT_VOICE_PROMPT` (or `~/.config/omarchy-automation/voice_prompt.txt`) via Codex `developerInstructions` or OMP `--append-system-prompt`, keeping each CLI's native tool/safety prompt intact.
 2. **Every normal voice turn:** Only your raw transcribed text (`turn/start` or `prompt` message) — the agent already holds the conversation history in its native persistent session (`thread/resume` or `--resume`).
 3. **Only on the first turn after `switch <backend>`:** Prepends one compact `[Prior context: user: ... | assistant: ...]` line from recent canonical `sessions/<id>.jsonl` turns for cross-agent handoff.
-4. **Runtime policy flags (on start/resume):** `sandbox` (`read-only` when `tools=none`, else `workspace-write`), `approvalPolicy` (`on-request` / `never`), `model`, and `effort="low"` (Codex) / `--thinking off` (OMP).
+4. **Runtime policy flags (on start/resume):** `sandbox` (configurable via `OA_VOICE_SANDBOX`; default `false` in `oa-voice.service`), `approvalPolicy` (`on-request` / `never`), `model`, and `effort="low"` (Codex) / `--thinking off` (OMP).
 5. **Never sent:** No screenshots, no UI narration spam, no bloated JSON tool schemas, and no full re-sent transcript arrays (preserving prompt caching).
 
 ---
@@ -195,9 +195,12 @@ Env overrides: `OMARCHY_AUTOMATION_OCR_BACKEND=openvino|ort` (default `openvino`
 
 ## Design Docs
 
+- [Installation & Config Manifest](./docs/INSTALL.md)
+- [Benchmarks Summary](./docs/benchmarks.md)
 - [Desktop Control Architecture](./docs/designs/omarchy-automation-desktop-control.md)
 - [On-Demand Warm Session Pool](./docs/designs/on-demand-warm-pool.md)
 - [Multi-Agent Voice Bridge](./docs/designs/multi-agent-voice-bridge.md)
+- [Harness Engineering Research](./docs/designs/harness-engineering-research.md)
 - [Handover 3D Tesseract Pill (`archer.oa-hud`)](./docs/designs/oa-handover-pill.md)
 - [UI Framework: Rune vs Quickshell](./docs/designs/ui-framework-rune-vs-quickshell.md)
 - [Interactive HUD & Dirty Crops](./docs/designs/skydive-interactive-hud-and-crops.md)
