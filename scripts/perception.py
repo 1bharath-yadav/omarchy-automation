@@ -277,13 +277,33 @@ class OpenVinoIconDetector:
         self._outputs = list(self._compiled.outputs)
         self._infer_request = self._compiled.create_infer_request() if hasattr(self._compiled, "create_infer_request") else None
 
+    @staticmethod
+    def is_low_variance_icon(gray: np.ndarray, box: tuple[int, int, int, int]) -> bool:
+        """Reject faint background/dot-grid false positives (std < 8 and ink < 2%)."""
+        h, w = gray.shape[:2]
+        x1, y1, x2, y2 = max(0, box[0]), max(0, box[1]), min(w, box[2]), min(h, box[3])
+        if x2 - x1 < 4 or y2 - y1 < 4:
+            return True
+        crop = gray[y1:y2, x1:x2]
+        if float(np.std(crop)) >= 8.0:
+            return False
+        bg = float(np.median(crop))
+        return float(np.mean(np.abs(crop - bg) > 20.0)) < 0.02
+
     def detect(self, image: Image.Image) -> list[tuple[tuple[int, int, int, int], float]]:
         inp, scale, pad = letterbox_image(image, 640)
         res = self._infer_request.infer([inp]) if self._infer_request is not None else self._compiled([inp])
         tensors = [res[out] for out in self._outputs]
-        if len(tensors) == 1:
-            return decode_yolov9_output(tensors[0], scale=scale, pad=pad, img_size=image.size)
-        return decode_yolov9_heads(tensors, scale=scale, pad=pad, img_size=image.size)
+        raw = (
+            decode_yolov9_output(tensors[0], scale=scale, pad=pad, img_size=image.size)
+            if len(tensors) == 1
+            else decode_yolov9_heads(tensors, scale=scale, pad=pad, img_size=image.size)
+        )
+        if not raw:
+            return []
+        rgb = np.asarray(image.convert("RGB"), dtype=np.uint8)
+        gray = rgb[:, :, 0].astype(np.float32) * 0.299 + rgb[:, :, 1].astype(np.float32) * 0.587 + rgb[:, :, 2].astype(np.float32) * 0.114
+        return [(box, score) for box, score in raw if not self.is_low_variance_icon(gray, box)]
 
 
 @dataclass

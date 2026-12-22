@@ -106,3 +106,16 @@ def test_find_tooltip_box_ignores_hover_pill_and_caret() -> None:
     assert tbox is not None
     x1, y1, x2, y2 = tbox
     assert 60 <= x1 <= 74 and x2 >= 155 and 92 <= y1 <= 104 and 118 <= y2 <= 130
+
+
+def test_low_variance_dot_grid_icon_filtered() -> None:
+    from perception import OpenVinoIconDetector
+
+    dot_gray = np.full((60, 60), 244.0, dtype=np.float32)
+    dot_gray[29:31, 29:31] = 209.0  # faint 2x2 canvas grid dot
+    assert OpenVinoIconDetector.is_low_variance_icon(dot_gray, (10, 10, 40, 40)) is True
+
+    icon_gray = np.full((60, 60), 30.0, dtype=np.float32)
+    icon_gray[18:42, 18:42] = 210.0  # real dark-toolbar glyph
+    icon_gray[21:39, 21:39] = 30.0
+    assert OpenVinoIconDetector.is_low_variance_icon(icon_gray, (10, 10, 40, 40)) is False

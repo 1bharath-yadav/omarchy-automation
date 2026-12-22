@@ -202,6 +202,12 @@ def harvest_icon_tooltip(
     return f"{label} [{shortcut}]" if shortcut else label
 
 
+def _is_edge_toolbar_icon(box: tuple[int, int, int, int], img_w: int, img_h: int) -> bool:
+    cx = (box[0] + box[2]) / 2.0
+    cy = (box[1] + box[3]) / 2.0
+    return cx <= img_w * 0.18 or cx >= img_w * 0.82 or cy <= img_h * 0.18 or cy >= img_h * 0.82
+
+
 def harvest_toolbar_icons(
     *,
     compositor: Any,
@@ -209,12 +215,18 @@ def harvest_toolbar_icons(
     win: WindowInfo,
     base_img: Image.Image,
     elements: list[DetectedElement],
-    max_icons: int = 24,
+    max_icons: int = 32,
     abort_event: Any = None,
     interrupt_event: Any = None,
 ) -> int:
-    """Sweep unlabeled icons in reading order to populate IconCache; returns learned count."""
-    targets = [el for el in elements if el.kind == "icon" and not el.label][:max_icons]
+    """Sweep unlabeled icons (edge-docked toolbars first) to populate IconCache."""
+    img_w, img_h = base_img.size
+    unlabeled = [el for el in elements if el.kind == "icon" and not el.label]
+    # Prioritize edge-docked toolbar icons so center-canvas clutter never starves toolbars.
+    targets = sorted(
+        unlabeled,
+        key=lambda el: (0 if _is_edge_toolbar_icon(el.box, img_w, img_h) else 1, el.box[1] // 16, el.box[0]),
+    )[:max_icons]
     if not targets:
         return 0
     ocr = perception._get_ocr()
