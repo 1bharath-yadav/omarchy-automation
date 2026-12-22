@@ -9,6 +9,7 @@ import math
 import wave
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 SAMPLE_RATE = 16000
 CHUNK_SAMPLES = 512  # 32 ms @ 16 kHz mono s16le (exact even byte count: 1024 B)
@@ -62,6 +63,9 @@ async def run_hex_transcribe(wav_path: Path, timeout: float = 20.0) -> tuple[int
 
 class SpeechEndpointDetector:
     """Adaptive noise-floor + dual-threshold hysteresis detector for utterance endpointing."""
+
+    chunk_bytes = CHUNK_BYTES
+    preroll_chunks = PREROLL_CHUNKS
 
     def __init__(
         self,
@@ -161,12 +165,17 @@ class SpeechEndpointDetector:
             return False, True
         return True, False
 
+    def feed_pcm(self, chunk: bytes) -> tuple[bool, bool, float]:
+        raw = pcm_raw_rms(chunk)
+        is_spk, should_end = self.feed_rms(raw)
+        return is_spk, should_end, raw
+
 
 async def run_persistent_mic_vad(
     *,
     is_open: Callable[[], bool],
     is_capturing: Callable[[], bool],
-    detector: SpeechEndpointDetector,
+    detector: Any,
     on_speech_start: Callable[[], None],
     on_rms: Callable[[float], None],
     on_utterance: Callable[[bytes], None],
@@ -175,8 +184,10 @@ async def run_persistent_mic_vad(
     proc_holder: Callable[[asyncio.subprocess.Process | None], None] | None = None,
 ) -> None:
     """Keep one PipeWire `pw-record --raw` stream open across turns; drop frames when not capturing."""
+    chunk_bytes = int(getattr(detector, "chunk_bytes", CHUNK_BYTES))
+    preroll_max = int(getattr(detector, "preroll_chunks", PREROLL_CHUNKS))
     proc: asyncio.subprocess.Process | None = None
-    preroll: collections.deque[bytes] = collections.deque(maxlen=PREROLL_CHUNKS)
+    preroll: collections.deque[bytes] = collections.deque(maxlen=preroll_max)
     utterance_buf: list[bytes] = []
     was_speaking = False
     was_capturing = False
@@ -188,6 +199,8 @@ async def run_persistent_mic_vad(
             "--rate", str(SAMPLE_RATE),
             "--channels", "1",
             "--format", "s16",
+            "--latency", "16ms",
+            "-P", '{ "node.name": "oa-voice-mic" }',
             "-",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
@@ -197,7 +210,7 @@ async def run_persistent_mic_vad(
         assert proc.stdout is not None
         loop = asyncio.get_running_loop()
         while is_open():
-            chunk = await proc.stdout.readexactly(CHUNK_BYTES)
+            chunk = await proc.stdout.readexactly(chunk_bytes)
             capturing = is_capturing()
             if not capturing:
                 if was_capturing:
@@ -208,8 +221,7 @@ async def run_persistent_mic_vad(
                 continue
             was_capturing = True
 
-            raw = pcm_raw_rms(chunk)
-            is_spk, should_end = detector.feed_rms(raw)
+            is_spk, should_end, raw = detector.feed_pcm(chunk)
             now = loop.time()
 
             if is_spk and not was_speaking:

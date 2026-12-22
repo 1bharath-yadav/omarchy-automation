@@ -32,12 +32,8 @@ from voice_tts import (
     SentenceChunker,
     terminate_proc,
 )
-from voice_vad import (
-    SpeechEndpointDetector,
-    run_hex_transcribe,
-    run_persistent_mic_vad,
-    write_wav_file,
-)
+from voice_vad import run_hex_transcribe, run_persistent_mic_vad, write_wav_file
+from voice_vad_ten import load_default_detector
 
 __all__ = ["VoiceBridge", "main", "notify_voice_interrupt", "voice_socket_path"]
 
@@ -86,7 +82,7 @@ class VoiceBridge:
         self._active_watchdog: asyncio.Timeout | None = None
         self._handoff_note = ""
         self._cmd_lock = asyncio.Lock()
-        self._vad = SpeechEndpointDetector(max_initial_silence_ms=INITIAL_NO_SPEECH_MS)
+        self._vad = load_default_detector(max_initial_silence_ms=INITIAL_NO_SPEECH_MS)
         self._mic_open = False
         self._mic_proc: asyncio.subprocess.Process | None = None
         self._mic_task: asyncio.Task[None] | None = None
