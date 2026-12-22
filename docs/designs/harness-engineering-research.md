@@ -131,6 +131,19 @@ Our constraints are specific: **Arch Linux + Hyprland/Wayland, `16 GB` shared RA
   - **`sounddevice` (PortAudio + CFFI):** Avoided in favor of `pw-record --raw --latency 16ms -P '{ "node.name": "oa-voice-mic" }' -` because `pw-record` speaks native `libpipewire` (live mic/Bluetooth hot-swap), isolates crashes/EOF cleanly, avoids GIL callback threads and noisy ALSA/JACK stderr, and ships in official Arch `pipewire` (`python-sounddevice` moved to AUR and needs `python-cffi` rebuilds across Python minor bumps).
   - **Full-duplex software AEC (`module-echo-cancel`):** Avoided on laptops because PipeWire AEC drifts across speakers/headphones and triggers false barge-ins; half-duplex frame dropping + `300 ms` post-TTS cooldown is deterministic and never ducks system volume.
 
+### Deterministic Fast Paths (Speed, Reliability & Ergonomics)
+Our rule is simple: **never pay an LLM round-trip, token tax, or probabilistic failure rate for work a deterministic local function can execute in milliseconds.**
+
+| Concern | Deterministic Mechanism | Why It Beats Calling the LLM |
+| :--- | :--- | :--- |
+| **Voice session & agent control** | `voice_self_control.py` (`"bye"`, `"close"`, `"pause"`, `"new chat"`, `"switch to omp / opencode / codex"`, with STT aliases like `"OmiPi"`) | Executes in `<1 ms` with zero API latency, zero hallucinated refusals (*"I can't switch modes"*), and strict `<= 5`-word + negation guards so normal prompts pass through untouched. |
+| **Gate confirmation & abort** | `voice_hud_gate.py` (`"confirm"` / `"cancel"`), pill `[✗]`/`[✓]`, and `evdev` `Esc`×2 | Resolves safety gates locally without burning a turn; `Esc`×2 and physical input always override the agent unconditionally. |
+| **Safety & privacy policy** | `evaluate_gate()` (`deny > ask > allow > mode`, ANSI stripping, shell-chain & wrapper rejection) | Enforces identical hard boundaries across both desktop `oa act` and voice tool approvals — the model can never talk itself past a `deny_app` or `deny_command`. |
+| **Speech detection & audio capture** | `pw-record --raw --latency 16ms` + pure-`ctypes` `TEN-VAD` (`16 ms` hops, `320 ms` pre-roll, blip discard, `1.0 s` auto-submit) | Separates speech from laptop fan noise deterministically with zero GPU contention and zero global speaker muting/ducking. |
+| **Desktop grounding & actions** | `oa` (`16×9 xxhash` tile diff, `dirty_crops`, scroll fast path, `A1..H8` cells, target IDs, `TOON`, `audit compile`) | Absorbs coordinate math, unchanged frames (`0 ms` cache), focus checks, and rollback into the tool instead of prompting the model for raw `hyprctl` or pixel guesses. |
+| **Stale prompt & sandbox drift** | `sha256(system_prompt)[:16]` check before Codex `thread/resume` + `config.toml` `[sandbox_workspace_write]` `network_access = true` | Guarantees updated instructions actually reach the model (`openai/codex#19045`) and lets `oa` reach `omarchy-automation.sock` while keeping filesystem writes fenced to the workspace. |
+| **Multi-turn continuity & observability** | Scoped `oa_session_id` thread pointers, canonical `sessions/*.jsonl` search/handoff, `format_meter()` pill tail | Keeps restarts, cross-agent handoffs, and latency debugging instant with zero SQLite migrations or bloated re-sent transcripts. |
+
 ---
 
 ## Rollout Status
@@ -144,3 +157,4 @@ Our constraints are specific: **Arch Linux + Hyprland/Wayland, `16 GB` shared RA
    - Scoped per-`oa_session_id` thread pointers + `resume <id>` / `search <query>` (`scripts/voice_sessions.py`, `scripts/voice_backend_codex.py`, `scripts/voice_ipc.py`).
    - Native ACP v1 adapter for `opencode acp` (`scripts/voice_backend_acp.py`, `scripts/voice_backends.py`).
    - Local zero-LLM voice self-control commands (`scripts/voice_self_control.py`, `scripts/voice_bridge.py`, `tests/test_voice_self_control.py`).
+7. **Done (this commit):** Curated `oa`/`omarchy` voice system prompt + `OA_VOICE_TOOLS=bash`, Codex `prompt_hash` thread-resume invalidation (`openai/codex#19045`), minimal `codex-voice-home/config.toml` (`[sandbox_workspace_write] network_access = true`), and `"omipi"`/`"omi pi"`/`"oh my pi"` STT aliases — verified live answering *"What is on my screen?"*.
