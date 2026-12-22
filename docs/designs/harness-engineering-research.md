@@ -119,6 +119,17 @@ Our constraints are specific: **Arch Linux + Hyprland/Wayland, `16 GB` shared RA
 - **Shared 3-tier `evaluate_gate()` (`deny > ask > allow > mode`):** Desktop takeover requires hard non-overridable privacy/command denies even in `autonomous` mode (unlike FreeHand's zero-approval design), plus shell-chain/wrapper/subshell/ANSI hardening on `allow_commands`.
 - **Zero-LLM local voice self-control:** Phrases like `"bye"`, `"close"`, `"pause"`, `"new chat"`, and `"switch to opencode"` plus active gate `"confirm"`/`"cancel"` resolve locally in milliseconds without burning an LLM round-trip, gated by strict `<= 5`-word matching and negation guards so normal prompts pass through untouched.
 
+### Why We Avoided the Alternatives
+- **Microsoft FreeHand (runtime):** Zero sandbox and zero approval gates clash directly with live desktop takeover (`P0` confirm + `Esc`×2 yield); ships no Wayland perception/input driver or `TOON` AXI contract; Electron desktop app adds unnecessary RAM; its benchmark gains skew toward frontier models rather than fast voice turns. (We stole its descriptive prompt, turn meter, and composable-CLI idea instead.)
+- **Python API-key frameworks (`PydanticAI`, `OpenAI Agents SDK`, `LangGraph`, `smolagents`, `LiteLLM`):** Wrong layer — they expect HTTP API keys and own the tool loop, adding `60–250 MB` RAM and `250–1200 ms` startup while discarding our local CLI subscriptions (`codex`, `omp`, `opencode`) and forcing us to rebuild bash/sandbox/MCP tooling.
+- **Heavy agent platforms (`Block Goose`, `OpenHands`, `Microsoft UFO2`):** `goosed` is MCP-first and heavy on schema context; OpenHands targets Docker/SWE canvases rather than a `16 GB` Hyprland daemon; UFO2 is Windows/UIA-bound. (We stole Goose's 3-tier permission model and UFO2's speculative batching idea.)
+- **Single-vendor SDKs (`Claude Agent SDK`, `Pi/OMP Node SDK`):** Lock the architecture to one agent or force a Node/Bun bridge process when our core voice loop is stdlib Python.
+- **Full ACP migration + `acpx` wrapper:** Only `omp` (`omp acp`) and `opencode` (`opencode acp`) ship native built-in ACP locally; `codex` and `claude` still require external wrappers (`codex-acp` / `claude-agent-acp`), and invoking `acpx` from Python would stack two extra hops (`Python → Node acpx → codex-acp → codex app-server`). Base ACP also lacks a universal append-style system prompt field and makes barge-in cancellation weaker than native `turn/interrupt` / `abort`.
+- **Deferrals (avoiding premature complexity):**
+  - **SQLite FTS5 `sessions.db`:** Deferred until `sessions/*.jsonl` grows past a few hundred files (current stdlib scan is `<5 ms` with zero migrations).
+  - **Neural VAD (`TEN-VAD` / `Silero v6.3 ONNX`) & `sherpa-onnx` STT:** Deferred because fixed `pw-record --raw` adaptive hysteresis + headless `hex transcribe` already handles silence cleanly with zero extra model RAM or GPU contention.
+  - **Full-duplex software AEC (`module-echo-cancel`):** Avoided on laptops because PipeWire AEC drifts across speakers/headphones and triggers false barge-ins; half-duplex frame dropping + `300 ms` post-TTS cooldown is deterministic and never ducks system volume.
+
 ---
 
 ## Rollout Status
