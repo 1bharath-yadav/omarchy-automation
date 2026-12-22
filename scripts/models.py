@@ -1,4 +1,4 @@
-"""Model provisioning, checksum verification, and OpenVINO IR export for icon_detect_v3."""
+"""Model provisioning, checksum verification, and OpenVINO IR export (omniparser_v2_icon default, icon_detect_v3 fallback)."""
 
 from __future__ import annotations
 

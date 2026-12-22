@@ -106,7 +106,7 @@ def _nms(boxes: np.ndarray, scores: np.ndarray, iou_thresh: float) -> list[int]:
 def decode_yolov9_output(
     tensor: np.ndarray,
     *,
-    conf_thresh: float = 0.15,
+    conf_thresh: float = 0.35,
     iou_thresh: float = 0.5,
     scale: float,
     pad: tuple[int, int],
@@ -261,7 +261,7 @@ class RapidOcrBackend:
 
 
 class OpenVinoIconDetector:
-    """YOLOv9-E icon_detect_v3 running on OpenVINO AUTO:GPU,CPU with CACHE_DIR."""
+    """OmniParser v2 icon_detect (default) / YOLOv9-E fallback on OpenVINO AUTO:GPU,CPU."""
 
     def __init__(self, model_dir: Path | None = None, cache_dir: Path | None = None) -> None:
         import openvino as ov

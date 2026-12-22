@@ -26,6 +26,7 @@ def register_observe_parser(subparsers: Any, parser_cls: type[argparse.ArgumentP
         ("--with-overlays", "keep Wayscriber overlay visible during capture"),
         ("--wait-change", "wait until pixels change before returning"),
         ("--until-stable", "wait until window stops changing before OCR"),
+        ("--learn-icons", "hover unlabeled icons to harvest tooltips into IconCache"),
         ("--no-daemon", "parse inline without daemon"),
     ):
         obs.add_argument(flag, action="store_true", help=htxt)
@@ -53,7 +54,7 @@ def handle_observe(
         for key in ("find", "region", "wait_text"):
             if getattr(args, key, None):
                 obs_p[key] = getattr(args, key)
-        for flag in ("crop_only", "with_overlays", "wait_change", "until_stable"):
+        for flag in ("crop_only", "with_overlays", "wait_change", "until_stable", "learn_icons"):
             if getattr(args, flag, False):
                 obs_p[flag] = True
         if args.wait_change or args.wait_text or args.until_stable:
@@ -87,7 +88,7 @@ def handle_observe(
         "cache_hit": res.get("cache_hit", False),
         "elements": [{f: el.get(f) for f in fields if f in el} for el in elems],
     }
-    for extra in ("timed_out", "matched", "ascii_map", "crop_path", "crop_only", "crop_count", "dirty_crops", "latency_ms", "steering_note"):
+    for extra in ("timed_out", "matched", "ascii_map", "crop_path", "crop_only", "crop_count", "dirty_crops", "icons_learned", "latency_ms", "steering_note"):
         if res.get(extra) or (extra in res and extra in ("timed_out", "matched", "ascii_map", "crop_path", "crop_only", "latency_ms")):
             payload[extra] = res[extra]
     helps = []

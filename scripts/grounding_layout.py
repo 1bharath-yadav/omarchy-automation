@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+_CJK_OR_BOX_RE = re.compile(r"[\u2500-\u257f\u2580-\u259f\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+_VALID_GLYPH_SET = frozenset({"T", "A", "B", "I", "U", "S", "?", "!", "+", "-", "×", "÷", "%", "#", "@", "100%", "AI"})
+_VALID_GLYPH_RE = re.compile(r"^(?:[A-Z?+!%\-]{1,2}|\d{1,3}%)$")
 
 from PIL import Image
 
@@ -38,19 +43,60 @@ class DetectedElement:
         }
 
 
-def box_iou(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
+def _intersection_area(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> int:
     ix1 = max(a[0], b[0])
     iy1 = max(a[1], b[1])
     ix2 = min(a[2], b[2])
     iy2 = min(a[3], b[3])
-    iw = max(0, ix2 - ix1)
-    ih = max(0, iy2 - iy1)
-    inter = iw * ih
+    return max(0, ix2 - ix1) * max(0, iy2 - iy1)
+
+
+def box_iou(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
+    inter = _intersection_area(a, b)
     if inter <= 0:
         return 0.0
     area_a = max(1, (a[2] - a[0]) * (a[3] - a[1]))
     area_b = max(1, (b[2] - b[0]) * (b[3] - b[1]))
     return inter / float(area_a + area_b - inter)
+
+
+def box_containment(inner: tuple[int, int, int, int], outer: tuple[int, int, int, int]) -> float:
+    inter = _intersection_area(inner, outer)
+    if inter <= 0:
+        return 0.0
+    return inter / float(max(1, (inner[2] - inner[0]) * (inner[3] - inner[1])))
+
+
+def _is_cjk_or_box_garbage(text: str) -> bool:
+    return bool(_CJK_OR_BOX_RE.search(text))
+
+
+def _is_valid_ui_glyph(text: str, conf: float) -> bool:
+    if conf < 0.75:
+        return False
+    tok = text.strip()
+    return tok in _VALID_GLYPH_SET or bool(_VALID_GLYPH_RE.match(tok))
+
+
+def _is_square_icon_sized(box: tuple[int, int, int, int]) -> bool:
+    bw = box[2] - box[0]
+    bh = box[3] - box[1]
+    if not (12 <= bw <= 48 and 12 <= bh <= 48):
+        return False
+    ratio = bw / max(1.0, float(bh))
+    return 0.6 <= ratio <= 1.6
+
+
+def _frame_is_cjk(ocr_items: list[tuple[tuple[int, int, int, int], str, float]]) -> bool:
+    total_chars = 0
+    cjk_chars = 0
+    for box, text, _conf in ocr_items:
+        s = "".join(text.split())
+        if len(s) <= 2 and _is_square_icon_sized(box):
+            continue
+        total_chars += len(s)
+        cjk_chars += len(_CJK_OR_BOX_RE.findall(s))
+    return total_chars >= 8 and (cjk_chars / total_chars) > 0.15
 
 
 def _center(box: tuple[int, int, int, int]) -> tuple[float, float]:
@@ -83,23 +129,55 @@ def merge_ocr_and_icons(
     *,
     iou_thresh: float = 0.6,
 ) -> list[DetectedElement]:
-    """Merge OCR text boxes and icon boxes, keeping tighter OCR boxes on overlap."""
+    """Merge OCR text boxes and icon boxes, suppressing CJK garbage on monochrome icons."""
+    cjk_frame = _frame_is_cjk(ocr_items)
+    icon_labels: dict[int, str] = {}
     elements: list[DetectedElement] = []
+    consumed_icons: set[int] = set()
+
     for box, text, conf in ocr_items:
         label = " ".join(text.split())
-        if label:
-            elements.append(DetectedElement(id=0, kind="clickable_text", label=label, box=box, confidence=float(conf)))
-
-    for ibox, iconf in icon_boxes:
-        if any(box_iou(ibox, el.box) > iou_thresh for el in elements):
+        if not label:
             continue
-        elements.append(DetectedElement(id=0, kind="icon", label="", box=ibox, confidence=float(iconf)))
+        cval = float(conf)
+        hit_idx = next(
+            (
+                i
+                for i, (ibox, _iconf) in enumerate(icon_boxes)
+                if box_iou(box, ibox) >= 0.35 or box_containment(box, ibox) >= 0.60
+            ),
+            None,
+        )
+        if hit_idx is not None:
+            if not cjk_frame and _is_cjk_or_box_garbage(label):
+                # Drop CJK/box-drawing hallucinations (e.g. 口, 三, 八, 日) over YOLO icons.
+                continue
+            if _is_valid_ui_glyph(label, cval):
+                # Promote clean icon glyphs ("T", "?", "100%") onto the icon element itself.
+                icon_labels[hit_idx] = label
+                continue
+            if len(label) == 1 and cval < 0.75:
+                # Drop low-confidence single-char icon hallucinations (e.g. 'O' on circle, '0' on arrow).
+                continue
+            if box_iou(box, icon_boxes[hit_idx][0]) > iou_thresh:
+                consumed_icons.add(hit_idx)
+        elif not cjk_frame and len(label) <= 2 and _is_cjk_or_box_garbage(label) and cval < 0.85 and _is_square_icon_sized(box):
+            # Drop orphan icon-sized CJK hallucinations even if detector missed the icon.
+            continue
+        elements.append(DetectedElement(id=0, kind="clickable_text", label=label, box=box, confidence=cval))
+
+    for i, (ibox, iconf) in enumerate(icon_boxes):
+        if i in consumed_icons:
+            continue
+        if i not in icon_labels and any(box_iou(ibox, el.box) > iou_thresh for el in elements):
+            continue
+        elements.append(DetectedElement(id=0, kind="icon", label=icon_labels.get(i, ""), box=ibox, confidence=float(iconf)))
     return elements
 
 
 def enrich_neighbors(elements: list[DetectedElement], max_dist: float = 260.0) -> None:
-    """Attach nearest OCR neighbor direction hint to unlabeled icon elements."""
-    texts = [el for el in elements if el.kind == "clickable_text" and el.label]
+    """Attach nearest real text or labeled-icon neighbor hint to unlabeled icon elements."""
+    texts = [el for el in elements if el.label and (el.kind == "clickable_text" or el.kind == "icon")]
     if not texts:
         return
     for el in elements:

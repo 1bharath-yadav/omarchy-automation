@@ -294,6 +294,26 @@ class AutomationService:
                 include_ascii=bool(params.get("ascii", False)), crop_spec=params.get("crop"),
                 abort_event=abort_event, interrupt_event=interrupt_event,
             )
+            icons_learned = 0
+            if params.get("learn_icons") and win.address:
+                from grounding_layout import enrich_neighbors, render_ascii_map
+                from icon_harvest import harvest_toolbar_icons
+                from PIL import Image
+
+                pil_base = img if isinstance(img, Image.Image) else Image.fromarray(img, mode="RGB")
+                icons_learned = harvest_toolbar_icons(
+                    compositor=self.compositor,
+                    perception=self.perception,
+                    win=win,
+                    base_img=pil_base,
+                    elements=parsed.elements,
+                    abort_event=abort_event,
+                    interrupt_event=interrupt_event,
+                )
+                if icons_learned:
+                    enrich_neighbors(parsed.elements)
+                    if params.get("ascii"):
+                        parsed.ascii_map = render_ascii_map(parsed.elements, *pil_base.size)
             img_size = (int(img.shape[1]), int(img.shape[0])) if hasattr(img, "shape") else img.size
             del img
             frame_id = uuid.uuid4().hex[:12]
@@ -303,6 +323,8 @@ class AutomationService:
                 self._frames.pop(next(iter(self._frames)), None)
 
             out = build_observe_response(win, frame_id, parsed, params)
+            if params.get("learn_icons"):
+                out["icons_learned"] = icons_learned
             out["latency_ms"] = round((time.perf_counter_ns() - t_start) / 1_000_000.0, 1)
             if not parsed.cache_hit:
                 _trim_rss()
