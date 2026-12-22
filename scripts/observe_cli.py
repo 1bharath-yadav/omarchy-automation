@@ -22,6 +22,8 @@ def register_observe_parser(subparsers: Any, parser_cls: type[argparse.ArgumentP
         obs.add_argument(flag, help=htxt)
     for flag, htxt in (
         ("--ascii", "include 120x40 ASCII spatial canvas"),
+        ("--image", "save privacy-masked downscaled window image (<=1280x720)"),
+        ("--som", "save privacy-masked Set-of-Mark annotated image (<=1280x720)"),
         ("--crop-only", "capture 512x512 --crop without running OCR/YOLO"),
         ("--with-overlays", "keep Wayscriber overlay visible during capture"),
         ("--wait-change", "wait until pixels change before returning"),
@@ -30,6 +32,7 @@ def register_observe_parser(subparsers: Any, parser_cls: type[argparse.ArgumentP
         ("--no-daemon", "parse inline without daemon"),
     ):
         obs.add_argument(flag, action="store_true", help=htxt)
+    obs.add_argument("--img-format", choices=["webp", "png"], default="webp", help="format for --image/--som output")
     obs.add_argument("--stable-ms", type=int, default=300, help="quiet stability duration in ms")
     obs.add_argument("--blink-tiles", type=int, default=1, help="blinking tiles ignored for stability")
     obs.add_argument("--timeout-ms", type=int, default=2500, help="wait timeout in ms")
@@ -54,9 +57,11 @@ def handle_observe(
         for key in ("find", "region", "wait_text"):
             if getattr(args, key, None):
                 obs_p[key] = getattr(args, key)
-        for flag in ("crop_only", "with_overlays", "wait_change", "until_stable", "learn_icons"):
+        for flag in ("image", "som", "crop_only", "with_overlays", "wait_change", "until_stable", "learn_icons"):
             if getattr(args, flag, False):
                 obs_p[flag] = True
+        if args.image or args.som:
+            obs_p["img_format"] = args.img_format
         if args.wait_change or args.wait_text or args.until_stable:
             obs_p["timeout_ms"] = args.timeout_ms
         if args.until_stable:
@@ -88,12 +93,31 @@ def handle_observe(
         "cache_hit": res.get("cache_hit", False),
         "elements": [{f: el.get(f) for f in fields if f in el} for el in elems],
     }
-    for extra in ("timed_out", "matched", "ascii_map", "crop_path", "crop_only", "crop_count", "dirty_crops", "icons_learned", "latency_ms", "steering_note"):
+    for extra in (
+        "timed_out",
+        "matched",
+        "ascii_map",
+        "image_path",
+        "som_path",
+        "warning",
+        "scale",
+        "logical_size",
+        "timings",
+        "crop_path",
+        "crop_only",
+        "crop_count",
+        "dirty_crops",
+        "icons_learned",
+        "latency_ms",
+        "steering_note",
+    ):
         if res.get(extra) or (extra in res and extra in ("timed_out", "matched", "ascii_map", "crop_path", "crop_only", "latency_ms")):
             payload[extra] = res[extra]
     helps = []
     if res.get("total", len(elems)) > len(elems):
         helps.append(f"Run `omarchy-automation observe --limit {res['total']}` or `--find <text>` / `--region A1:C4`.")
+    if res.get("warning"):
+        helps.append("Run `omarchy-automation observe --som` for ID overlay or `--crop <cell>` for native detail.")
     helps.append("Run `omarchy-automation observe --crop <id|cell>` for a 512x512 zoom crop.")
     emit_result_fn(payload, root_name="observe", as_json=args.json, helps=helps)
     return 0

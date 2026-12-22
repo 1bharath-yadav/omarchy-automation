@@ -278,6 +278,46 @@ class CliTests(unittest.TestCase):
         self.assertEqual(proc.stdout.strip(), cli.VERSION)
         self.assertLess(elapsed - floor, 0.05)
 
+    def test_observe_visual_fallback_and_act_guard_flags(self):
+        with patch.object(
+            cli,
+            "rpc_call",
+            return_value={
+                "frame_id": "f9",
+                "count": 0,
+                "total": 0,
+                "changed_tiles": 2,
+                "cache_hit": False,
+                "elements": [],
+                "scale": 1.0,
+                "logical_size": [1920, 1080],
+                "warning": "2 unlabeled/low_conf icons -> retry with oa observe --som",
+                "som_path": "/tmp/f9_som.png",
+            },
+        ) as rpc:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cli.main(["observe", "--som", "--image", "--img-format", "png"]), 0)
+            self.assertTrue(rpc.call_args.args[1]["som"])
+            self.assertTrue(rpc.call_args.args[1]["image"])
+            self.assertEqual(rpc.call_args.args[1]["img_format"], "png")
+            self.assertIn("som_path: /tmp/f9_som.png", out.getvalue())
+            self.assertIn("scale: 1.0", out.getvalue())
+
+        with patch.object(cli, "rpc_call", return_value={"status": "focus_mismatch", "stage": "readback", "expected": "#3b82f6"}) as rpc:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cli.main(["act", "type", "--xy", "380,342", "--text", "#3b82f6", "--guard", "--select", "word", "--submit"]), 0)
+            self.assertTrue(rpc.call_args.args[1]["guard"])
+            self.assertEqual(rpc.call_args.args[1]["select_mode"], "word")
+            self.assertTrue(rpc.call_args.args[1]["submit"])
+            self.assertIn("focus_mismatch", out.getvalue())
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cli.main(["act", "type", "--xy", "10,10", "--text", "abc", "--guard", "--raw"]), 2)
+        self.assertIn("usage_error", out.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

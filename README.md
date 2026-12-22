@@ -100,16 +100,18 @@ oa windows
 oa workspace 9
 oa run "omarchy hyprland focus app" -- chrome
 
-# 2. Ground active window into an ID-indexed TOON table + 120×40 ASCII map
+# 2. Ground active window into an ID-indexed TOON table + 120×40 ASCII map (opt-in visual fallback when warned)
 oa observe --ascii
+oa observe --som --img-format webp
 oa observe --crop F2 --crop-only
 
 # 3. Preview intent on screen with Wayscriber before acting
 oa annotate box --target 14
 oa annotate text --target 14 --text "Click here"
 
-# 4. Act safely, replay macros, or compile verified audit traces
+# 4. Act safely (use --guard on web canvases to prevent hotkey leaks), replay macros, or compile verified audit traces
 oa act click --target 14 --observe
+oa act type --xy 380,342 --text "#3b82f6" --guard --select word --submit
 oa act run --observe --stdin < macro.json
 oa audit compile --app genoffice --since-min 15 --out macro.json
 ```

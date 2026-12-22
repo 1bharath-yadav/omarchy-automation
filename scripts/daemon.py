@@ -315,8 +315,23 @@ class AutomationService:
                     if params.get("ascii"):
                         parsed.ascii_map = render_ascii_map(parsed.elements, *pil_base.size)
             img_size = (int(img.shape[1]), int(img.shape[0])) if hasattr(img, "shape") else img.size
+            if params.get("image") or params.get("som"):
+                from som_render import build_fallback_artifacts
+
+                frame_id = uuid.uuid4().hex[:12]
+                artifacts = build_fallback_artifacts(
+                    img,
+                    parsed.elements,
+                    frame_id=frame_id,
+                    want_image=bool(params.get("image", False)),
+                    want_som=bool(params.get("som", False)),
+                    fmt=str(params.get("img_format") or "webp"),
+                )
+                parsed.image_path = artifacts.get("image_path")
+                parsed.som_path = artifacts.get("som_path")
+            else:
+                frame_id = uuid.uuid4().hex[:12]
             del img
-            frame_id = uuid.uuid4().hex[:12]
             self._frames[frame_id] = FrameSnapshot(frame_id=frame_id, window=win, img_size=img_size, elements=parsed.elements)
             self._last_frame_id = frame_id
             while len(self._frames) > 6:
@@ -490,13 +505,33 @@ class AutomationService:
         elif target_xy or from_xy:
             self.watcher.set_expected_cursor(target_xy or from_xy)  # type: ignore[arg-type]
         try:
-            res = self.executor.execute(
-                action, target_xy=target_xy, from_xy=from_xy, to_xy=to_xy,
-                direction=str(params.get("dir") or "down"), steps=int(params.get("steps") or 3),
-                text=params.get("text"), key=params.get("key"),
-                raw=bool(params.get("raw", False)), speed=speed,
-                abort_event=self.watcher.abort_event, interrupt_event=self.watcher.interrupt_event,
-            )
+            if action == "type" and params.get("guard") and not params.get("raw"):
+                if target_xy is None or cur_win is None:
+                    raise InputExecutionError("invalid_args", "--guard requires a target (--target, --cell, or --xy) and window")
+                from focus_guard import run_guarded_type
+
+                guard_res = run_guarded_type(
+                    compositor=self.compositor,
+                    executor=self.executor,
+                    ocr_backend=self.perception._get_ocr(),
+                    win=cur_win,
+                    target_xy=target_xy,
+                    text=str(params.get("text") or ""),
+                    select_mode=str(params.get("select_mode") or "all"),
+                    submit=bool(params.get("submit", False)),
+                    speed=speed,
+                    abort_event=self.watcher.abort_event,
+                    interrupt_event=self.watcher.interrupt_event,
+                )
+                res = guard_res.to_dict()
+            else:
+                res = self.executor.execute(
+                    action, target_xy=target_xy, from_xy=from_xy, to_xy=to_xy,
+                    direction=str(params.get("dir") or "down"), steps=int(params.get("steps") or 3),
+                    text=params.get("text"), key=params.get("key"),
+                    raw=bool(params.get("raw", False)), speed=speed,
+                    abort_event=self.watcher.abort_event, interrupt_event=self.watcher.interrupt_event,
+                )
         finally:
             if manage_watcher:
                 self.watcher.end_run()

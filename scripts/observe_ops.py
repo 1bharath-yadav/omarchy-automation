@@ -146,6 +146,8 @@ def build_observe_response(win: Any, frame_id: str, parsed: ParseResult, params:
     limit = int(params.get("limit") or len(filtered) or 180)
     out: dict[str, Any] = {
         "window": win.to_dict(), "frame_id": frame_id,
+        "scale": float(getattr(win, "scale", 1.0) or 1.0),
+        "logical_size": [int(getattr(win, "w", 0)), int(getattr(win, "h", 0))],
         "count": min(limit, len(filtered)), "total": len(parsed.elements),
         "changed_tiles": parsed.changed_tiles, "cache_hit": parsed.cache_hit,
         "elements": [el.to_dict() for el in filtered[:limit]],
@@ -154,6 +156,14 @@ def build_observe_response(win: Any, frame_id: str, parsed: ParseResult, params:
         out["matched"] = len(filtered)
     if parsed.ascii_map is not None:
         out["ascii_map"] = parsed.ascii_map
+    if parsed.warning:
+        out["warning"] = parsed.warning
+    if parsed.image_path:
+        out["image_path"] = parsed.image_path
+    if parsed.som_path:
+        out["som_path"] = parsed.som_path
+    if parsed.timings:
+        out["timings"] = parsed.timings
     if parsed.crop_path is not None:
         out["crop_path"] = parsed.crop_path
     if parsed.crop_count > 0:

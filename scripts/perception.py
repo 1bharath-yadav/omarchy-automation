@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -317,6 +318,10 @@ class ParseResult:
     ascii_map: str | None = None
     crop_path: str | None = None
     crop_count: int = 0
+    warning: str | None = None
+    image_path: str | None = None
+    som_path: str | None = None
+    timings: dict[str, float] | None = None
 
 
 class PerceptionEngine:
@@ -372,7 +377,7 @@ class PerceptionEngine:
                 self._icon_classifier = cand if cand.available() else None
             return self._icon_classifier
 
-    def _classify_uncached_icons(self, pil_img: Image.Image, elements: list[DetectedElement]) -> None:
+    def _classify_uncached_icons(self, pil_img: Image.Image, elements: list[DetectedElement]) -> tuple[float, float]:
         misses = [
             el for el in elements
             if el.kind == "icon" and not el.label and is_icon_sized_box(el.box)
@@ -380,14 +385,15 @@ class PerceptionEngine:
         if not misses:
             if self._icon_classifier is not None and hasattr(self._icon_classifier, "maybe_unload"):
                 self._icon_classifier.maybe_unload()
-            return
+            return 0.0, 0.0
         clf = self._get_icon_classifier()
         if clf is None:
-            return
+            return 0.0, 0.0
         labels = clf.classify_crops(pil_img, [el.box for el in misses])
         for el, lbl in zip(misses, labels, strict=True):
             if lbl:
                 el.label = lbl
+        return float(getattr(clf, "last_load_ms", 0.0)), float(getattr(clf, "last_infer_ms", 0.0))
 
     def unload(self) -> None:
         with self._lock:
@@ -414,8 +420,20 @@ class PerceptionEngine:
         f_det = ex.submit(detector.detect, sub_img)
         return f_ocr.result(), f_det.result()
 
-    def _detect_full_frame(self, pil_img: Image.Image, app_class: str) -> list[DetectedElement]:
+    def _detect_full_frame(self, pil_img: Image.Image, app_class: str) -> tuple[list[DetectedElement], dict[str, float]]:
+        from toolbar_edges import detect_perimeter_icon_boxes
+
+        t0 = time.perf_counter_ns()
         ocr_items, icon_boxes = self._run_parallel(pil_img)
+        det_ocr_ms = round((time.perf_counter_ns() - t0) / 1_000_000.0, 1)
+
+        t_edge = time.perf_counter_ns()
+        existing = [item[0] for item in ocr_items] + [item[0] for item in icon_boxes]
+        edge_icons = detect_perimeter_icon_boxes(pil_img, existing_boxes=existing)
+        edge_ms = round((time.perf_counter_ns() - t_edge) / 1_000_000.0, 1)
+        if edge_icons:
+            icon_boxes = [*icon_boxes, *edge_icons]
+
         elements = merge_ocr_and_icons(ocr_items, icon_boxes)
         for el in elements:
             if el.kind == "icon":
@@ -424,9 +442,15 @@ class PerceptionEngine:
                 cached_label = self._icon_cache.lookup(el.dhash, app_class, vec=vec)
                 if cached_label:
                     el.label = cached_label
-        self._classify_uncached_icons(pil_img, elements)
+        cls_load_ms, cls_infer_ms = self._classify_uncached_icons(pil_img, elements)
         enrich_neighbors(elements)
-        return sort_reading_order(elements, *pil_img.size)
+        timings = {
+            "det_ocr_ms": det_ocr_ms,
+            "edge_ms": edge_ms,
+            "cls_load_ms": cls_load_ms,
+            "cls_infer_ms": cls_infer_ms,
+        }
+        return sort_reading_order(elements, *pil_img.size), timings
 
     def _refresh_cache_lru(
         self, window_key: str, hashes: list[str], elements: list[DetectedElement], curr_rgb: np.ndarray
@@ -459,6 +483,7 @@ class PerceptionEngine:
             hashes = tile_hashes(curr_rgb)
             dirty = dirty_tiles(self._prev_hashes.get(window_key), hashes)
             crop_count = 0
+            timings: dict[str, float] | None = None
             if not dirty and window_key in self._prev_elements:
                 elements = self._prev_elements.pop(window_key)
                 self._prev_elements[window_key] = elements
@@ -537,10 +562,13 @@ class PerceptionEngine:
                     elements = sort_reading_order(elements, *pil_img.size)
                     crop_count = len(crops)
                 else:
-                    elements = self._detect_full_frame(pil_img, app_class)
+                    elements, timings = self._detect_full_frame(pil_img, app_class)
                 self._refresh_cache_lru(window_key, hashes, elements, curr_rgb)
                 cache_hit = False
 
+            from som_render import compute_observe_warning
+
+            warning = compute_observe_warning(elements, pil_img.size)
             ascii_map = render_ascii_map(elements, *pil_img.size) if include_ascii else None
             crop_path: str | None = None
             if crop_spec:
@@ -554,6 +582,8 @@ class PerceptionEngine:
                 ascii_map=ascii_map,
                 crop_path=crop_path,
                 crop_count=crop_count,
+                warning=warning,
+                timings=timings,
             )
 
     @staticmethod

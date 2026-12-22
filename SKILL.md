@@ -35,6 +35,7 @@ oa commands [--group <g>]
 
 # Screen grounding
 oa observe [--window <addr>] [--ascii] [--find <q>] [--region A1:C4]
+oa observe [--image|--som] [--img-format webp|png]   # opt-in privacy-masked visual fallback (<=1280x720)
 oa observe {--wait-text <t>|--wait-change|--until-stable} [--timeout-ms <ms>]
 oa observe --crop <id|cell> [--crop-only] [--with-overlays]
 oa observe [--window <addr>] --learn-icons   # hover unlabeled icons -> cache tooltips
@@ -43,7 +44,7 @@ oa observe [--window <addr>] --learn-icons   # hover unlabeled icons -> cache to
 oa act {click|dblclick} {--target <id>|--cell <A1>|--xy <x,y>}
 oa act drag --from {id:<n>|cell:<A1>|xy:<x,y>} --to {id:<n>|cell:<A1>|xy:<x,y>}
 oa act scroll --dir {up|down|left|right} [--steps <n>] [--target <id>]
-oa act {type|paste} {--text <s>|--stdin} [--target <id>]   # type: --raw; paste: --key <paste-chord>
+oa act {type|paste} {--text <s>|--stdin} [--target <id>]   # type: --raw | --guard [--select word|all] [--submit]; paste: --key <paste-chord>
 oa act press --key <chord> [--target <id>]
 oa act run {--stdin|--file <p>} [--observe] [--restore-focus] [--speed fast|balanced|deliberate]
 

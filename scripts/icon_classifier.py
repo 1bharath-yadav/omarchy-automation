@@ -60,12 +60,33 @@ def _l2_normalize(arr: np.ndarray) -> np.ndarray:
     return arr / np.maximum(norms, 1e-8)
 
 
+def _contrast_stretch_gray(gray: np.ndarray) -> np.ndarray:
+    """Robust percentile min-max stretch (p2..p98 -> 0..255) for highlighted/low-contrast glyphs."""
+    p2, p98 = np.percentile(gray, (2, 98))
+    if p98 - p2 < 8.0:
+        return gray
+    stretched = (gray.astype(np.float32) - float(p2)) * (255.0 / float(p98 - p2))
+    return np.clip(stretched, 0.0, 255.0).astype(np.uint8)
+
+
+def _should_normalize_grayscale(arr: np.ndarray, border: np.ndarray) -> bool:
+    """Normalize monochrome or saturated-highlight icons (e.g. yellow active pills); keep rich color icons."""
+    border_f = border.astype(np.float32)
+    border_sat = float(np.median(border_f.max(axis=1) - border_f.min(axis=1)))
+    if border_sat >= 40.0:
+        return True
+    rgb_f = arr.astype(np.float32)
+    chroma = rgb_f.max(axis=2) - rgb_f.min(axis=2)
+    return float(np.percentile(chroma, 90)) < 35.0
+
+
 def preprocess_icon_crop(
     image: Image.Image,
     box: tuple[int, int, int, int],
     *,
     target_size: int = INPUT_SIZE,
     pad_px: int = 5,
+    normalize_polarity: bool = False,
 ) -> np.ndarray:
     """Upscale and pad a tiny UI icon onto a matching-bg 224x224 canvas, normalized per SigLIP 2."""
     w, h = image.size
@@ -79,6 +100,18 @@ def preprocess_icon_crop(
     crop = image.crop((x1, y1, x2, y2)).convert("RGB")
     arr = np.asarray(crop, dtype=np.uint8)
     border = np.concatenate([arr[0, :, :], arr[-1, :, :], arr[:, 0, :], arr[:, -1, :]], axis=0)
+    border_f = border.astype(np.float32)
+    border_sat = float(np.median(border_f.max(axis=1) - border_f.min(axis=1)))
+    if border_sat >= 40.0 or (normalize_polarity and _should_normalize_grayscale(arr, border)):
+        gray = np.asarray(crop.convert("L"), dtype=np.uint8)
+        g_border = np.concatenate([gray[0, :], gray[-1, :], gray[:, 0], gray[:, -1]])
+        # Invert only dark-background / dark-pill icons; bright yellow highlights stay dark-on-light.
+        if normalize_polarity and g_border.size > 0 and float(np.median(g_border)) < 128.0:
+            gray = 255 - gray
+        gray = _contrast_stretch_gray(gray)
+        crop = Image.fromarray(np.stack([gray, gray, gray], axis=-1), mode="RGB")
+        arr = np.asarray(crop, dtype=np.uint8)
+        border = np.concatenate([arr[0, :, :], arr[-1, :, :], arr[:, 0, :], arr[:, -1, :]], axis=0)
     bg_rgb = tuple(int(v) for v in np.median(border, axis=0))
 
     cw, ch = crop.size
@@ -103,6 +136,60 @@ def preprocess_icon_crop(
     return pixels.transpose(2, 0, 1)
 
 
+_CHIRAL_PAIRS: tuple[tuple[str, str], ...] = (
+    ("undo", "redo"),
+    ("back", "forward"),
+    ("rotate left", "rotate right"),
+    ("indent", "outdent"),
+    ("align left", "align right"),
+    ("previous", "next"),
+)
+
+
+def resolve_chiral_pair(
+    crop_gray: np.ndarray,
+    top1_label: str,
+    top2_label: str,
+) -> str | None:
+    """Break mirror-symmetric left/right icon ties via horizontal ink center-of-mass."""
+    l1 = top1_label.lstrip("~").strip().lower()
+    l2 = top2_label.lstrip("~").strip().lower()
+    matched_pair: tuple[str, str] | None = None
+    for left_kw, right_kw in _CHIRAL_PAIRS:
+        has_l = (left_kw in l1) or (left_kw in l2)
+        has_r = (right_kw in l1) or (right_kw in l2)
+        if has_l and has_r and ((left_kw in l1) != (left_kw in l2)):
+            matched_pair = (left_kw, right_kw)
+            break
+    if matched_pair is None or crop_gray.size == 0:
+        return None
+    left_kw, _ = matched_pair
+    g = crop_gray.astype(np.float32)
+    border = np.concatenate([g[0, :], g[-1, :], g[:, 0], g[:, -1]])
+    bg = float(np.median(border)) if border.size else 255.0
+    ink = np.abs(g - bg)
+    # Weight strongly by high-ink pixels; arrow tips push center-of-mass toward target direction.
+    total = float(ink.sum())
+    if total < 1e-3:
+        return None
+    # Compare upper-half (arrow head) horizontal centroid relative to crop center.
+    upper_h = max(1, g.shape[0] * 2 // 3)
+    upper = ink[:upper_h, :]
+    ut = float(upper.sum())
+    if ut < 1e-3:
+        return None
+    xs = np.arange(g.shape[1], dtype=np.float32)
+    com_x = float((upper * xs[None, :]).sum() / ut)
+    mid = (g.shape[1] - 1) / 2.0
+    # Left-leaning head => left_kw (e.g. Undo), right-leaning head => right_kw (e.g. Redo).
+    if abs(com_x - mid) < max(0.35, g.shape[1] * 0.025):
+        return None
+    want_left = com_x < mid
+    if want_left:
+        return top1_label if left_kw in l1 else top2_label
+    return top1_label if left_kw not in l1 else top2_label
+
+
 def rank_embedding(
     vec: np.ndarray,
     vocab_emb: np.ndarray,
@@ -111,25 +198,32 @@ def rank_embedding(
     accept_sim: float = DEFAULT_ACCEPT_SIM,
     uncertain_sim: float = DEFAULT_UNCERTAIN_SIM,
     min_margin: float = DEFAULT_MIN_MARGIN,
+    crop_gray: np.ndarray | None = None,
 ) -> tuple[str, float]:
-    """Return ('Label' | '~Label' | '', top1_sim) using calibrated cosine + margin thresholds."""
+    """Return ('Label' | '~Label' | '', top1_sim) using calibrated cosine + margin + chirality."""
     if len(labels) == 0 or vocab_emb.size == 0:
         return "", 0.0
     sims = vocab_emb @ _l2_normalize(vec.astype(np.float32))
     if sims.size == 1:
-        top1_idx, top1, margin = 0, float(sims[0]), 1.0
+        top1_idx, top2_idx, top1, margin = 0, 0, float(sims[0]), 1.0
     else:
         top2 = np.argpartition(sims, -2)[-2:]
         top2 = top2[np.argsort(sims[top2])[::-1]]
-        top1_idx = int(top2[0])
-        top1 = float(sims[top2[0]])
-        margin = top1 - float(sims[top2[1]])
+        top1_idx, top2_idx = int(top2[0]), int(top2[1])
+        top1 = float(sims[top1_idx])
+        margin = top1 - float(sims[top2_idx])
 
+    chosen = ""
     if top1 >= accept_sim and margin >= min_margin:
-        return labels[top1_idx], top1
-    if top1 >= uncertain_sim and margin >= min_margin * 0.5:
-        return f"~{labels[top1_idx]}", top1
-    return "", top1
+        chosen = labels[top1_idx]
+    elif top1 >= uncertain_sim and margin >= min_margin * 0.5:
+        chosen = f"~{labels[top1_idx]}"
+    if chosen and crop_gray is not None and sims.size > 1 and margin < 0.06:
+        resolved = resolve_chiral_pair(crop_gray, labels[top1_idx], labels[top2_idx])
+        if resolved is not None:
+            prefix = "~" if chosen.startswith("~") else ""
+            chosen = f"{prefix}{resolved}"
+    return chosen, top1
 
 
 def _extract_image_embeds(outputs: list[np.ndarray]) -> np.ndarray:
@@ -172,6 +266,8 @@ class SiglipIconClassifier:
         self._vocab_emb: np.ndarray | None = None
         self._labels: list[str] = []
         self._last_used: float = 0.0
+        self.last_load_ms: float = 0.0
+        self.last_infer_ms: float = 0.0
 
     @property
     def is_loaded(self) -> bool:
@@ -203,6 +299,7 @@ class SiglipIconClassifier:
             return True
         if not self.available():
             return False
+        t_load = time.perf_counter_ns()
         import openvino as ov
 
         vis_path = self.model_path or _find_vision_model(self.model_dir)
@@ -224,6 +321,7 @@ class SiglipIconClassifier:
         self._outputs = list(self._compiled.outputs)
         self._infer_request = self._compiled.create_infer_request()
         self._last_used = time.monotonic()
+        self.last_load_ms = round((time.perf_counter_ns() - t_load) / 1_000_000.0, 1)
         return True
 
     def unload(self) -> None:
@@ -240,12 +338,25 @@ class SiglipIconClassifier:
     def classify_crops(self, image: Image.Image, boxes: list[tuple[int, int, int, int]]) -> list[str]:
         """Classify a list of icon boxes; returns '' for abstained/unavailable entries."""
         if not boxes:
+            self.last_load_ms = 0.0
+            self.last_infer_ms = 0.0
             return []
+        was_loaded = self.is_loaded
         if not self._ensure_loaded():
             return [""] * len(boxes)
+        if was_loaded:
+            self.last_load_ms = 0.0
         self._last_used = time.monotonic()
         assert self._vocab_emb is not None
+        t_inf = time.perf_counter_ns()
         tensors = [preprocess_icon_crop(image, b) for b in boxes]
+        gray_crops = [
+            np.asarray(
+                image.crop((max(0, int(b[0])), max(0, int(b[1])), min(image.width, int(b[2])), min(image.height, int(b[3])))).convert("L"),
+                dtype=np.uint8,
+            )
+            for b in boxes
+        ]
         embeds: list[np.ndarray] = []
         bs = self.batch_size
         for start in range(0, len(tensors), bs):
@@ -257,6 +368,7 @@ class SiglipIconClassifier:
             res = self._infer_request.infer([batch])
             out_list = [res[o] for o in self._outputs]
             embeds.extend(_extract_image_embeds(out_list)[:valid])
+        self.last_infer_ms = round((time.perf_counter_ns() - t_inf) / 1_000_000.0, 1)
         return [
             rank_embedding(
                 vec,
@@ -265,6 +377,7 @@ class SiglipIconClassifier:
                 accept_sim=self.accept_sim,
                 uncertain_sim=self.uncertain_sim,
                 min_margin=self.min_margin,
+                crop_gray=cg,
             )[0]
-            for vec in embeds
+            for vec, cg in zip(embeds, gray_crops, strict=True)
         ]

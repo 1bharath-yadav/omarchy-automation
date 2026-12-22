@@ -313,6 +313,18 @@ class InputExecutor:
             self._move_abs(tx, ty, env)
         return None
 
+    def _build_env(self) -> dict[str, str]:
+        return ydotool_env()
+
+    def click_multi(self, x: int, y: int, count: int, env: dict[str, str], *, gap_s: float = 0.03) -> None:
+        """Emit double/triple left click at logical (x, y) without risking whole-page Ctrl+a."""
+        self._move_abs(x, y, env)
+        time.sleep(0.02)
+        for i in range(max(1, int(count))):
+            self._click_btn("0xC0", env)
+            if i + 1 < count and gap_s > 0:
+                time.sleep(gap_s)
+
     def _mark_synthetic(self, codes: list[int], ttl_sec: float = 0.45) -> None:
         if self._on_synthetic_keys is not None:
             self._on_synthetic_keys(codes, ttl_sec)

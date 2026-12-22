@@ -142,3 +142,41 @@ def test_siglip_classifier_lazy_unload_ttl(tmp_path: Path) -> None:
     assert clf.is_loaded is True
     assert clf.maybe_unload(now=195.0) is True
     assert clf.is_loaded is False
+
+
+def test_preprocess_normalizes_yellow_highlight_without_inverting_to_light_on_dark() -> None:
+    from PIL import ImageDraw
+
+    # Bright yellow active toolbar button with dark glyph inside.
+    img = Image.new("RGB", (60, 60), (244, 234, 87))
+    ImageDraw.Draw(img).rectangle((22, 22, 38, 38), fill=(25, 25, 25))
+    tensor = preprocess_icon_crop(img, (10, 10, 50, 50))
+    # Border remains high (+1.0) and glyph center remains low (-1.0) after grayscale contrast stretch.
+    assert float(tensor[0, 5, 5]) > 0.7
+    assert float(tensor[0, 112, 112]) < -0.5
+    # All three channels equal -> grayscale normalized.
+    assert np.allclose(tensor[0], tensor[1]) and np.allclose(tensor[1], tensor[2])
+
+
+def test_preprocess_inverts_dark_pill_to_dark_on_light() -> None:
+    from PIL import ImageDraw
+
+    img = Image.new("RGB", (60, 60), (28, 30, 38))
+    ImageDraw.Draw(img).rectangle((22, 22, 38, 38), fill=(230, 230, 235))
+    tensor = preprocess_icon_crop(img, (10, 10, 50, 50), normalize_polarity=True)
+    assert float(tensor[0, 5, 5]) > 0.7
+    assert float(tensor[0, 112, 112]) < -0.5
+
+
+def test_resolve_chiral_pair_distinguishes_undo_and_redo() -> None:
+    from icon_classifier import resolve_chiral_pair
+
+    # Undo: arrow mass leaning left in upper half.
+    undo = np.full((32, 32), 240, dtype=np.uint8)
+    undo[4:16, 4:14] = 20
+    undo[16:28, 12:20] = 20
+    assert resolve_chiral_pair(undo, "Redo", "Undo") == "Undo"
+
+    # Redo: arrow mass leaning right in upper half.
+    redo = np.fliplr(undo)
+    assert resolve_chiral_pair(redo, "Undo", "Redo") == "Redo"

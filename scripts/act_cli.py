@@ -47,6 +47,9 @@ def register_act_parser(
         tgrp.add_argument("--stdin", action="store_true", help="read text from stdin")
         if mode == "type":
             tp.add_argument("--raw", action="store_true", help="force raw wtype keystrokes")
+            tp.add_argument("--guard", action="store_true", help="verify focus delta, paste via clipboard, and OCR readback")
+            tp.add_argument("--select", dest="select_mode", choices=["all", "word"], default="all", help="selection gesture when --guard is set")
+            tp.add_argument("--submit", action="store_true", help="press Return only after --guard readback matches")
         else:
             tp.add_argument("--key", help="paste shortcut (default Ctrl+v)")
         add_target_flags(tp, for_act=True)
@@ -120,9 +123,14 @@ def handle_act(
         params["dir"], params["steps"] = args.direction, args.steps
     if args.act_action in ("type", "paste"):
         params["text"] = sys.stdin.read() if args.stdin else args.text
-    for attr in ("raw", "observe", "expect_change", "restore_focus"):
+    if args.act_action == "type" and getattr(args, "guard", False) and getattr(args, "raw", False):
+        emit_error_fn("cannot combine --guard with --raw", as_json=args.json, code="usage_error")
+        return 2
+    for attr in ("raw", "guard", "submit", "observe", "expect_change", "restore_focus"):
         if getattr(args, attr, False):
             params[attr] = True
+    if args.act_action == "type" and getattr(args, "guard", False):
+        params["select_mode"] = getattr(args, "select_mode", "all")
     for attr in ("key", "speed"):
         if getattr(args, attr, None) is not None:
             params[attr] = getattr(args, attr)

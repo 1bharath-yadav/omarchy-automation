@@ -7,6 +7,7 @@ import socket
 import struct
 import threading
 import time
+import warnings
 from pathlib import Path
 
 EV_SYN = 0x00
@@ -51,6 +52,7 @@ class YdotooldClient:
         self._sock: socket.socket | None = None
         self._lock = threading.Lock()
         self._last_xy: tuple[int, int] | None = None
+        self._warned_hypr_move_abs = False
 
     def available(self) -> bool:
         return self.socket_path.exists()
@@ -96,8 +98,16 @@ class YdotooldClient:
             (EV_SYN, SYN_REPORT, 0),
         ])
 
-    def move_abs(self, x: int, y: int) -> None:
-        """Move pointer cleanly using relative deltas from tracked cursor (reset only on first call)."""
+    def move_abs(self, x: int, y: int, *, allow_uncalibrated: bool = False) -> None:
+        """Uncalibrated EV_REL fallback; prefer HyprlandCompositor.move_cursor for exact 1:1 pixels."""
+        if not allow_uncalibrated and not self._warned_hypr_move_abs and os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+            self._warned_hypr_move_abs = True
+            warnings.warn(
+                "YdotooldClient.move_abs uses relative EV_REL deltas affected by Hyprland pointer acceleration; "
+                "use HyprlandCompositor.move_cursor(x, y) for exact 1:1 logical positioning.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         tx, ty = int(x), int(y)
         if self._last_xy is None:
             # Mirror ydotool's EV_REL corner-reset convention without needing EV_ABS setup.
