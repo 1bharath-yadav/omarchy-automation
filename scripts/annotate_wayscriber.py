@@ -21,6 +21,7 @@ from annotate_geom import (
     sample_minimum_jerk,
 )
 from annotate_handwrite import layout_handwriting
+from annotate_math import MissingMathDependencyError, layout_math
 from PIL import Image
 from wayscriber_keymap import (
     BOARD_CHORDS,
@@ -495,6 +496,42 @@ class WayscriberController:
                     )
                     if len(subpaths) > max_strokes:
                         raise self._err_cls("invalid_args", f"handwrite generated {len(subpaths)} strokes (> max_strokes={max_strokes}); use shorter text or op='text'")
+                    if state["active_tool"] != "pen":
+                        self._select_tool(state, "pen", bindings, env)
+                    if raw_op.get("color"):
+                        self._apply_style(state, {"color": raw_op["color"]}, bindings, env)
+                    for sp in subpaths:
+                        if self._aborted(abort_event):
+                            return {"status": "aborted_by_user", "undone_steps": self._rollback(state, env), "stroke_count": state["stroke_count"]}
+                        ok = self._stream_stroke(state, sp, speed=op_speed, duration_ms=op_dur, jitter_px=0.0, mod_codes=[], env=env, abort_event=abort_event)
+                        if not ok:
+                            return {"status": "aborted_by_user", "undone_steps": self._rollback(state, env), "stroke_count": state["stroke_count"]}
+                        state["committed_undos"] += 1
+                        state["stroke_count"] += 1
+                elif kind == "math":
+                    latex = str(raw_op.get("latex") or raw_op.get("text") or "")
+                    if not latex.strip():
+                        raise self._err_cls("invalid_args", "math op requires 'latex'")
+                    box_raw = raw_op.get("box")
+                    if isinstance(box_raw, (list, tuple)) and len(box_raw) == 4:
+                        bx, by, bw, bh = (float(v) for v in box_raw)
+                        p0, p1 = map_points([(bx, by), (bx + bw, by + bh)], coord_space=op_space, anchor_box=anchor_box, win=win, img_size=img_size)
+                        fit_xywh = (p0[0], p0[1], max(1.0, p1[0] - p0[0]), max(1.0, p1[1] - p0[1]))
+                    else:
+                        ax1, ay1, ax2, ay2 = anchor_box
+                        fit_xywh = (float(ax1), float(ay1), max(1.0, float(ax2 - ax1)), max(1.0, float(ay2 - ay1)))
+                    max_strokes = int(raw_op.get("max_strokes") or 400)
+                    try:
+                        subpaths = layout_math(
+                            latex,
+                            fit_xywh,
+                            style=str(raw_op.get("style") or "tech"),
+                            align=str(raw_op.get("align") or "center"),
+                        )
+                    except MissingMathDependencyError as exc:
+                        raise self._err_cls("missing_optional_dependency", str(exc)) from exc
+                    if len(subpaths) > max_strokes:
+                        raise self._err_cls("invalid_args", f"math generated {len(subpaths)} strokes (> max_strokes={max_strokes})")
                     if state["active_tool"] != "pen":
                         self._select_tool(state, "pen", bindings, env)
                     if raw_op.get("color"):

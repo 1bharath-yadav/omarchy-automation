@@ -276,6 +276,15 @@ def build_single_annotate_ops(
         if lbox is not None and "box" not in op:
             op["box"] = [lbox[0], lbox[1], max(1, lbox[2] - lbox[0]), max(1, lbox[3] - lbox[1])]
         ops.append(op)
+    elif shape == "math":
+        op = {
+            "op": "math",
+            "latex": params.get("latex"),
+            **{k: params[k] for k in ("box", "style", "speed", "align", "coord_space") if k in params},
+        }
+        if lbox is not None and "box" not in op:
+            op["box"] = [lbox[0], lbox[1], max(1, lbox[2] - lbox[0]), max(1, lbox[3] - lbox[1])]
+        ops.append(op)
     elif shape in ("path", "poly", "pen", "marker", "laser", "eraser"):
         op = {"op": shape, **{k: v for k, v in params.items() if k in ("d", "fit_box", "smooth_iters", "points", "center", "sides", "radius", "coord_space", "speed")}}
         if shape == "path" and lbox is not None and "fit_box" not in op and params.get("coord_space", "screen_logical") == "screen_logical":

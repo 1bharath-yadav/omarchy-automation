@@ -10,6 +10,9 @@ readme = "README.md"
 requires-python = ">=3.12,<3.14"
 dependencies = []
 
+[project.optional-dependencies]
+math = ["matplotlib>=3.8"]
+
 [project.scripts]
 omarchy-automation = "cli:main"
 
