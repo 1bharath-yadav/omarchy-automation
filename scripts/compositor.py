@@ -328,6 +328,27 @@ class HyprlandCompositor:
         clients = query_hypr_json("j/clients", self.sock_path)
         return parse_windows(clients, mons, active_addr=active)
 
+    def active_monitor_window(self) -> WindowInfo:
+        """Return a logical-bounds WindowInfo covering the focused monitor (for empty workspaces/overlays)."""
+        mons = self.monitors()
+        if not mons:
+            raise CompositorError("no active monitors found")
+        mon = next((m for m in mons if m.focused), mons[0])
+        scale = max(0.1, mon.scale)
+        ws = self.active_workspace_name() or ""
+        return WindowInfo(
+            address="",
+            app="desktop",
+            title=f"workspace:{ws}" if ws else mon.name,
+            workspace=ws,
+            focused=False,
+            x=mon.x,
+            y=mon.y,
+            w=round(mon.width / scale),
+            h=round(mon.height / scale),
+            scale=scale,
+        )
+
     def resolve_window(self, address: str | None = None) -> WindowInfo:
         windows = self.list_windows()
         if address:

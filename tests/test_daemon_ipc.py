@@ -328,6 +328,14 @@ def test_cross_window_run_resets_frame_and_stateless_interrupt_returns_remaining
     assert empty_res["status"] == "ok"
     assert empty_res["window"] == ""
 
+    # Empty workspace observe must capture the active monitor without focusing windows[0].
+    mon_win = WindowInfo(address="", app="desktop", title="workspace:3", workspace="3", focused=False, x=0, y=0, w=1536, h=864)
+    svc.compositor.active_monitor_window = lambda: mon_win  # type: ignore[attr-defined]
+    obs_empty = svc.handle("observe", {})
+    assert obs_empty["window"]["address"] == ""
+    assert obs_empty["window"]["app"] == "desktop"
+    assert svc.compositor.focused == ""
+
     # Active observe blocks TTL unload
     svc._active_observes = 1
     svc._last_observe_ts = 1.0

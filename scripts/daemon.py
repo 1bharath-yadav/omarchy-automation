@@ -228,11 +228,22 @@ class AutomationService:
         hid_wayscriber = False
         try:
             req_win = params.get("window")
-            win = self.compositor.resolve_window(req_win)
+            if req_win:
+                win = self.compositor.resolve_window(req_win)
+            else:
+                focused = next((w for w in self.compositor.list_windows() if w.focused), None)
+                if focused is not None:
+                    win = focused
+                elif callable(getattr(self.compositor, "active_monitor_window", None)):
+                    # On an empty workspace (or layer overlay like Spotlight), observe the monitor directly
+                    # instead of focusing windows[0] on another workspace.
+                    win = self.compositor.active_monitor_window()
+                else:
+                    win = self.compositor.resolve_window(None)
             if deny_rule := match_privacy_zone(self.policy, app=win.app, title=win.title):
                 self.audit.log("privacy_block", app=win.app, action="observe", status="denied", target=win.title[:120], rule=deny_rule, window=win.address)
                 raise InputExecutionError("denied_privacy_zone", f"blocked by privacy rule {deny_rule!r}")
-            if (req_win or not win.focused) and self._ensure_visible_focus(win):
+            if req_win and self._ensure_visible_focus(win):
                 win = self.compositor.resolve_window(win.address)
             has_layer_fn = getattr(self.compositor, "has_layer", None)
             if not params.get("with_overlays") and callable(has_layer_fn) and has_layer_fn("wayscriber"):
@@ -502,8 +513,8 @@ class AutomationService:
     def attach_post_observe(self, res: dict[str, Any], params: dict[str, Any], *, consume_steering: bool = True) -> dict[str, Any]:
         if not params.get("observe") or res.get("status") != "ok":
             return res
-        target_win = res.get("window") or params.get("window")
-        if not target_win:
+        target_win = res.get("window") or params.get("window") or None
+        if target_win is None and not callable(getattr(self.compositor, "active_monitor_window", None)):
             focused = next((w for w in self.compositor.list_windows() if w.focused), None)
             if focused is None:
                 return {**res, "observe_skipped": "no_focused_window"}
