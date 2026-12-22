@@ -325,11 +325,14 @@ class PerceptionEngine:
         ocr: OcrBackend | None = None,
         detector: IconDetectorBackend | None = None,
         icon_cache: IconCache | None = None,
+        icon_classifier: Any | None = None,
         max_windows: int | None = None,
     ) -> None:
         self._ocr = ocr
         self._detector = detector
         self._icon_cache = icon_cache or IconCache()
+        self._icon_classifier = icon_classifier
+        self._icon_classifier_init = icon_classifier is not None
         env_max = os.environ.get("OMARCHY_AUTOMATION_MAX_WINDOWS")
         resolved_max = max_windows if max_windows is not None else (int(env_max) if env_max else 32)
         self._max_windows = max(1, resolved_max)
@@ -356,11 +359,37 @@ class PerceptionEngine:
                 self._detector = OpenVinoIconDetector()
             return self._detector
 
+    def _get_icon_classifier(self) -> Any | None:
+        with self._lock:
+            if not self._icon_classifier_init:
+                self._icon_classifier_init = True
+                from icon_classifier import SiglipIconClassifier
+
+                cand = SiglipIconClassifier()
+                self._icon_classifier = cand if cand.available() else None
+            return self._icon_classifier
+
+    def _classify_uncached_icons(self, pil_img: Image.Image, elements: list[DetectedElement]) -> None:
+        misses = [el for el in elements if el.kind == "icon" and not el.label]
+        if not misses:
+            return
+        clf = self._get_icon_classifier()
+        if clf is None:
+            return
+        labels = clf.classify_crops(pil_img, [el.box for el in misses])
+        for el, lbl in zip(misses, labels, strict=True):
+            if lbl:
+                el.label = lbl
+
     def unload(self) -> None:
         with self._lock:
             if self._executor is not None:
                 self._executor.shutdown(wait=True)
                 self._executor = None
+            if self._icon_classifier is not None and hasattr(self._icon_classifier, "unload"):
+                self._icon_classifier.unload()
+            self._icon_classifier = None
+            self._icon_classifier_init = False
             self._ocr = None
             self._detector = None
             self._prev_hashes.clear()
@@ -386,6 +415,7 @@ class PerceptionEngine:
                 cached_label = self._icon_cache.lookup(el.dhash, app_class)
                 if cached_label:
                     el.label = cached_label
+        self._classify_uncached_icons(pil_img, elements)
         enrich_neighbors(elements)
         return sort_reading_order(elements, *pil_img.size)
 

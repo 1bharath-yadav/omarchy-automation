@@ -187,6 +187,8 @@ def enrich_neighbors(elements: list[DetectedElement], max_dist: float = 260.0) -
         best_dist = max_dist
         best_hint = ""
         for txt in texts:
+            if txt is el:
+                continue
             tx, ty = _center(txt.box)
             dx = tx - ex
             dy = ty - ey

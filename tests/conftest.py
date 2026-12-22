@@ -8,3 +8,5 @@ import pytest
 @pytest.fixture(autouse=True)
 def _isolate_xdg_state_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    # Keep unit tests fast and deterministic regardless of locally downloaded SigLIP 2 weights.
+    monkeypatch.setenv("OMARCHY_AUTOMATION_ICON_CLS", "off")

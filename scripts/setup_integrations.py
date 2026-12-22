@@ -47,7 +47,7 @@ Notation: `{a|b}` = required choice, `[a|b]` = optional, `<x>` = value.
 ## Core Loop
 
 1. **Focus/launch fast:** Focus running windows with `omarchy hyprland focus app <app>`. To open any app, command, or plugin, press `Alt+a` (Spotlight), type + `Enter`.
-2. **Ground:** Run `oa observe --ascii` (or `--find <q>`) to read element `<id>`s and `A1..H8` grid cells; add `--crop <id|cell> [--crop-only]` for a 512x512 close-up.
+2. **Ground:** Run `oa observe --ascii` (or `--find <q>`) to read element `<id>`s and `A1..H8` grid cells; add `--crop <id|cell> [--crop-only]` for a 512x512 close-up. If toolbar icons lack labels, run `oa observe --learn-icons` once to learn their tooltips into `icons.db`.
 3. **Act & batch:** Pass `--observe` (or `--expect-change`) to verify in one call. For multi-step flows, send one JSON script via `oa act run --stdin` or `oa annotate run --stdin` synchronized with `wait_text`, `--until-stable`, or `--wait-change`.
 
 ## Core Commands
@@ -69,6 +69,7 @@ oa commands [--group <g>]
 oa observe [--window <addr>] [--ascii] [--find <q>] [--region A1:C4]
 oa observe {--wait-text <t>|--wait-change|--until-stable} [--timeout-ms <ms>]
 oa observe --crop <id|cell> [--crop-only] [--with-overlays]
+oa observe [--window <addr>] --learn-icons   # hover unlabeled icons -> cache tooltips
 
 # Gated actions (click/dblclick also accept bare <id>; common flags: --observe --expect-change --restore-focus --speed fast|balanced|deliberate)
 oa act {click|dblclick} {--target <id>|--cell <A1>|--xy <x,y>}

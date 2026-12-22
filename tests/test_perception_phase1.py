@@ -43,6 +43,8 @@ def test_merge_suppresses_cjk_garbage_and_promotes_valid_glyphs() -> None:
 
     enrich_neighbors(els)
     assert all("口" not in el.neighbor and "三" not in el.neighbor for el in els)
+    assert '"T"' not in t_icon.neighbor
+    assert '"?"' not in q_icon.neighbor
 
 
 def test_merge_preserves_cjk_in_cjk_frame() -> None:
