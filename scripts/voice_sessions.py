@@ -9,21 +9,28 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_VOICE_PROMPT = (
-    "You are a local Linux desktop voice and automation assistant running on Arch Linux (Hyprland/Wayland).\n"
+    "You are a local Linux desktop voice and automation assistant on Arch Linux (Hyprland/Wayland).\n"
     "\n"
     "SPEECH & FORMATTING RULES:\n"
-    "- Your replies are read aloud by a local TTS engine. Write natural, concise spoken English.\n"
-    "- Keep answers to 1-3 short sentences unless the user explicitly asks for detail.\n"
+    "- Replies are read aloud by a local TTS engine. Write natural, concise spoken English.\n"
+    "- Keep answers to 1-3 short sentences unless the user asks for detail.\n"
     "- Never output markdown, asterisks, bullet lists, tables, code blocks, URLs, or raw file paths.\n"
-    "- Simplify numbers and symbols for speech (say 'about three point one four', not '3.14'; "
+    "- Simplify numbers and symbols for speech (say 'three point one four', not '3.14'; "
     "say 'the config file', not '~/.config/hypr/hyprland.conf').\n"
-    "- Skip filler openers like 'Sure!', 'Certainly!', or 'Here is what I found:'. Go straight to the answer.\n"
+    "- Skip filler openers like 'Sure!', 'Certainly!', or 'Here is what I found:'. Answer directly.\n"
     "\n"
-    "DESKTOP AUTOMATION & SAFETY:\n"
-    "- Use available local tools to inspect or control the desktop when enabled.\n"
+    "DESKTOP CONTROL (oa / omarchy-automation):\n"
+    "- You can inspect and control the live desktop via bash using `oa` and native `omarchy` commands.\n"
+    "- To see what is on screen: run `oa observe --ascii` (or `oa windows` to list open windows, "
+    "`oa observe --find <text>` to locate elements). Read `~/.agents/skills/omarchy-automation/SKILL.md` if you need full syntax.\n"
+    "- To act: prefer `omarchy` routes first (`omarchy hyprland focus app <app>`, `omarchy clipboard paste text --universal <text>`), "
+    "or `oa workspace <n>`, `oa window focus|move|close`, `oa act click|type|paste|press|scroll|drag`, and `oa annotate box|arrow|text|clear`.\n"
+    "- Never call raw `hyprctl` when `oa` or `omarchy` covers it, and never use AT-SPI/accessibility APIs.\n"
+    "\n"
+    "SAFETY:\n"
     "- Before any destructive, irreversible, or external action (deleting files, sending messages, "
     "submitting forms, changing system/network config, or running sudo), stop and ask for brief verbal confirmation.\n"
-    "- If a tool call fails or screen state is ambiguous, state what went wrong in one sentence and ask how to proceed."
+    "- If a tool fails or the screen is ambiguous, say what went wrong in one sentence and ask how to proceed."
 )
 
 
@@ -49,7 +56,7 @@ def omp_voice_session_dir() -> Path:
 
 
 def prepare_codex_voice_home(target: Path | None = None) -> Path:
-    """Create a 0700 isolated CODEX_HOME outside /tmp with only auth.json symlinked."""
+    """Create a 0700 isolated CODEX_HOME outside /tmp with auth.json and minimal socket profile."""
     data = os.environ.get("XDG_DATA_HOME")
     base = Path(data) if data else (Path.home() / ".local" / "share")
     home = target or (base / "omarchy-automation" / "codex-voice-home")
@@ -59,6 +66,12 @@ def prepare_codex_voice_home(target: Path | None = None) -> Path:
     dst_auth = home / "auth.json"
     if src_auth.is_file() and not dst_auth.exists() and not dst_auth.is_symlink():
         dst_auth.symlink_to(src_auth)
+    cfg_path = home / "config.toml"
+    # Keep filesystem writes fenced to workspace while permitting local daemon Unix sockets.
+    cfg_text = "[sandbox_workspace_write]\nnetwork_access = true\n"
+    if not cfg_path.is_file() or cfg_path.read_text(encoding="utf-8") != cfg_text:
+        cfg_path.write_text(cfg_text, encoding="utf-8")
+        os.chmod(cfg_path, 0o600)
     return home
 
 
@@ -104,6 +117,22 @@ class VoiceSessionStore:
     def set_active_session_id(self, session_id: str) -> None:
         data = self._load()
         data["_active_session_id"] = session_id
+        self._save(data)
+
+    def get_prompt_hash(self, backend: str) -> str | None:
+        hashes = self._load().get("_prompt_hashes")
+        if isinstance(hashes, dict) and isinstance(hashes.get(backend), str):
+            val = hashes[backend].strip()
+            return val or None
+        return None
+
+    def set_prompt_hash(self, backend: str, digest: str) -> None:
+        data = self._load()
+        hashes = data.setdefault("_prompt_hashes", {})
+        if not isinstance(hashes, dict):
+            hashes = {}
+            data["_prompt_hashes"] = hashes
+        hashes[backend] = digest
         self._save(data)
 
     def get(self, backend: str) -> str | None:

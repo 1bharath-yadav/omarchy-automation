@@ -125,6 +125,15 @@ def test_codex_start_persists_resumes_and_falls_back(tmp_path: Path) -> None:
         assert store.get("codex") == "thr-new"
         await a3.close()
 
+        # Changing system_prompt forces a fresh thread/start (Codex thread/resume ignores updates).
+        fail_resume["flag"] = False
+        a4 = CodexAppServerAdapter(system_prompt="Updated voice rules with oa observe.", session_store=store, codex_home=codex_home, spawn_fn=_spawn)
+        a4.probe = lambda: (True, "/usr/bin/codex")  # type: ignore[method-assign]
+        await a4.start()
+        assert recorded[4]["method"] == "thread/start"
+        assert recorded[4]["params"]["developerInstructions"] == "Updated voice rules with oa observe."
+        await a4.close()
+
     asyncio.run(_run())
 
 

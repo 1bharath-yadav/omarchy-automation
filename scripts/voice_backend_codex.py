@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import hashlib
 import json
 import os
 import shutil
@@ -136,11 +137,14 @@ class CodexAppServerAdapter:
 
             res: dict[str, Any] | None = None
             store = self.session_store
+            prompt_hash = hashlib.sha256(self.system_prompt.encode("utf-8")).hexdigest()[:16]
             saved_tid = (
                 (store.get_for_session(self.oa_session_id, "codex") if self.oa_session_id else store.get("codex"))
                 if store is not None else None
             )
-            if saved_tid:
+            # Codex thread/resume does not refresh developerInstructions (openai/codex#19045).
+            same_prompt = store is not None and store.get_prompt_hash("codex") == prompt_hash
+            if saved_tid and same_prompt:
                 try:
                     res = await self._rpc_call("thread/resume", {"threadId": saved_tid, **common_params})
                 except BackendError as exc:
@@ -150,6 +154,8 @@ class CodexAppServerAdapter:
                             store.clear_for_session(self.oa_session_id, "codex")
                         else:
                             store.clear("codex")
+            elif saved_tid and not same_prompt:
+                _log("codex system prompt changed; starting fresh thread to apply new developerInstructions")
             if res is None:
                 res = await self._rpc_call("thread/start", {"ephemeral": False, **common_params})
             self._thread_id = str((res.get("thread") or {}).get("id") or "")
@@ -160,6 +166,7 @@ class CodexAppServerAdapter:
                     store.set_for_session(self.oa_session_id, "codex", self._thread_id)
                 else:
                     store.set("codex", self._thread_id)
+                store.set_prompt_hash("codex", prompt_hash)
             self._settled.set()
             self._aborted = False
 
