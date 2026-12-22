@@ -15,3 +15,23 @@ Measured on Intel Core i5-13500H / Intel Iris Xe (`OpenVINO AUTO:GPU,CPU`, stati
 | `onnx/text_model_fp16.onnx` | Offline only | Used once to build `vocab_emb.npy` (`648 KB`, `216 × 768`) | — | Deleted (`539 MB`) |
 
 Raw cosine top-1 margins on monochrome icons were `0.000–0.007`; vocab-mean-centered scoring (`l2(vocab - vocab.mean(0))`) widened median gap `~4×` (`0.003` → `0.011`) and is enabled in `scripts/icon_classifier.py`. Model directory size after cleanup: `211 MB`.
+
+## Tier 1 & Tier 2 Run (`17d0319`, 2026-12-22)
+
+Measured on `i5-13500H` / Intel `Iris Xe` (`15.3 GB` RAM, `OpenVINO 2026.5.1`, `RapidOCR 1.4.4`, `ac_online: false`, `powersave`):
+
+### Tier 1 CPU Microbenchmarks (`60` runs, `1080p`)
+`tile_hashes_1080p`: `1.311 ms` · `dirty_tiles`: `0.006 ms` · `extract_padded_dirty_crops`: `7.099 ms` · `detect_vertical_scroll`: `23.572 ms` · `verify_scroll_elements`: `0.681 ms` · `letterbox_image_640`: `17.117 ms` · `compute_dhash`: `0.072 ms` · `merge_ocr_and_icons`: `0.026 ms` · `enrich_neighbors`: `0.005 ms` · `sort_reading_order`: `0.011 ms` · `render_ascii_map`: `0.110 ms` · `peak_rss_mb`: `126.4 MB`.
+
+### Tier 2 Perception (`15` runs, `synthetic_only`, `AUTO:GPU,CPU`, `OV_CPU t=4`)
+
+| Metric | SigLIP 2 ON | SigLIP 2 OFF | Delta |
+| --- | ---: | ---: | ---: |
+| `compile_cached_ms` | `449.18 ms` | `470.50 ms` | noise |
+| `full_frame_ms` (p50 / p95) | `614.945 ms` / `641.029 ms` | **`300.008 ms`** / `309.502 ms` | **`+314.9 ms` (2.05×)** |
+| `dirty_crop_ms` (p50 / p95) | `98.546 ms` / `109.400 ms` | `107.872 ms` / `116.119 ms` | noise (not called) |
+| `scroll_shift_ms` (p50 / p95) | `110.296 ms` / `130.926 ms` | `104.991 ms` / `135.865 ms` | noise (not called) |
+| `peak_rss_mb` | `1738.9 MB` | **`1453.7 MB`** | **`+285.2 MB`** |
+| `click_in_box` / `iou_50` / `ocr_cer` | `1.000` / `0.7778` / `0.000` | `1.000` / `0.7778` / `0.000` | identical |
+
+*(Raw JSON artifacts saved under `.artifacts/benchmarks/`.)*
