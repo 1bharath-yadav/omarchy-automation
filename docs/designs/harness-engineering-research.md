@@ -110,7 +110,8 @@ Keep the Python `Protocol` tiny (~6 methods) so `codex`, `omp`, `claude`, and fu
 ---
 
 ## Recommended Rollout Order (Smallest High-Value Slices)
-1. **Now (already shipped):** Persistent native sessions + `voice_sessions.json` pointer + descriptive `DEFAULT_VOICE_PROMPT` (`voice_prompt.txt` override) for `codex` & `omp`.
-2. **Next:** Normalize `AgentEvent` (add optional `meter` footer & `approval_request` forwarding into `hud.sock` so voice/pill share one gate engine).
-3. **Then:** Add a lightweight `sessions.jsonl` canonical log + `oa voice sessions` / `new` / `switch <backend>` CLI commands (enabling cross-agent handoff).
-4. **Later (optional):** Add `FreeHandAcpAdapter` or generic `AcpAdapter` as a 4th pluggable backend once ACP v2 stabilizes, and speculative multi-step batching metrics on `oa act run`.
+1. **Done (`9bc9fbf`):** Persistent native sessions + `voice_sessions.json` pointer + descriptive `DEFAULT_VOICE_PROMPT` (`voice_prompt.txt` override) for `codex` & `omp`.
+2. **Done (`c64f0b3`):** Normalized `AgentEvent` (`format_meter()` footer + `on_approval` callback).
+3. **Done (`0c4ac03`):** Canonical `~/.local/state/omarchy-automation/sessions/<id>.jsonl` log + `voice_bridge.py new | switch <backend> | sessions` with compact cross-agent handoff summary.
+4. **Done (`6e93493`):** FIFO `HudGateClient` approval round-trip over `hud.sock` (default-deny, `turn_id` fencing, stale-gate cleanup), `asyncio.timeout(30)` watchdog paused during approval, persistent `active_session_id` + interrupted turn logging, `<500L` module splits (`voice_backend_codex.py`, `voice_ipc.py`), and pruned unused legacy QML files.
+5. **Decision — Native Adapters vs. ACP (verified late 2026):** Stay on native per-CLI adapters for `codex` (`app-server`), `omp` (`--mode rpc`), and future `claude` (`stream-json`). Only `omp` ships native built-in ACP (`omp acp`); `codex` and `claude` still require external wrapper binaries (`codex-acp` / `claude-agent-acp`) that add extra processes, IPC hops, and lose native append-style system prompts and direct barge-in control. Add a generic `AcpAdapter` only when integrating a 4th+ *native*-ACP agent (`gemini --acp`, `opencode acp`, `goose acp`, `freehand acp`).
