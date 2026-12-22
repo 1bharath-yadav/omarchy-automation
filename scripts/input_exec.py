@@ -13,6 +13,7 @@ from annotate_geom import sample_minimum_jerk
 from annotate_wayscriber import WayscriberController
 from compositor import WindowInfo
 from wayscriber_keymap import restore_clipboard, snapshot_clipboard
+from ydotool_socket import YdotooldClient
 
 MODIFIER_ALIASES = {
     "ctrl": "ctrl",
@@ -218,6 +219,7 @@ class InputExecutor:
         self._last_xy: tuple[int, int] | None = None
         self._on_synthetic_keys = on_synthetic_keys
         self._is_overlay_active = is_overlay_active
+        self._yd_sock: YdotooldClient | None = YdotooldClient() if run_cmd is None else None
         self._wayscriber = WayscriberController(
             exec_cmd=self._exec,
             move_abs=lambda x, y, env: self._move_abs(x, y, env),
@@ -226,6 +228,7 @@ class InputExecutor:
             env_fn=ydotool_env,
             error_cls=InputExecutionError,
             is_overlay_active=self._is_overlay_active,
+            fast_socket=bool(self._yd_sock is not None and self._yd_sock.available()),
         )
 
     def _paste_text(
@@ -270,6 +273,11 @@ class InputExecutor:
     def _move_abs(self, x: int, y: int, env: dict[str, str]) -> None:
         if self._move_cursor is not None:
             self._move_cursor(x, y)
+        elif self._yd_sock is not None and self._yd_sock.available():
+            try:
+                self._yd_sock.move_abs(x, y)
+            except OSError:
+                self._exec(["ydotool", "mousemove", "--absolute", "--", str(x), str(y)], env)
         else:
             self._exec(["ydotool", "mousemove", "--absolute", "--", str(x), str(y)], env)
         self._last_xy = (x, y)
@@ -311,6 +319,12 @@ class InputExecutor:
 
     def _click_btn(self, code_hex: str, env: dict[str, str], *, extra: list[str] | None = None, ttl_sec: float = 0.45) -> None:
         self._mark_synthetic([272], ttl_sec)
+        if not extra and self._yd_sock is not None and self._yd_sock.available():
+            try:
+                if self._yd_sock.click_hex(code_hex):
+                    return
+            except OSError:
+                pass
         cmd = ["ydotool", "click"]
         if extra:
             cmd.extend(extra)

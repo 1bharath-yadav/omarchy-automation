@@ -1,0 +1,26 @@
+# Omarchy Automation clean-overlay Wayscriber 0.9.32 configuration.
+# Installed by ./install.sh to ~/.config/wayscriber/config.toml (only if absent).
+# No onboarding tips, status bar, toolbars, previews, or toasts while drawing.
+
+[ui]
+show_onboarding_hints = false
+show_light_mode_toasts = false
+
+[ui.toolbar]
+show_tool_preview = false
+top_display_mode = "micro"
+
+[drawing]
+# Keep pen smoothing off so minimum-jerk ydotool strokes preserve sharp corners (V, M, E, 4).
+pen_smoothing = 0
+
+[presenter_mode]
+hide_status_bar = true
+hide_toolbars = true
+hide_tool_preview = true
+toolbar_mode = "hidden"
+close_help_overlay = true
+enable_click_highlight = false
+enable_input_hud = false
+tool_behavior = "keep"
+show_toast = false

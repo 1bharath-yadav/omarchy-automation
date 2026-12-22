@@ -28,7 +28,7 @@ for arg in "$@"; do
   esac
 done
 
-echo "[1/5] Installing systemd user units -> ${SYSTEMD_DST}"
+echo "[1/6] Installing systemd user units -> ${SYSTEMD_DST}"
 mkdir -p "${SYSTEMD_DST}"
 for unit in "${REPO_DIR}"/systemd/*; do
   install -m 0644 "${unit}" "${SYSTEMD_DST}/$(basename "${unit}")"
@@ -38,19 +38,19 @@ if [[ "${ENABLE_UNITS}" -eq 1 ]]; then
   systemctl --user enable oa-lease.service oa-voice.service omarchy-automation.service ptts-server.service || true
 fi
 
-echo "[2/5] Installing PipeWire WebRTC AEC3 config -> ${PW_DST}/60-oa-echo-cancel.conf"
+echo "[2/6] Installing PipeWire WebRTC AEC3 config -> ${PW_DST}/60-oa-echo-cancel.conf"
 mkdir -p "${PW_DST}"
 install -m 0644 "${REPO_DIR}/pipewire/60-oa-echo-cancel.conf" "${PW_DST}/60-oa-echo-cancel.conf"
 if [[ "${RESTART_PIPEWIRE}" -eq 1 ]]; then
   systemctl --user restart pipewire pipewire-pulse wireplumber || true
 fi
 
-echo "[3/5] Installing skill symlinks"
+echo "[3/6] Installing skill symlinks"
 mkdir -p "$HOME/.agents/skills" "$HOME/.claude/skills"
 ln -sfn "${REPO_DIR}" "$HOME/.agents/skills/omarchy-automation"
 ln -sfn "${REPO_DIR}" "$HOME/.claude/skills/omarchy-automation"
 
-echo "[4/5] Checking oa CLI symlink -> ${BIN_DIR}/oa"
+echo "[4/6] Checking oa CLI symlink -> ${BIN_DIR}/oa"
 mkdir -p "${BIN_DIR}"
 if [[ -e "${BIN_DIR}/omarchy-automation" ]]; then
   ln -sfn "${BIN_DIR}/omarchy-automation" "${BIN_DIR}/oa"
@@ -58,7 +58,21 @@ else
   echo "  note: ${BIN_DIR}/omarchy-automation not found yet; run 'uv run python scripts/cli.py setup' or install wrapper first."
 fi
 
-echo "[5/5] Omarchy shell HUD plugin"
+echo "[5/6] Wayscriber clean-overlay config"
+WS_CFG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/wayscriber"
+WS_RUNTIME_UI="${XDG_DATA_HOME:-$HOME/.local/share}/wayscriber/runtime-ui.toml"
+mkdir -p "${WS_CFG_DIR}"
+if [[ -f "${WS_CFG_DIR}/config.toml" ]]; then
+  echo "  kept existing ${WS_CFG_DIR}/config.toml (compare with wayscriber/config.toml to hide hints/smoothing)"
+else
+  install -m 0644 "${REPO_DIR}/wayscriber/config.toml" "${WS_CFG_DIR}/config.toml"
+  echo "  installed ${WS_CFG_DIR}/config.toml"
+fi
+if [[ -f "${WS_RUNTIME_UI}" ]]; then
+  echo "  note: ${WS_RUNTIME_UI} exists and can override config.toml toolbar visibility (see docs/INSTALL.md)"
+fi
+
+echo "[6/6] Omarchy shell HUD plugin"
 if [[ "${SYNC_PLUGIN}" -eq 1 ]]; then
   "${REPO_DIR}/ui/omarchy-shell-plugin/sync.sh"
 else

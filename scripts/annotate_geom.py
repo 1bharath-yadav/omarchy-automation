@@ -70,6 +70,80 @@ def flatten_cubic(
     return pts
 
 
+def _point_line_dist(pt: tuple[float, float], a: tuple[float, float], b: tuple[float, float]) -> float:
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    denom = math.hypot(dx, dy)
+    if denom < 1e-9:
+        return math.hypot(pt[0] - a[0], pt[1] - a[1])
+    return abs(dy * pt[0] - dx * pt[1] + b[0] * a[1] - b[1] * a[0]) / denom
+
+
+def flatten_quad_adaptive(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    *,
+    flatness_px: float = 0.35,
+    max_depth: int = 8,
+) -> list[tuple[float, float]]:
+    """Curvature-adaptive De Casteljau quadratic Bezier flattener (excludes p0, includes p2)."""
+    out: list[tuple[float, float]] = []
+
+    def _subdivide(
+        a: tuple[float, float],
+        b: tuple[float, float],
+        c: tuple[float, float],
+        depth: int,
+    ) -> None:
+        if depth >= max_depth or _point_line_dist(b, a, c) <= flatness_px:
+            out.append(c)
+            return
+        ab = _lerp_pt(a, b, 0.5)
+        bc = _lerp_pt(b, c, 0.5)
+        mid = _lerp_pt(ab, bc, 0.5)
+        _subdivide(a, ab, mid, depth + 1)
+        _subdivide(mid, bc, c, depth + 1)
+
+    _subdivide(p0, p1, p2, 0)
+    return out
+
+
+def flatten_cubic_adaptive(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    p3: tuple[float, float],
+    *,
+    flatness_px: float = 0.35,
+    max_depth: int = 8,
+) -> list[tuple[float, float]]:
+    """Curvature-adaptive De Casteljau cubic Bezier flattener (excludes p0, includes p3)."""
+    out: list[tuple[float, float]] = []
+
+    def _subdivide(
+        a: tuple[float, float],
+        b: tuple[float, float],
+        c: tuple[float, float],
+        d: tuple[float, float],
+        depth: int,
+    ) -> None:
+        err = max(_point_line_dist(b, a, d), _point_line_dist(c, a, d))
+        if depth >= max_depth or err <= flatness_px:
+            out.append(d)
+            return
+        ab = _lerp_pt(a, b, 0.5)
+        bc = _lerp_pt(b, c, 0.5)
+        cd = _lerp_pt(c, d, 0.5)
+        abc = _lerp_pt(ab, bc, 0.5)
+        bcd = _lerp_pt(bc, cd, 0.5)
+        mid = _lerp_pt(abc, bcd, 0.5)
+        _subdivide(a, ab, abc, mid, depth + 1)
+        _subdivide(mid, bcd, cd, d, depth + 1)
+
+    _subdivide(p0, p1, p2, p3, 0)
+    return out
+
+
 def svg_arc_to_points(
     x1: float,
     y1: float,
@@ -158,7 +232,7 @@ def _scan_arc_args(chunk: str) -> list[float]:
     return vals
 
 
-def parse_svg_path(d: str) -> list[list[tuple[float, float]]]:
+def parse_svg_path(d: str, *, adaptive: bool = False, flatness_px: float = 0.35) -> list[list[tuple[float, float]]]:
     """Parse SVG <path d='...'> into subpaths (M/m, L/l, H/h, V/v, C/c, S/s, Q/q, T/t, A/a, Z/z)."""
     matches = list(_SVG_CMD_RE.finditer(d or ""))
     if not matches:
@@ -230,26 +304,38 @@ def parse_svg_path(d: str) -> list[list[tuple[float, float]]]:
                     p1 = (cx + chunk[0], cy + chunk[1]) if rel else (chunk[0], chunk[1])
                     p2 = (cx + chunk[2], cy + chunk[3]) if rel else (chunk[2], chunk[3])
                     p3 = (cx + chunk[4], cy + chunk[5]) if rel else (chunk[4], chunk[5])
-                    cur_sub.extend(flatten_cubic((cx, cy), p1, p2, p3))
+                    cur_sub.extend(
+                        flatten_cubic_adaptive((cx, cy), p1, p2, p3, flatness_px=flatness_px)
+                        if adaptive else flatten_cubic((cx, cy), p1, p2, p3)
+                    )
                     cx, cy = p3
                     last_ctrl = p2
                 elif ucmd == "S":
                     p1 = (2 * cx - last_ctrl[0], 2 * cy - last_ctrl[1]) if (last_cmd in ("C", "c", "S", "s") and last_ctrl) else (cx, cy)
                     p2 = (cx + chunk[0], cy + chunk[1]) if rel else (chunk[0], chunk[1])
                     p3 = (cx + chunk[2], cy + chunk[3]) if rel else (chunk[2], chunk[3])
-                    cur_sub.extend(flatten_cubic((cx, cy), p1, p2, p3))
+                    cur_sub.extend(
+                        flatten_cubic_adaptive((cx, cy), p1, p2, p3, flatness_px=flatness_px)
+                        if adaptive else flatten_cubic((cx, cy), p1, p2, p3)
+                    )
                     cx, cy = p3
                     last_ctrl = p2
                 elif ucmd == "Q":
                     p1 = (cx + chunk[0], cy + chunk[1]) if rel else (chunk[0], chunk[1])
                     p2 = (cx + chunk[2], cy + chunk[3]) if rel else (chunk[2], chunk[3])
-                    cur_sub.extend(flatten_quad((cx, cy), p1, p2))
+                    cur_sub.extend(
+                        flatten_quad_adaptive((cx, cy), p1, p2, flatness_px=flatness_px)
+                        if adaptive else flatten_quad((cx, cy), p1, p2)
+                    )
                     cx, cy = p2
                     last_ctrl = p1
                 elif ucmd == "T":
                     p1 = (2 * cx - last_ctrl[0], 2 * cy - last_ctrl[1]) if (last_cmd in ("Q", "q", "T", "t") and last_ctrl) else (cx, cy)
                     p2 = (cx + chunk[0], cy + chunk[1]) if rel else (chunk[0], chunk[1])
-                    cur_sub.extend(flatten_quad((cx, cy), p1, p2))
+                    cur_sub.extend(
+                        flatten_quad_adaptive((cx, cy), p1, p2, flatness_px=flatness_px)
+                        if adaptive else flatten_quad((cx, cy), p1, p2)
+                    )
                     cx, cy = p2
                     last_ctrl = p1
                 elif ucmd == "A":

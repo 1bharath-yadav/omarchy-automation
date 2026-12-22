@@ -20,6 +20,7 @@ from annotate_geom import (
     regular_polygon,
     sample_minimum_jerk,
 )
+from annotate_handwrite import layout_handwriting
 from PIL import Image
 from wayscriber_keymap import (
     BOARD_CHORDS,
@@ -52,6 +53,7 @@ class WayscriberController:
         sleep_fn: Callable[[float], None] = time.sleep,
         config_path: Path | None = None,
         clipboard_runner: Callable[..., subprocess.CompletedProcess[bytes]] | None = None,
+        fast_socket: bool = False,
     ) -> None:
         self._exec = exec_cmd
         self._move_abs = move_abs
@@ -63,6 +65,7 @@ class WayscriberController:
         self._sleep = sleep_fn
         self._config_path = config_path
         self._clipboard_runner = clipboard_runner
+        self._fast_socket = fast_socket
 
     @staticmethod
     def _aborted(abort_event: threading.Event | None) -> bool:
@@ -163,6 +166,24 @@ class WayscriberController:
         env: dict[str, str],
         abort_event: threading.Event | None,
     ) -> bool:
+        if not points:
+            return True
+        down_settle = 0.008 if self._fast_socket else 0.014
+        up_settle = 0.010 if self._fast_socket else 0.016
+        dot_hold = 0.016 if self._fast_socket else 0.022
+        if len(points) == 1:
+            # Single-point dot (e.g. i, j, period): hold briefly so Wayscriber registers it.
+            px, py = round(points[0][0]), round(points[0][1])
+            self._move_abs(px, py, env)
+            self._sleep(0.012)
+            if self._aborted(abort_event):
+                return False
+            self._click_btn("0x40", env, ttl_sec=0.5)
+            state["drag_held"] = True
+            self._sleep(dot_hold)
+            self._click_btn("0x80", env)
+            state["drag_held"] = False
+            return True
         sampled = sample_minimum_jerk(points, speed=speed, duration_ms=duration_ms, jitter_px=jitter_px)
         if len(sampled) < 2:
             return True
@@ -177,6 +198,7 @@ class WayscriberController:
             return False
         self._click_btn("0x40", env, ttl_sec=max(1.5, sum(p.dt for p in sampled) + 0.8))
         state["drag_held"] = True
+        self._sleep(down_settle)
         for pt in sampled[1:]:
             if self._aborted(abort_event):
                 return False
@@ -185,6 +207,7 @@ class WayscriberController:
             if self._aborted(abort_event):
                 return False
             self._move_abs(pt.x, pt.y, env)
+        self._sleep(up_settle)
         self._click_btn("0x80", env)
         state["drag_held"] = False
         if mod_codes:
@@ -260,13 +283,21 @@ class WayscriberController:
                 pass
             state["held_mods"] = []
         undone = 0
-        for _ in range(int(state["committed_undos"])):
+        count = int(state["committed_undos"])
+        if count > 15 and state.get("clean_canvas"):
             try:
-                self._exec(VIEW_CHORDS["undo"], env)
-                self._sleep(0.03)
-                undone += 1
+                self._exec(VIEW_CHORDS["clear"], env)
+                undone = count
             except self._err_cls:
-                break
+                pass
+        else:
+            for _ in range(count):
+                try:
+                    self._exec(VIEW_CHORDS["undo"], env)
+                    self._sleep(0.03)
+                    undone += 1
+                except self._err_cls:
+                    break
         if state["mode"] != "hidden":
             try:
                 self._exec(["wayscriber", "--light-draw-off"], env)
@@ -317,7 +348,18 @@ class WayscriberController:
         if self._aborted(abort_event):
             return {"status": "aborted_by_user", "undone_steps": 0}
         bindings = load_wayscriber_keybindings(self._config_path)
-        state: dict[str, Any] = {"mode": "light" if self._overlay_visible() else "hidden", "board": "transparent", "frozen": False, "active_tool": "pen", "drag_held": False, "held_mods": [], "text_editor_open": False, "committed_undos": 0}
+        state: dict[str, Any] = {
+            "mode": "light" if self._overlay_visible() else "hidden",
+            "board": "transparent",
+            "frozen": False,
+            "active_tool": "pen",
+            "drag_held": False,
+            "held_mods": [],
+            "text_editor_open": False,
+            "committed_undos": 0,
+            "stroke_count": 0,
+            "clean_canvas": board == "transparent" and not self._overlay_visible(),
+        }
         try:
             first_op = str((ops[0] if ops else {}).get("op") or "").lower()
             needs_full = any(
@@ -431,6 +473,40 @@ class WayscriberController:
                         if not ok:
                             return {"status": "aborted_by_user", "undone_steps": self._rollback(state, env)}
                         state["committed_undos"] += 1
+                elif kind == "handwrite":
+                    txt = str(raw_op.get("text") or "")
+                    if not txt.strip():
+                        raise self._err_cls("invalid_args", "handwrite op requires 'text'")
+                    box_raw = raw_op.get("box")
+                    if isinstance(box_raw, (list, tuple)) and len(box_raw) == 4:
+                        bx, by, bw, bh = (float(v) for v in box_raw)
+                        p0, p1 = map_points([(bx, by), (bx + bw, by + bh)], coord_space=op_space, anchor_box=anchor_box, win=win, img_size=img_size)
+                        fit_xywh = (p0[0], p0[1], max(1.0, p1[0] - p0[0]), max(1.0, p1[1] - p0[1]))
+                    else:
+                        ax1, ay1, ax2, ay2 = anchor_box
+                        fit_xywh = (float(ax1), float(ay1), max(1.0, float(ax2 - ax1)), max(1.0, float(ay2 - ay1)))
+                    max_strokes = int(raw_op.get("max_strokes") or 400)
+                    subpaths = layout_handwriting(
+                        txt,
+                        fit_xywh,
+                        style=str(raw_op.get("style") or "neat"),
+                        align=str(raw_op.get("align") or "left"),
+                        seed=int(raw_op["seed"]) if raw_op.get("seed") is not None else None,
+                    )
+                    if len(subpaths) > max_strokes:
+                        raise self._err_cls("invalid_args", f"handwrite generated {len(subpaths)} strokes (> max_strokes={max_strokes}); use shorter text or op='text'")
+                    if state["active_tool"] != "pen":
+                        self._select_tool(state, "pen", bindings, env)
+                    if raw_op.get("color"):
+                        self._apply_style(state, {"color": raw_op["color"]}, bindings, env)
+                    for sp in subpaths:
+                        if self._aborted(abort_event):
+                            return {"status": "aborted_by_user", "undone_steps": self._rollback(state, env), "stroke_count": state["stroke_count"]}
+                        ok = self._stream_stroke(state, sp, speed=op_speed, duration_ms=op_dur, jitter_px=0.0, mod_codes=[], env=env, abort_event=abort_event)
+                        if not ok:
+                            return {"status": "aborted_by_user", "undone_steps": self._rollback(state, env), "stroke_count": state["stroke_count"]}
+                        state["committed_undos"] += 1
+                        state["stroke_count"] += 1
                 else:
                     if kind in ("marker", "eraser", "laser", "pen") and state["active_tool"] != kind:
                         self._select_tool(state, kind, bindings, env)
@@ -444,8 +520,15 @@ class WayscriberController:
                             return {"status": "aborted_by_user", "undone_steps": self._rollback(state, env)}
                         if kind != "laser":
                             state["committed_undos"] += 1
+                            state["stroke_count"] += 1
 
-            return {"status": "ok", "ops_executed": len(ops), "committed_undos": state["committed_undos"], "board": state["board"]}
+            return {
+                "status": "ok",
+                "ops_executed": len(ops),
+                "committed_undos": state["committed_undos"],
+                "stroke_count": state["stroke_count"],
+                "board": state["board"],
+            }
         finally:
             if state["mode"] != "hidden":
                 if state["drag_held"] or state["held_mods"]:

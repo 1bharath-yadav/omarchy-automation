@@ -16,6 +16,7 @@ Flags:
 | Repo Source | Installed Path | Purpose |
 | --- | --- | --- |
 | `pipewire/60-oa-echo-cancel.conf` | `~/.config/pipewire/pipewire.conf.d/60-oa-echo-cancel.conf` | PipeWire 1.6+ WebRTC AEC3 virtual echo-cancelled mic (`oa_aec_source`) for full-duplex barge-in. `oa-voice` auto-uses it when present and falls back to the default mic otherwise. |
+| `wayscriber/config.toml` | `~/.config/wayscriber/config.toml` | Clean-overlay Wayscriber 0.9.32 config (`pen_smoothing = 0`, hidden hints/toolbars/toasts, `tool_behavior = "keep"`). Installed only when absent so existing user config is preserved. Note: `~/.local/share/wayscriber/runtime-ui.toml` can override UI visibility toggles — reset via Wayscriber Settings or remove while stopped. |
 | `systemd/oa-lease.service` | `~/.config/systemd/user/oa-lease.service` | On-demand warm pool lease daemon (15 min idle TTL). |
 | `systemd/oa-session.target` | `~/.config/systemd/user/oa-session.target` | Target grouping leased warm services (`oa-voice`, `omarchy-automation`, `ptts-server`). |
 | `systemd/oa-warm.slice` | `~/.config/systemd/user/oa-warm.slice` | Resource slice for warm session services. |
