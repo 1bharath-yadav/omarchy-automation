@@ -198,6 +198,10 @@ def test_drag_interrupt_releases_button_and_marks_post_move_synthetic():
     events.clear()
     assert exec_.execute("press", key="Ctrl+n") == {"status": "ok"}
     assert any(e[0] == "synth" and 29 in e[1] and 49 in e[1] for e in events)
+    assert any(e[0] == "cmd" and e[1] == ["ydotool", "key", "-d", "12", "29:1", "49:1", "49:0", "29:0"] for e in events)
+
+    from input_exec import translate_ydotool_chord
+    assert translate_ydotool_chord("ALT+A") == ["ydotool", "key", "-d", "12", "56:1", "30:1", "30:0", "56:0"]
 
     # Scoped synthetic codes for literal typing must NOT blanket-mask unrelated keys like 'k' (37)
     events.clear()

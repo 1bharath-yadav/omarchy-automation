@@ -20,7 +20,7 @@ Restart=on-failure
 RestartSec=2
 TimeoutStopSec=5
 SuccessExitStatus=SIGTERM 143
-PassEnvironment=XDG_RUNTIME_DIR XDG_DATA_HOME
+PassEnvironment=HYPRLAND_INSTANCE_SIGNATURE WAYLAND_DISPLAY XDG_RUNTIME_DIR XDG_DATA_HOME DBUS_SESSION_BUS_ADDRESS YDOTOOL_SOCKET
 
 [Install]
 WantedBy=oa-session.target

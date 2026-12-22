@@ -58,8 +58,9 @@ _CHAR_EVDEV = {
     "{": 26, "}": 27, "\\": 43, "|": 43, ":": 39, '"': 40, "~": 41, "<": 51, ">": 52, "?": 53, " ": 57, "\n": 28, "\t": 15,
 }
 _KEY_EVDEV = {
-    "return": 28, "enter": 28, "tab": 15, "backspace": 14, "space": 57, "delete": 111, "del": 111,
+    "escape": 1, "esc": 1, "return": 28, "enter": 28, "tab": 15, "backspace": 14, "space": 57, "delete": 111, "del": 111,
     "up": 103, "left": 105, "right": 106, "down": 108, "home": 102, "end": 107, "prior": 104, "next": 109,
+    "pageup": 104, "pagedown": 109,
     **{f"f{n}": 58 + n for n in range(1, 11)},
     "f11": 87, "f12": 88,
     **{k: v for k, v in _CHAR_EVDEV.items() if k.isalnum()},
@@ -139,6 +140,38 @@ def translate_wtype_chord(chord: str) -> list[str]:
     for mod in reversed(mods):
         argv.extend(["-m", mod])
     return argv
+
+
+def translate_ydotool_chord(chord: str) -> list[str] | None:
+    """Convert a chord like 'Alt+a' or 'Ctrl+Shift+C' to `ydotool key` evdev codes.
+
+    Hyprland ignores virtual-keyboard (`wtype`) events for global `bind` rules,
+    whereas `ydotool` injects through `/dev/uinput` so global binds fire even
+    on empty workspaces. Returns None for keysyms outside `_KEY_EVDEV`.
+    """
+    parts = [part.strip() for part in chord.split("+") if part.strip()]
+    if not parts:
+        raise ValueError("key chord cannot be empty")
+    mod_codes: list[int] = []
+    key_codes: list[int] = []
+    for part in parts:
+        low = part.lower()
+        mod_key = MODIFIER_ALIASES.get(low)
+        if mod_key and mod_key in _MOD_EVDEV:
+            code = _MOD_EVDEV[mod_key][0]
+            if code not in mod_codes:
+                mod_codes.append(code)
+        elif low in _KEY_EVDEV:
+            key_codes.append(_KEY_EVDEV[low])
+        else:
+            return None
+    if not key_codes:
+        raise ValueError(f"chord {chord!r} has no non-modifier key")
+    events = [f"{c}:1" for c in mod_codes]
+    for kc in key_codes:
+        events.extend([f"{kc}:1", f"{kc}:0"])
+    events.extend(f"{c}:0" for c in reversed(mod_codes))
+    return ["ydotool", "key", "-d", "12", *events]
 
 
 def verify_window_bounds(
@@ -410,7 +443,7 @@ class InputExecutor:
             if stop := self._stop_status(abort_event, interrupt_event):
                 return {"status": stop}
             self._mark_synthetic(synthetic_codes_for_chord(key), 0.35)
-            self._exec(translate_wtype_chord(key), env)
+            self._exec(translate_ydotool_chord(key) or translate_wtype_chord(key), env)
             return {"status": "ok"}
 
         raise InputExecutionError("invalid_args", f"unknown action {action!r}")

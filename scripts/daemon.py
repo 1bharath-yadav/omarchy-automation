@@ -502,8 +502,14 @@ class AutomationService:
     def attach_post_observe(self, res: dict[str, Any], params: dict[str, Any], *, consume_steering: bool = True) -> dict[str, Any]:
         if not params.get("observe") or res.get("status") != "ok":
             return res
+        target_win = res.get("window") or params.get("window")
+        if not target_win:
+            focused = next((w for w in self.compositor.list_windows() if w.focused), None)
+            if focused is None:
+                return {**res, "observe_skipped": "no_focused_window"}
+            target_win = focused.address
         obs = self.observe_snapshot(
-            {"window": res.get("window") or params.get("window"), "ascii": bool(params.get("ascii", False)), "limit": int(params.get("limit") or 180)},
+            {"window": target_win, "ascii": bool(params.get("ascii", False)), "limit": int(params.get("limit") or 180)},
             consume_steering=consume_steering,
         )
         out = {**res, "frame_id": obs["frame_id"], "count": obs["count"], "total": obs["total"], "elements": _compact_elements(obs["elements"])}
