@@ -3,6 +3,7 @@
 # No onboarding tips, status bar, toolbars, previews, or toasts while drawing.
 
 [ui]
+show_status_bar = false
 show_onboarding_hints = false
 show_light_mode_toasts = false
 

@@ -12,6 +12,7 @@ from typing import Any
 
 CLEAN_OVERLAY_SPEC: dict[str, dict[str, Any]] = {
     "ui": {
+        "show_status_bar": False,
         "show_onboarding_hints": False,
         "show_light_mode_toasts": False,
     },

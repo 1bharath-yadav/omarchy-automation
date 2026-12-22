@@ -9,9 +9,9 @@ from dataclasses import dataclass
 from typing import Any
 
 SPEED_PX_PER_SEC: dict[str, tuple[float, float]] = {
-    "fast": (1250.0, 0.08),
-    "normal": (750.0, 0.11),
-    "slow": (400.0, 0.15),
+    "fast": (1800.0, 0.025),
+    "normal": (900.0, 0.06),
+    "slow": (450.0, 0.12),
 }
 
 _SVG_CMD_RE = re.compile(r"[MmLlHhVvCcSsQqTtAaZz]")

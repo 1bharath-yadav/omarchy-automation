@@ -211,6 +211,8 @@ class WayscriberController:
         self._sleep(up_settle)
         self._click_btn("0x80", env)
         state["drag_held"] = False
+        # Wait briefly after pen-up so Hyprland cursor IPC never races ahead of uinput button release.
+        self._sleep(0.012)
         if mod_codes:
             self._mark_synthetic(mod_codes, 0.45)
             self._exec(["ydotool", "key", *[f"{c}:0" for c in reversed(mod_codes)]], env)
