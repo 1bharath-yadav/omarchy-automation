@@ -1,4 +1,4 @@
-"""oa-voice daemon & CLI: Hex dictation + warm agent stdio + chunked Phonon PCM playback."""
+"""oa-voice daemon & CLI: single-stream VAD + headless `hex transcribe` + warm agent + Phonon TTS."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from hud_hub import publish_hud_event
 from lease_client import touch_lease, wake_lease
 from voice_backends import AgentBackend, BackendError, create_backend
 from voice_tts import (
@@ -21,12 +22,15 @@ from voice_tts import (
     DEFAULT_TTS_VOICE,
     PcmSpeaker,
     SentenceChunker,
-    query_default_sink_mute,
-    set_sink_mute,
     terminate_proc,
 )
+from voice_vad import SpeechEndpointDetector, run_persistent_mic_vad, write_wav_file
 
 HEARTBEAT_INTERVAL_SEC = 60.0
+INITIAL_NO_SPEECH_MS = 12_000.0
+FOLLOWUP_NO_SPEECH_MS = 7_000.0
+POST_TTS_COOLDOWN_SEC = 0.30
+ERROR_RECOVER_SEC = 1.5
 
 
 def voice_socket_path() -> Path:
@@ -53,9 +57,10 @@ def _log(msg: str) -> None:
     print(f"[oa-voice] {msg}", file=sys.stderr, flush=True)
 
 
-async def _run_hex(*args: str, timeout: float = 10.0) -> tuple[int, str, str]:
+async def _run_hex_transcribe(wav_path: Path, timeout: float = 20.0) -> tuple[int, str, str]:
+    """Headless transcription using Hex's warm model (no UI pill, no History write)."""
     proc = await asyncio.create_subprocess_exec(
-        "hex", *args,
+        "hex", "transcribe", str(wav_path),
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
@@ -68,16 +73,14 @@ async def _run_hex(*args: str, timeout: float = 10.0) -> tuple[int, str, str]:
 
 
 class VoiceBridge:
-    """State machine managing IDLE/LISTENING/ABORTING/TRANSCRIBING/THINKING/SPEAKING."""
+    """6-state single-source-of-truth FSM: IDLE / LISTENING / RECORDING / PROCESSING / SPEAKING / ERROR."""
 
     def __init__(
         self,
         *,
         backend: AgentBackend | None = None,
         speaker: PcmSpeaker | None = None,
-        hex_fn: Any = None,
-        sink_query_fn: Any = None,
-        sink_mute_fn: Any = None,
+        transcribe_fn: Any = None,
         wake_fn: Any = None,
         touch_fn: Any = None,
     ) -> None:
@@ -87,21 +90,33 @@ class VoiceBridge:
             port=int(os.environ.get("OA_TTS_PORT", str(DEFAULT_TTS_PORT))),
             voice=os.environ.get("OA_TTS_VOICE", DEFAULT_TTS_VOICE),
         )
-        self._hex_fn = hex_fn or _run_hex
-        self._sink_query_fn = sink_query_fn or query_default_sink_mute
-        self._sink_mute_fn = sink_mute_fn or set_sink_mute
+        self._transcribe_fn = transcribe_fn or _run_hex_transcribe
         self._wake_fn = wake_fn or (lambda: asyncio.to_thread(wake_lease))
         self._touch_fn = touch_fn or (lambda: asyncio.to_thread(touch_lease))
-
+        self._hud_enabled = transcribe_fn is None
         self.state = "IDLE"
         self.turn_id = 0
         self._cmd_lock = asyncio.Lock()
-        self._we_muted = False
-        self._muted_sink_id: str | None = None
+        self._vad = SpeechEndpointDetector(max_initial_silence_ms=INITIAL_NO_SPEECH_MS)
+        self._mic_open = False
+        self._mic_proc: asyncio.subprocess.Process | None = None
+        self._mic_task: asyncio.Task[None] | None = None
         self._active_turn_task: asyncio.Task[None] | None = None
-        self._active_stt_proc: asyncio.subprocess.Process | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self.last_metrics: dict[str, Any] = {}
+
+    def _emit_hud(self, payload: dict[str, Any]) -> None:
+        if self._hud_enabled:
+            publish_hud_event(payload, timeout=0.03)
+
+    def _set_state(self, new_state: str, *, text: str | None = None, error: str | None = None) -> None:
+        self.state = new_state
+        msg: dict[str, Any] = {"t": "state", "voice": new_state}
+        if text is not None:
+            msg["text"] = text
+        if error is not None:
+            msg["error"] = error
+        self._emit_hud(msg)
 
     def _spawn_bg(self, coro: Any) -> None:
         task = asyncio.create_task(coro)
@@ -118,75 +133,131 @@ class VoiceBridge:
             )
         return self.backend
 
-    async def _mute_for_mic(self) -> None:
-        if self._we_muted:
+    async def _ensure_mic_open(self) -> None:
+        if self._mic_open and self._mic_task is not None and not self._mic_task.done():
             return
-        sink_id, already_muted = await self._sink_query_fn()
-        if sink_id and not already_muted:
-            await self._sink_mute_fn(sink_id, True)
-            self._muted_sink_id = sink_id
-            self._we_muted = True
+        self._mic_open = True
+        if not self._hud_enabled:
+            return
+        self._mic_task = asyncio.create_task(
+            run_persistent_mic_vad(
+                is_open=lambda: self._mic_open,
+                is_capturing=lambda: self.state in ("LISTENING", "RECORDING"),
+                detector=self._vad,
+                on_speech_start=self._on_speech_start,
+                on_rms=lambda lvl: self._emit_hud({"t": "rms", "level": lvl, "source": "mic"}),
+                on_utterance=self._on_utterance,
+                on_no_speech=self._on_no_speech,
+                terminate_fn=terminate_proc,
+                proc_holder=lambda p: setattr(self, "_mic_proc", p),
+            )
+        )
 
-    async def _restore_mute(self) -> None:
-        if not self._we_muted or not self._muted_sink_id:
+    async def _close_mic(self) -> None:
+        self._mic_open = False
+        proc = self._mic_proc
+        task = self._mic_task
+        self._mic_proc = None
+        self._mic_task = None
+        if proc is not None:
+            await terminate_proc(proc, grace_sec=0.05)
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, OSError):
+                pass
+        self._emit_hud({"t": "rms", "level": 0.0, "source": "mic"})
+
+    def _enter_listening(self, *, timeout_ms: float) -> None:
+        self._vad.reset(max_initial_silence_ms=timeout_ms)
+        self._set_state("LISTENING", text="")
+
+    def _on_speech_start(self) -> None:
+        if self.state == "LISTENING":
+            self._set_state("RECORDING", text="")
+
+    def _on_no_speech(self) -> None:
+        if self.state == "LISTENING":
+            self._spawn_bg(self._go_idle())
+
+    def _on_utterance(self, pcm: bytes) -> None:
+        if self.state not in ("LISTENING", "RECORDING"):
             return
-        sink_id = self._muted_sink_id
-        self._we_muted = False
-        self._muted_sink_id = None
-        await self._sink_mute_fn(sink_id, False)
+        self.turn_id += 1
+        my_turn = self.turn_id
+        self._set_state("PROCESSING")
+        self._active_turn_task = asyncio.create_task(self._process_utterance(pcm, my_turn))
+
+    async def _go_idle(self) -> None:
+        async with self._cmd_lock:
+            self.turn_id += 1
+            await self._cancel_active_turn(wait_backend=False)
+            await self._close_mic()
+            self._set_state("IDLE", text="")
+
+    async def _recover_from_error(self, my_turn: int, msg: str) -> None:
+        _log(f"error turn {my_turn}: {msg}")
+        self._set_state("ERROR", text=msg[:120], error=msg[:120])
+        await asyncio.sleep(ERROR_RECOVER_SEC)
+        if self.turn_id == my_turn and self.state == "ERROR":
+            await self._go_idle()
 
     async def _cancel_active_turn(self, *, wait_backend: bool) -> None:
         await self.speaker.abort()
-        if self._active_turn_task is not None and not self._active_turn_task.done():
-            self._active_turn_task.cancel()
+        task = self._active_turn_task
+        self._active_turn_task = None
+        if task is not None and not task.done():
+            task.cancel()
             try:
-                await self._active_turn_task
+                await task
             except (asyncio.CancelledError, BrokenPipeError, OSError):
                 pass
-        self._active_turn_task = None
         if self.backend is not None:
             if wait_backend:
                 await self.backend.interrupt()
             else:
                 self._spawn_bg(self.backend.interrupt())
 
-    async def _start_hex(self) -> None:
-        rc, _out, err = await self._hex_fn("dictation", "start")
-        if rc == 3:
-            _log("hex daemon not running (exit 3); starting hex")
-            await self._hex_fn("start")
-            await asyncio.sleep(0.35)
-            rc, _out, err = await self._hex_fn("dictation", "start")
-        if rc != 0:
-            raise RuntimeError(f"hex dictation start failed (rc={rc}): {err}")
-
-    async def _run_hex_stop(self) -> tuple[int, str]:
-        if self._hex_fn is not _run_hex:
-            rc, out, _err = await self._hex_fn("dictation", "stop", "--print")
-            return rc, out
-        proc = await asyncio.create_subprocess_exec(
-            "hex", "dictation", "stop", "--print",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        self._active_stt_proc = proc
-        try:
-            out_b, _err_b = await asyncio.wait_for(proc.communicate(), timeout=20.0)
-            return proc.returncode or 0, out_b.decode("utf-8", errors="replace").strip()
-        finally:
-            if self._active_stt_proc is proc:
-                self._active_stt_proc = None
-
     async def _heartbeat(self, my_turn: int) -> None:
         try:
-            while self.turn_id == my_turn and self.state in ("THINKING", "SPEAKING"):
+            while self.turn_id == my_turn and self.state in ("PROCESSING", "SPEAKING"):
                 await asyncio.sleep(HEARTBEAT_INTERVAL_SEC)
-                if self.turn_id == my_turn and self.state in ("THINKING", "SPEAKING"):
+                if self.turn_id == my_turn and self.state in ("PROCESSING", "SPEAKING"):
                     await self._touch_fn()
         except asyncio.CancelledError:
             pass
 
-    async def _run_turn(self, text: str, my_turn: int) -> None:
+    async def _process_utterance(self, pcm: bytes, my_turn: int) -> None:
+        wav_path = Path(f"/dev/shm/oa-utt-{os.getpid()}-{my_turn}.wav")
+        try:
+            await asyncio.to_thread(write_wav_file, pcm, wav_path)
+            t0 = time.monotonic()
+            rc, text, err = await self._transcribe_fn(wav_path)
+            stt_ms = (time.monotonic() - t0) * 1000.0
+        except asyncio.CancelledError:
+            raise
+        except (OSError, TimeoutError) as exc:
+            if self.turn_id == my_turn:
+                await self._recover_from_error(my_turn, f"STT failed: {exc}")
+            return
+        finally:
+            wav_path.unlink(missing_ok=True)
+
+        if self.turn_id != my_turn:
+            return
+        if rc == 4 or not text.strip():
+            self._enter_listening(timeout_ms=FOLLOWUP_NO_SPEECH_MS)
+            return
+        if rc != 0:
+            await self._recover_from_error(my_turn, err or f"hex transcribe rc={rc}")
+            return
+
+        # Keep user's transcript visible in the pill until the agent starts streaming text.
+        self._set_state("PROCESSING", text=text[:140])
+        await self._run_agent_and_tts(text, my_turn, stt_ms=stt_ms)
+
+    async def _run_agent_and_tts(self, text: str, my_turn: int, *, stt_ms: float = 0.0) -> None:
         backend = self._ensure_backend()
         chunker = SentenceChunker()
         hb = asyncio.create_task(self._heartbeat(my_turn))
@@ -201,17 +272,23 @@ class VoiceBridge:
                 sentence = await q.get()
                 if sentence is None or self.turn_id != my_turn:
                     break
-                if self.state == "THINKING":
-                    self.state = "SPEAKING"
+                if self.state == "PROCESSING":
+                    self._set_state("SPEAKING", text=sentence[:140])
                 await self._touch_fn()
 
                 def _on_first() -> None:
                     nonlocal first_tts_ms
                     if first_tts_ms is None:
                         first_tts_ms = (time.monotonic() - t0) * 1000.0
-                    self._spawn_bg(self._restore_mute())
 
                 try:
+                    self._emit_hud({"t": "state", "voice": "SPEAKING", "text": sentence[:140]})
+                    await self.speaker.speak_sentence(
+                        sentence,
+                        on_first_chunk=_on_first,
+                        on_rms=lambda lvl: self._emit_hud({"t": "rms", "level": lvl, "source": "tts"}),
+                    )
+                except TypeError:
                     await self.speaker.speak_sentence(sentence, on_first_chunk=_on_first)
                 except (BrokenPipeError, ConnectionResetError):
                     break
@@ -219,6 +296,7 @@ class VoiceBridge:
                 await self.speaker.finish()
 
         tts_task = asyncio.create_task(_tts_consumer())
+        streamed = ""
         try:
             await self._touch_fn()
             async for delta in backend.send_user(text, turn_id=my_turn):
@@ -226,6 +304,12 @@ class VoiceBridge:
                     return
                 if ttft_ms is None:
                     ttft_ms = (time.monotonic() - t0) * 1000.0
+                streamed = (streamed + delta)[-140:]
+                self._emit_hud({
+                    "t": "state",
+                    "voice": "SPEAKING" if self.state == "SPEAKING" else "PROCESSING",
+                    "text": streamed,
+                })
                 for sent in chunker.feed(delta):
                     await q.put(sent)
             if self.turn_id == my_turn:
@@ -235,102 +319,73 @@ class VoiceBridge:
             await tts_task
             self.last_metrics = {
                 "turn_id": my_turn,
+                "stt_ms": round(stt_ms, 1),
                 "agent_ttft_ms": round(ttft_ms, 1) if ttft_ms is not None else None,
                 "first_tts_ms": round(first_tts_ms, 1) if first_tts_ms is not None else None,
             }
+            if self.turn_id == my_turn:
+                await asyncio.sleep(POST_TTS_COOLDOWN_SEC)
+                if self.turn_id == my_turn and self._mic_open:
+                    self._enter_listening(timeout_ms=FOLLOWUP_NO_SPEECH_MS)
+                elif self.turn_id == my_turn:
+                    self._set_state("IDLE", text="")
         except asyncio.CancelledError:
             await self.speaker.abort()
             tts_task.cancel()
             raise
         except (BackendError, OSError, RuntimeError) as exc:
-            _log(f"turn {my_turn} error: {exc}")
             await self.speaker.abort()
             tts_task.cancel()
+            if self.turn_id == my_turn:
+                await self._recover_from_error(my_turn, str(exc))
         finally:
             hb.cancel()
-            if self.turn_id == my_turn:
-                self.state = "IDLE"
-                await self._restore_mute()
 
     async def cmd_start(self) -> dict[str, Any]:
         async with self._cmd_lock:
-            if self.state in ("ABORTING", "TRANSCRIBING"):
-                return {"ok": True, "state": self.state, "noop": True}
             self.turn_id += 1
-            if self.state in ("THINKING", "SPEAKING"):
-                self.state = "ABORTING"
+            if self.state in ("PROCESSING", "SPEAKING"):
                 await self._cancel_active_turn(wait_backend=True)
-            # Wake warm session and lazy-start backend while user speaks.
             self._spawn_bg(self._wake_fn())
             try:
                 backend = self._ensure_backend()
                 self._spawn_bg(backend.start())
-                await self._mute_for_mic()
-                await self._start_hex()
-                self.state = "LISTENING"
+                await self._ensure_mic_open()
+                self._enter_listening(timeout_ms=INITIAL_NO_SPEECH_MS)
                 return {"ok": True, "state": self.state, "turn_id": self.turn_id}
             except Exception as exc:  # noqa: BLE001
-                self.state = "IDLE"
-                await self._restore_mute()
+                await self._close_mic()
+                self._set_state("IDLE", text="")
                 return {"ok": False, "state": self.state, "error": str(exc)}
 
     async def cmd_stop(self) -> dict[str, Any]:
-        async with self._cmd_lock:
-            if self.state != "LISTENING":
-                return {"ok": True, "state": self.state, "noop": True}
-            my_turn = self.turn_id
-            self.state = "TRANSCRIBING"
-            try:
-                rc, text = await self._run_hex_stop()
-            except (OSError, TimeoutError) as exc:
-                if my_turn == self.turn_id:
-                    self.state = "IDLE"
-                    await self._restore_mute()
-                return {"ok": False, "state": self.state, "error": str(exc)}
-            if my_turn != self.turn_id:
-                await self._restore_mute()
-                return {"ok": True, "state": self.state, "cancelled": True}
-            if rc == 4 or not text.strip():
-                self.state = "IDLE"
-                await self._restore_mute()
-                return {"ok": True, "state": self.state, "empty": True}
-            if rc != 0:
-                self.state = "IDLE"
-                await self._restore_mute()
-                return {"ok": False, "state": self.state, "error": f"hex stop failed rc={rc}"}
-            self.state = "THINKING"
-            await self._restore_mute()
-            self._active_turn_task = asyncio.create_task(self._run_turn(text, my_turn))
-            return {"ok": True, "state": self.state, "turn_id": my_turn, "chars": len(text)}
+        # With automatic VAD endpointing, manual stop closes cleanly back to IDLE.
+        await self._go_idle()
+        return {"ok": True, "state": self.state}
 
     async def cmd_interrupt(self) -> dict[str, Any]:
-        """Lock-free fast path for Esc x2: silence/cancel immediately, abort backend async."""
+        """Lock-free fast path for Esc x2 / session close: stop audio & abort turn immediately."""
         prev = self.state
-        if prev == "IDLE":
+        if prev == "IDLE" and not self._mic_open:
             return {"ok": True, "state": "IDLE", "noop": True}
         self.turn_id += 1
-        self.state = "IDLE"
-        if prev in ("LISTENING", "TRANSCRIBING"):
-            await terminate_proc(self._active_stt_proc, grace_sec=0.03)
-            self._spawn_bg(self._hex_fn("dictation", "cancel"))
         await self._cancel_active_turn(wait_backend=False)
-        await self._restore_mute()
+        await self._close_mic()
+        self._set_state("IDLE", text="")
         return {"ok": True, "state": "IDLE", "interrupted_from": prev}
 
     async def cmd_toggle(self) -> dict[str, Any]:
-        if self.state == "LISTENING":
-            return await self.cmd_stop()
-        if self.state in ("IDLE", "THINKING", "SPEAKING"):
+        if self.state == "IDLE":
             return await self.cmd_start()
-        return {"ok": True, "state": self.state, "noop": True}
+        return await self.cmd_interrupt()
 
     def status(self) -> dict[str, Any]:
         return {
             "ok": True,
             "state": self.state,
             "turn_id": self.turn_id,
+            "mic_open": self._mic_open,
             "backend": self.backend.name if self.backend else os.environ.get("OA_VOICE_BACKEND", "codex"),
-            "muted_by_bridge": self._we_muted,
             "metrics": self.last_metrics,
         }
 
@@ -352,7 +407,6 @@ class VoiceBridge:
         await self.cmd_interrupt()
         if self.backend is not None:
             await self.backend.close()
-        await self._restore_mute()
 
 
 async def _serve_async(sock_path: Path) -> None:

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import array
 import asyncio
 import json
+import math
 import re
 import sys
+import time
 from collections.abc import Awaitable, Callable
 
 DEFAULT_TTS_HOST = "127.0.0.1"
@@ -36,6 +39,20 @@ _SINK_ID_RE = re.compile(r"^id\s+(\d+)\b", re.MULTILINE)
 
 def _log(msg: str) -> None:
     print(f"[oa-voice] {msg}", file=sys.stderr, flush=True)
+
+
+def pcm_rms_level(chunk: bytes) -> float:
+    """Compute normalized [0.0, 1.0] RMS from s16le mono PCM using stdlib array (Py 3.13+)."""
+    if len(chunk) < 2:
+        return 0.0
+    usable = len(chunk) - (len(chunk) % 2)
+    samples = array.array("h")
+    samples.frombytes(chunk[:usable])
+    if not samples:
+        return 0.0
+    mean_sq = sum(s * s for s in samples) / len(samples)
+    rms = math.sqrt(mean_sq) / 32768.0
+    return min(1.0, round(rms * 3.2, 3))
 
 
 def strip_markdown_for_tts(text: str) -> str:
@@ -332,16 +349,28 @@ class PcmSpeaker:
             )
         return self._proc
 
-    async def speak_sentence(self, text: str, *, on_first_chunk: Callable[[], None] | None = None) -> int:
+    async def speak_sentence(
+        self,
+        text: str,
+        *,
+        on_first_chunk: Callable[[], None] | None = None,
+        on_rms: Callable[[float], None] | None = None,
+    ) -> int:
         proc = await self._ensure_player()
         first = True
+        last_rms_ts = 0.0
 
         async def _write(chunk: bytes) -> None:
-            nonlocal first
+            nonlocal first, last_rms_ts
             if first:
                 first = False
                 if on_first_chunk is not None:
                     on_first_chunk()
+            if on_rms is not None:
+                now = time.monotonic()
+                if (now - last_rms_ts) >= 0.05:
+                    last_rms_ts = now
+                    on_rms(pcm_rms_level(chunk))
             if proc.stdin is None or proc.returncode is not None:
                 raise BrokenPipeError("pw-play exited")
             proc.stdin.write(chunk)

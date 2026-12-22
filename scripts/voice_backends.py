@@ -269,6 +269,7 @@ class CodexAppServerAdapter:
         self._active_turn_id_str: str | None = None
         self._active_turn_num = 0
         self._aborted = False
+        self._start_lock = asyncio.Lock()
         self._settled = asyncio.Event()
         self._settled.set()
 
@@ -304,35 +305,36 @@ class CodexAppServerAdapter:
                 return obj.get("result") or {}
 
     async def start(self) -> None:
-        if self._proc is not None and self._proc.returncode is None and self._thread_id:
-            return
-        ok, msg = self.probe()
-        if not ok:
-            raise BackendNotInstalledError(msg)
-        home = prepare_codex_voice_home(self.codex_home)
-        env = {**os.environ, "CODEX_HOME": str(home)}
-        self._proc = await self._spawn_fn(
-            self.binary, "app-server", "--listen", "stdio://",
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            limit=MAX_LINE_BYTES,
-            env=env,
-        )
-        self._stderr_buf.clear()
-        self._stderr_task = asyncio.create_task(_drain_stderr(self._proc.stderr, self._stderr_buf, "codex"))
-        await self._rpc_call("initialize", {"clientInfo": {"name": "oa-voice", "version": "1.0.0"}})
-        sandbox = "read-only" if self.tools in ("", "none") else "workspace-write"
-        approval = "never" if self.auto_approve else "on-request"
-        t_params: dict[str, Any] = {"ephemeral": True, "approvalPolicy": approval, "sandbox": sandbox}
-        if self.model:
-            t_params["model"] = self.model
-        res = await self._rpc_call("thread/start", t_params)
-        self._thread_id = str((res.get("thread") or {}).get("id") or "")
-        if not self._thread_id:
-            raise BackendError("codex thread/start returned no thread id")
-        self._settled.set()
-        self._aborted = False
+        async with self._start_lock:
+            if self._proc is not None and self._proc.returncode is None and self._thread_id:
+                return
+            ok, msg = self.probe()
+            if not ok:
+                raise BackendNotInstalledError(msg)
+            home = prepare_codex_voice_home(self.codex_home)
+            env = {**os.environ, "CODEX_HOME": str(home)}
+            self._proc = await self._spawn_fn(
+                self.binary, "app-server", "--listen", "stdio://",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                limit=MAX_LINE_BYTES,
+                env=env,
+            )
+            self._stderr_buf.clear()
+            self._stderr_task = asyncio.create_task(_drain_stderr(self._proc.stderr, self._stderr_buf, "codex"))
+            await self._rpc_call("initialize", {"clientInfo": {"name": "oa-voice", "version": "1.0.0"}})
+            sandbox = "read-only" if self.tools in ("", "none") else "workspace-write"
+            approval = "never" if self.auto_approve else "on-request"
+            t_params: dict[str, Any] = {"ephemeral": True, "approvalPolicy": approval, "sandbox": sandbox}
+            if self.model:
+                t_params["model"] = self.model
+            res = await self._rpc_call("thread/start", t_params)
+            self._thread_id = str((res.get("thread") or {}).get("id") or "")
+            if not self._thread_id:
+                raise BackendError("codex thread/start returned no thread id")
+            self._settled.set()
+            self._aborted = False
 
     async def _handle_approval(self, obj: dict[str, Any]) -> None:
         req_id = obj.get("id")

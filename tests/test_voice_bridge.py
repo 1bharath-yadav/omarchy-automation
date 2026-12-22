@@ -304,24 +304,10 @@ class _FakeSpeaker:
         self.aborted += 1
 
 
-def test_bridge_pre_muted_sink_and_hex_exit_codes() -> None:
+def test_bridge_empty_transcript_returns_to_listening() -> None:
     async def _run() -> None:
-        mutes: list[tuple[str, bool]] = []
-        hex_calls: list[tuple[str, ...]] = []
-
-        async def _hex(*args: str) -> tuple[int, str, str]:
-            hex_calls.append(args)
-            if args == ("dictation", "start") and len([c for c in hex_calls if c == args]) == 1:
-                return 3, "", "not running"
-            if args == ("dictation", "stop", "--print"):
-                return 4, "", ""
-            return 0, "", ""
-
-        async def _q() -> tuple[str | None, bool]:
-            return "57", True  # already muted
-
-        async def _m(sink_id: str, muted: bool) -> None:
-            mutes.append((sink_id, muted))
+        async def _transcribe(_wav: object) -> tuple[int, str, str]:
+            return 4, "", ""
 
         async def _noop() -> bool:
             return True
@@ -329,38 +315,29 @@ def test_bridge_pre_muted_sink_and_hex_exit_codes() -> None:
         bridge = VoiceBridge(
             backend=_FakeBackend(["Hello there friend."]),
             speaker=_FakeSpeaker(),
-            hex_fn=_hex,
-            sink_query_fn=_q,
-            sink_mute_fn=_m,
+            transcribe_fn=_transcribe,
             wake_fn=_noop,
             touch_fn=_noop,
         )
         r1 = await bridge.cmd_start()
         assert r1["ok"] and bridge.state == "LISTENING"
-        assert ("start",) in hex_calls
-        r2 = await bridge.cmd_stop()
-        assert r2["empty"] is True and bridge.state == "IDLE"
-        assert mutes == []  # pre-muted sink never touched
+        bridge._on_utterance(b"\x00" * 1024)
+        await asyncio.sleep(0.05)
+        assert bridge.state == "LISTENING"
+        res = await bridge.cmd_interrupt()
+        assert res["interrupted_from"] == "LISTENING"
+        assert bridge.state == "IDLE"
 
     asyncio.run(_run())
 
 
-def test_bridge_turn_and_barge_in_mute_restore() -> None:
+def test_bridge_turn_and_barge_in_returns_to_listening() -> None:
     async def _run() -> None:
-        mutes: list[tuple[str, bool]] = []
-        hex_calls: list[tuple[str, ...]] = []
+        seen_wavs: list[object] = []
 
-        async def _hex(*args: str) -> tuple[int, str, str]:
-            hex_calls.append(args)
-            if args == ("dictation", "stop", "--print"):
-                return 0, "Tell me a story", ""
-            return 0, "", ""
-
-        async def _q() -> tuple[str | None, bool]:
-            return "57", False
-
-        async def _m(sink_id: str, muted: bool) -> None:
-            mutes.append((sink_id, muted))
+        async def _transcribe(wav: object) -> tuple[int, str, str]:
+            seen_wavs.append(wav)
+            return 0, "Tell me a story", ""
 
         async def _noop() -> bool:
             return True
@@ -368,25 +345,22 @@ def test_bridge_turn_and_barge_in_mute_restore() -> None:
         speaker = _FakeSpeaker()
         backend = _FakeBackend(["Once upon a time there was a dog. ", "The end came quickly."])
         bridge = VoiceBridge(
-            backend=backend, speaker=speaker, hex_fn=_hex,
-            sink_query_fn=_q, sink_mute_fn=_m, wake_fn=_noop, touch_fn=_noop,
+            backend=backend, speaker=speaker, transcribe_fn=_transcribe,
+            wake_fn=_noop, touch_fn=_noop,
         )
         await bridge.cmd_start()
-        assert mutes == [("57", True)]
-        await bridge.cmd_stop()
-        await asyncio.sleep(0.05)
-        assert bridge.state == "IDLE"
-        assert ("57", False) in mutes
+        assert bridge.state == "LISTENING"
+        bridge._on_speech_start()
+        assert bridge.state == "RECORDING"
+        bridge._on_utterance(b"\x00" * 2048)
+        await asyncio.sleep(0.42)  # wait past 0.30s post-TTS cooldown
+        assert len(seen_wavs) == 1
         assert speaker.spoken == ["Once upon a time there was a dog.", "The end came quickly."]
+        assert bridge.state == "LISTENING"  # stays open for follow-up conversation
 
-        # Interrupt while LISTENING cancels hex and restores mute.
-        await bridge.cmd_start()
         res = await bridge.cmd_interrupt()
-        await asyncio.sleep(0.02)
         assert res["interrupted_from"] == "LISTENING"
         assert bridge.state == "IDLE"
-        assert ("dictation", "cancel") in hex_calls
-        assert mutes[-1] == ("57", False)
 
     asyncio.run(_run())
 
