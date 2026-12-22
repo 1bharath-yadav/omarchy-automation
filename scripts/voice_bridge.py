@@ -12,13 +12,15 @@ from typing import Any
 
 from hud_hub import publish_hud_event
 from lease_client import touch_lease, wake_lease
+from safety import evaluate_gate, load_policy
 from voice_backends import AgentBackend, BackendError, create_backend
-from voice_hud_gate import HudGateClient, parse_gate_voice_reply
+from voice_hud_gate import HudGateClient, transcribe_and_resolve_gate
 from voice_ipc import cli_main, notify_voice_interrupt, voice_socket_path
+from voice_self_control import execute_self_command, parse_self_command
 from voice_sessions import (
     VoiceSessionStore,
     append_session_turn,
-    list_session_logs,
+    default_sessions_log_dir,
     recent_session_summary,
 )
 from voice_stdio import AgentEvent, format_meter
@@ -30,7 +32,12 @@ from voice_tts import (
     SentenceChunker,
     terminate_proc,
 )
-from voice_vad import SpeechEndpointDetector, run_persistent_mic_vad, write_wav_file
+from voice_vad import (
+    SpeechEndpointDetector,
+    run_hex_transcribe,
+    run_persistent_mic_vad,
+    write_wav_file,
+)
 
 __all__ = ["VoiceBridge", "main", "notify_voice_interrupt", "voice_socket_path"]
 
@@ -44,21 +51,6 @@ ERROR_RECOVER_SEC = 1.5
 
 def _log(msg: str) -> None:
     print(f"[oa-voice] {msg}", file=sys.stderr, flush=True)
-
-
-async def _run_hex_transcribe(wav_path: Path, timeout: float = 20.0) -> tuple[int, str, str]:
-    """Headless transcription using Hex's warm model (no UI pill, no History write)."""
-    proc = await asyncio.create_subprocess_exec(
-        "hex", "transcribe", str(wav_path),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    return (
-        proc.returncode or 0,
-        out.decode("utf-8", errors="replace").strip(),
-        err.decode("utf-8", errors="replace").strip(),
-    )
 
 
 class VoiceBridge:
@@ -79,7 +71,7 @@ class VoiceBridge:
             port=int(os.environ.get("OA_TTS_PORT", str(DEFAULT_TTS_PORT))),
             voice=os.environ.get("OA_TTS_VOICE", DEFAULT_TTS_VOICE),
         )
-        self._transcribe_fn = transcribe_fn or _run_hex_transcribe
+        self._transcribe_fn = transcribe_fn or run_hex_transcribe
         self._wake_fn = wake_fn or (lambda: asyncio.to_thread(wake_lease))
         self._touch_fn = touch_fn or (lambda: asyncio.to_thread(touch_lease))
         self._hud_enabled = transcribe_fn is None
@@ -125,6 +117,12 @@ class VoiceBridge:
             self._active_watchdog.reschedule(asyncio.get_running_loop().time() + PROCESSING_WATCHDOG_SEC)
 
     async def _on_backend_approval(self, req_id: str, cmd_str: str) -> bool:
+        decision = evaluate_gate(load_policy(), command=cmd_str, text=cmd_str)
+        if decision.action == "deny":
+            _log(f"gate denied ({decision.reason}): {cmd_str[:120]!r}")
+            return False
+        if decision.action == "allow":
+            return True
         wd = self._active_watchdog
         if wd is not None:
             wd.reschedule(None)  # Pause watchdog while waiting on human decision.
@@ -141,6 +139,7 @@ class VoiceBridge:
                 model=os.environ.get("OA_VOICE_MODEL") or None,
                 tools=os.environ.get("OA_VOICE_TOOLS", "none"),
                 auto_approve=os.environ.get("OA_VOICE_AUTO_APPROVE", "0").lower() in ("1", "true", "yes"),
+                oa_session_id=self.session_id,
                 on_event=self._on_backend_event,
                 on_approval=self._on_backend_approval,
             )
@@ -196,7 +195,10 @@ class VoiceBridge:
 
     def _on_utterance(self, pcm: bytes) -> None:
         if self._gate_client.awaiting:
-            self._spawn_bg(self._handle_gate_voice(pcm, self.turn_id))
+            self._spawn_bg(transcribe_and_resolve_gate(
+                self._gate_client, pcm, turn_id=self.turn_id,
+                transcribe_fn=self._transcribe_fn, write_wav_fn=write_wav_file,
+            ))
             return
         if self.state not in ("LISTENING", "RECORDING"):
             return
@@ -204,20 +206,6 @@ class VoiceBridge:
         my_turn = self.turn_id
         self._set_state("PROCESSING")
         self._active_turn_task = asyncio.create_task(self._process_utterance(pcm, my_turn))
-
-    async def _handle_gate_voice(self, pcm: bytes, my_turn: int) -> None:
-        wav_path = Path(f"/dev/shm/oa-gate-{os.getpid()}-{my_turn}.wav")
-        try:
-            await asyncio.to_thread(write_wav_file, pcm, wav_path)
-            rc, text, _err = await self._transcribe_fn(wav_path)
-            if rc == 0 and self._gate_client.awaiting:
-                decision = parse_gate_voice_reply(text)
-                if decision is not None:
-                    self._gate_client.resolve_active(decision, turn_id=my_turn)
-        except (asyncio.CancelledError, OSError, TimeoutError):
-            pass
-        finally:
-            wav_path.unlink(missing_ok=True)
 
     async def _go_idle(self) -> None:
         async with self._cmd_lock:
@@ -283,6 +271,12 @@ class VoiceBridge:
             await self._recover_from_error(my_turn, err or f"hex transcribe rc={rc}")
             return
 
+        self_cmd = parse_self_command(text)
+        if self_cmd is not None:
+            # Run detached so close_session/new_session calling cmd_interrupt cannot cancel itself.
+            self._active_turn_task = None
+            self._spawn_bg(execute_self_command(self, self_cmd))
+            return
         # Keep user's transcript visible in the pill until the agent starts streaming text.
         self._set_state("PROCESSING", text=text[:140])
         await self._run_agent_and_tts(text, my_turn, stt_ms=stt_ms)
@@ -471,8 +465,8 @@ class VoiceBridge:
 
     async def cmd_switch_backend(self, target: str) -> dict[str, Any]:
         choice = target.strip().lower()
-        if choice not in ("codex", "omp", "claude"):
-            return {"ok": False, "error": f"unknown backend {target!r}; expected codex, omp, or claude"}
+        if choice not in ("codex", "omp", "opencode", "claude"):
+            return {"ok": False, "error": f"unknown backend {target!r}; expected codex, omp, opencode, or claude"}
         async with self._cmd_lock:
             await self.cmd_interrupt()
             if self.backend is not None:
@@ -482,25 +476,23 @@ class VoiceBridge:
             self.backend_name = choice
             return {"ok": True, "backend": choice, "session_id": self.session_id, "handoff": bool(self._handoff_note)}
 
-    async def handle_command(self, cmd: str, *, arg: str = "") -> dict[str, Any]:
-        c = cmd.strip().lower()
-        if c == "start":
-            return await self.cmd_start()
-        if c == "stop":
-            return await self.cmd_stop()
-        if c == "toggle":
-            return await self.cmd_toggle()
-        if c == "interrupt":
-            return await self.cmd_interrupt()
-        if c == "status":
-            return self.status()
-        if c == "new":
-            return await self.cmd_new_session()
-        if c == "switch":
-            return await self.cmd_switch_backend(arg)
-        if c == "sessions":
-            return {"ok": True, "sessions": list_session_logs()}
-        return {"ok": False, "error": f"unknown command: {cmd!r}"}
+    async def cmd_resume_session(self, session_id: str) -> dict[str, Any]:
+        sid = session_id.strip()
+        if not sid or any(ch in sid for ch in ("/", "\\", "..")):
+            return {"ok": False, "error": f"invalid session_id {session_id!r}"}
+        if not (default_sessions_log_dir() / f"{sid}.jsonl").is_file():
+            return {"ok": False, "error": f"session not found: {sid}"}
+        async with self._cmd_lock:
+            await self.cmd_interrupt()
+            if self.backend is not None:
+                await self.backend.close()
+                self.backend = None
+            self.session_id = sid
+            if self._hud_enabled:
+                self._session_store.set_active_session_id(sid)
+            has_native = bool(self._session_store.get_for_session(sid, self.backend_name))
+            self._handoff_note = "" if has_native else recent_session_summary(sid)
+            return {"ok": True, "session_id": sid, "backend": self.backend_name, "handoff": bool(self._handoff_note)}
 
     async def shutdown(self) -> None:
         await self.cmd_interrupt()
