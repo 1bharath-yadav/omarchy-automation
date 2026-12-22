@@ -134,6 +134,31 @@ def test_codex_start_persists_resumes_and_falls_back(tmp_path: Path) -> None:
         assert recorded[4]["params"]["developerInstructions"] == "Updated voice rules with oa observe."
         await a4.close()
 
+        # Changing tools (sandbox mode) also forces a fresh thread/start.
+        a5 = CodexAppServerAdapter(tools="bash", system_prompt="Updated voice rules with oa observe.", session_store=store, codex_home=codex_home, spawn_fn=_spawn)
+        a5.probe = lambda: (True, "/usr/bin/codex")  # type: ignore[method-assign]
+        await a5.start()
+        assert recorded[5]["method"] == "thread/start"
+        assert recorded[5]["params"]["sandbox"] == "workspace-write"
+        await a5.close()
+
+        # A hash recorded for one thread (or legacy global "codex" key) must not validate a stale thread.
+        store.set_for_session("sess-stale", "codex", "thr-stale")
+        store.set_prompt_hash("codex", store.get_prompt_hash("thr-new") or "")
+        a6 = CodexAppServerAdapter(
+            tools="bash",
+            system_prompt="Updated voice rules with oa observe.",
+            session_store=store,
+            oa_session_id="sess-stale",
+            codex_home=codex_home,
+            spawn_fn=_spawn,
+        )
+        a6.probe = lambda: (True, "/usr/bin/codex")  # type: ignore[method-assign]
+        await a6.start()
+        assert recorded[6]["method"] == "thread/start"
+        assert store.get_for_session("sess-stale", "codex") == "thr-new"
+        await a6.close()
+
     asyncio.run(_run())
 
 

@@ -119,20 +119,20 @@ class VoiceSessionStore:
         data["_active_session_id"] = session_id
         self._save(data)
 
-    def get_prompt_hash(self, backend: str) -> str | None:
+    def get_prompt_hash(self, key: str) -> str | None:
         hashes = self._load().get("_prompt_hashes")
-        if isinstance(hashes, dict) and isinstance(hashes.get(backend), str):
-            val = hashes[backend].strip()
+        if isinstance(hashes, dict) and isinstance(hashes.get(key), str):
+            val = hashes[key].strip()
             return val or None
         return None
 
-    def set_prompt_hash(self, backend: str, digest: str) -> None:
+    def set_prompt_hash(self, key: str, digest: str) -> None:
         data = self._load()
         hashes = data.setdefault("_prompt_hashes", {})
         if not isinstance(hashes, dict):
             hashes = {}
             data["_prompt_hashes"] = hashes
-        hashes[backend] = digest
+        hashes[key] = digest
         self._save(data)
 
     def get(self, backend: str) -> str | None:

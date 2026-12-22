@@ -137,13 +137,15 @@ class CodexAppServerAdapter:
 
             res: dict[str, Any] | None = None
             store = self.session_store
-            prompt_hash = hashlib.sha256(self.system_prompt.encode("utf-8")).hexdigest()[:16]
+            # Hash sandbox mode alongside prompt so changing tools also starts a fresh thread
+            # (thread/resume keeps old developerInstructions and sandbox network_access).
+            prompt_hash = hashlib.sha256(f"{sandbox}\0{self.system_prompt}".encode()).hexdigest()[:16]
             saved_tid = (
                 (store.get_for_session(self.oa_session_id, "codex") if self.oa_session_id else store.get("codex"))
                 if store is not None else None
             )
-            # Codex thread/resume does not refresh developerInstructions (openai/codex#19045).
-            same_prompt = store is not None and store.get_prompt_hash("codex") == prompt_hash
+            # Key hashes by thread_id so a standalone run cannot poison another session's pointer.
+            same_prompt = bool(saved_tid) and store is not None and store.get_prompt_hash(saved_tid) == prompt_hash
             if saved_tid and same_prompt:
                 try:
                     res = await self._rpc_call("thread/resume", {"threadId": saved_tid, **common_params})
@@ -155,7 +157,7 @@ class CodexAppServerAdapter:
                         else:
                             store.clear("codex")
             elif saved_tid and not same_prompt:
-                _log("codex system prompt changed; starting fresh thread to apply new developerInstructions")
+                _log("codex thread prompt/sandbox changed; starting fresh thread to apply new config")
             if res is None:
                 res = await self._rpc_call("thread/start", {"ephemeral": False, **common_params})
             self._thread_id = str((res.get("thread") or {}).get("id") or "")
@@ -166,7 +168,7 @@ class CodexAppServerAdapter:
                     store.set_for_session(self.oa_session_id, "codex", self._thread_id)
                 else:
                     store.set("codex", self._thread_id)
-                store.set_prompt_hash("codex", prompt_hash)
+                store.set_prompt_hash(self._thread_id, prompt_hash)
             self._settled.set()
             self._aborted = False
 
