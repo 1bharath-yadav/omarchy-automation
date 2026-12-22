@@ -11,7 +11,7 @@ Source: Gemini Neon audit on 2026-12-22 against `badc026` (i5-13500H, Intel Iris
 
 ## Ranked Experiments to Benchmark
 
-### 1. Swap `ch_v4` → `en_PP-OCRv5_mobile_rec` (fallback: `en_PP-OCRv4_mobile_rec`, ~7 MB)
+### 1. [REJECTED — see `benchmarks/EXPERIMENTS.md`] Swap `ch_v4` → `en_PP-OCRv5_mobile_rec` (fallback: `en_PP-OCRv4_mobile_rec`, ~7 MB)
 - **Goal:** Accuracy, latency, simplicity.
 - **Mechanism:** Keep DBNet `det` unchanged; replace only `rec` model + dictionary.
 - **Why:** Eliminates CJK icon hallucinations (`口`, `三`, `八`, `日`, `四`) mathematically at the softmax layer, improves English word spacing (e.g. `UntitledWhiteboard`), and shrinks the CPU final linear projection layer.

@@ -217,7 +217,7 @@ def run_perception(
             "ocr_backend": ocr_backend,
             "ocr_threads": max(1, int(ocr_threads)),
             "ov_cache_warm": ov_cache_warm,
-            "detector_model": "icon_detect_v3/model.xml",
+            "detector_model": f"{model_dir.name}/model.xml",
             "detector_sha256": detector_sha,
             "resolution": "1920x1080",
             "warmup_runs": warmup,
