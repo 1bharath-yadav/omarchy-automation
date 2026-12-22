@@ -14,12 +14,15 @@ import xxhash
 from dirty_crops import (
     detect_vertical_scroll,
     extract_padded_dirty_crops,
+    is_icon_sized_box,
     merge_crop_detections,
+    should_run_icon_detect,
     snap_dirty_rects_to_cached_boxes,
     verify_scroll_elements,
 )
 from grounding_layout import (
     DetectedElement,
+    box_iou,
     cell_bounds,
     enrich_neighbors,
     merge_ocr_and_icons,
@@ -370,7 +373,10 @@ class PerceptionEngine:
             return self._icon_classifier
 
     def _classify_uncached_icons(self, pil_img: Image.Image, elements: list[DetectedElement]) -> None:
-        misses = [el for el in elements if el.kind == "icon" and not el.label]
+        misses = [
+            el for el in elements
+            if el.kind == "icon" and not el.label and is_icon_sized_box(el.box)
+        ]
         if not misses:
             if self._icon_classifier is not None and hasattr(self._icon_classifier, "maybe_unload"):
                 self._icon_classifier.maybe_unload()
@@ -481,8 +487,10 @@ class PerceptionEngine:
                 if crops:
                     is_scroll = scroll_base_els is not None
                     ocr = self._get_ocr()
-                    if is_scroll:
-                        # Skip icon detector on verified text scrolls (eliminates N x YOLOv9-E penalty).
+                    prev_icons = [el for el in (cached_els or []) if el.kind == "icon"]
+                    run_det = (not is_scroll) and should_run_icon_detect(crops, cached_els or [])
+                    if not run_det:
+                        # Skip icon detector on verified text scrolls or tiny/text-line dirty crops.
                         crop_results = [(cb, ocr.detect(pil_img.crop(cb)), []) for cb in crops]
                         full_icons: list[tuple[tuple[int, int, int, int], float]] | None = None
                     else:
@@ -494,6 +502,7 @@ class PerceptionEngine:
                         full_icons = f_icons.result()
                     base_els = scroll_base_els if scroll_base_els is not None else (cached_els or [])
                     elements = merge_crop_detections(base_els, crop_results, pil_img.size)
+                    new_icons: list[DetectedElement] = []
                     if full_icons is not None:
                         ocr_els = [el for el in elements if el.kind == "clickable_text"]
                         icon_els = merge_ocr_and_icons([], full_icons)
@@ -501,6 +510,17 @@ class PerceptionEngine:
                             [(el.box, el.label, el.confidence) for el in ocr_els],
                             [(el.box, el.confidence) for el in icon_els],
                         )
+                        for el in elements:
+                            if el.kind != "icon":
+                                continue
+                            # Reuse cached dhash/label for unchanged icons to avoid re-hashing & SigLIP cost.
+                            match = next((p for p in prev_icons if box_iou(el.box, p.box) >= 0.70), None)
+                            if match is not None:
+                                el.dhash = match.dhash
+                                if not el.label and match.label:
+                                    el.label = match.label
+                            else:
+                                new_icons.append(el)
                     for el in elements:
                         if el.kind == "icon" and not el.dhash:
                             el.dhash = compute_dhash(pil_img, el.box)
@@ -508,6 +528,11 @@ class PerceptionEngine:
                             cached_label = self._icon_cache.lookup(el.dhash, app_class, vec=vec)
                             if cached_label:
                                 el.label = cached_label
+                    if new_icons:
+                        # Classify only brand-new uncached icons (0 ms when no new icons appeared).
+                        self._classify_uncached_icons(pil_img, new_icons)
+                    elif self._icon_classifier is not None and hasattr(self._icon_classifier, "maybe_unload"):
+                        self._icon_classifier.maybe_unload()
                     enrich_neighbors(elements)
                     elements = sort_reading_order(elements, *pil_img.size)
                     crop_count = len(crops)

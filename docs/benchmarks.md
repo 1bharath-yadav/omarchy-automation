@@ -45,3 +45,16 @@ Measured on `i5-13500H` / Intel `Iris Xe` (`15.3 GB` RAM, `OpenVINO 2026.5.1`, `
   - `0.8× → 1.0×` fractional scale roundtrip: `dHash = 15/16` vs `cos16 = 12/16` (`median = 0.95`)
   - Distinct icon false positives (`120` pairs): `dHash = 0` vs `cos16 = 0` (`max_offdiag_cos = 0.826`)
   - Cost: `0.218 ms/icon` (`compute_icon_vec`)
+
+## Dirty-Crop Geometry Gating & Icon-Size Filter (2026-12-22)
+
+- Added `should_run_icon_detect()` (`text_line_max_h=136`, `text_line_min_aspect=2.5`, `min_dim=48`, overlapping cached icons always run), cached-icon `dhash`/`label` reuse (`iou >= 0.70`), and `is_icon_sized_box()` (`12–84 px`, aspect `0.45–2.2`) gating `_classify_uncached_icons()`.
+- Tier 2 (`15` runs, `synthetic_only`, `AUTO:GPU,CPU`, `OV_CPU t=4`, `powersave`, SigLIP 2 ON):
+
+| Metric | Before (`17d0319`) | Naive Dirty SigLIP | Gated (`is_icon_sized_box`) |
+| --- | ---: | ---: | ---: |
+| `full_frame_ms` (p50) | `614.945 ms` | `592.374 ms` | **`442.254 ms` (`−172.7 ms`, `−28%`)** |
+| `dirty_crop_ms` (p50 / p95) | `98.546 ms` / `109.400 ms` | `254.320 ms` / `258.454 ms` | **`98.124 ms` / `104.538 ms`** |
+| `scroll_shift_ms` (p50) | `110.296 ms` | `109.359 ms` | **`107.239 ms`** |
+| `peak_rss_mb` | `1738.9 MB` | `1738.5 MB` | **`1725.0 MB`** |
+| `click_in_box` / `iou_50` / `ocr_cer` | `1.000` / `0.7778` / `0.000` | `1.000` / `0.7778` / `0.000` | `1.000` / `0.7778` / `0.000` |

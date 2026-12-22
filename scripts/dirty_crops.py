@@ -130,6 +130,49 @@ def snap_dirty_rects_to_cached_boxes(
     return merged
 
 
+def is_icon_sized_box(
+    box: tuple[int, int, int, int],
+    *,
+    min_px: int = 12,
+    max_px: int = 84,
+    min_aspect: float = 0.45,
+    max_aspect: float = 2.2,
+) -> bool:
+    """Return True for compact icon-shaped boxes (excluding wide text buttons/cards/banners)."""
+    bw = box[2] - box[0]
+    bh = box[3] - box[1]
+    if not (min_px <= bw <= max_px and min_px <= bh <= max_px):
+        return False
+    ratio = bw / max(1.0, float(bh))
+    return min_aspect <= ratio <= max_aspect
+
+
+def should_run_icon_detect(
+    crops: list[tuple[int, int, int, int]],
+    cached_elements: list[DetectedElement],
+    *,
+    min_dim: int = 48,
+    text_line_max_h: int = 136,
+    text_line_min_aspect: float = 2.5,
+) -> bool:
+    """Return False to skip full-frame icon_detect on tiny or single-line text dirty crops."""
+    if not crops:
+        return False
+    cached_icons = [el.box for el in cached_elements if el.kind == "icon"]
+    for crop in crops:
+        x1, y1, x2, y2 = crop
+        cw = x2 - x1
+        ch = y2 - y1
+        if any(_boxes_overlap(crop, ibox) for ibox in cached_icons):
+            return True
+        if cw < min_dim or ch < min_dim:
+            continue
+        if ch <= text_line_max_h and (cw / max(1.0, float(ch))) >= text_line_min_aspect:
+            continue
+        return True
+    return False
+
+
 def crop_core_zone(
     crop_box: tuple[int, int, int, int],
     img_w: int,

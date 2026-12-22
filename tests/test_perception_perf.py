@@ -187,3 +187,67 @@ def test_multi_crop_runs_detector_once_and_scroll_skips_detector(tmp_path: Path)
     assert s_res.crop_count >= 1
     assert det_calls == before_scroll
     cache.close()
+
+
+def test_dirty_crop_gates_text_line_and_classifies_only_new_icons(tmp_path: Path):
+    from dirty_crops import should_run_icon_detect
+
+    cached_icon = DetectedElement(1, "icon", "OldIcon", (40, 40, 80, 80), 0.9, dhash="1111111111111111")
+    # Single-line typing strip away from icons -> skip icon_detect.
+    assert should_run_icon_detect([(400, 300, 740, 382)], [cached_icon]) is False
+    # Tiny badge -> skip icon_detect.
+    assert should_run_icon_detect([(500, 500, 540, 540)], [cached_icon]) is False
+    # Crop overlapping cached icon -> run icon_detect.
+    assert should_run_icon_detect([(30, 30, 120, 90)], [cached_icon]) is True
+    # Large non-strip change -> run icon_detect.
+    assert should_run_icon_detect([(400, 300, 620, 480)], [cached_icon]) is True
+
+    # Verify PerceptionEngine skips detector on text-line edit and only classifies NEW icons when it runs.
+    clf_calls: list[list[tuple[int, int, int, int]]] = []
+
+    class FakeClf:
+        def classify_crops(self, _im, boxes):
+            clf_calls.append(list(boxes))
+            return [f"~New{i}" for i in range(len(boxes))]
+
+    class FakeOcr:
+        def detect(self, _im):
+            return [((10, 10, 80, 26), "TypedLine", 0.99)]
+
+    icon_boxes = [((40, 40, 80, 80), 0.92)]
+
+    class DynamicDet:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def detect(self, _im):
+            self.calls += 1
+            return list(icon_boxes)
+
+    base = Image.new("RGB", (1280, 720), (24, 24, 28))
+    det = DynamicDet()
+    cache = IconCache(tmp_path / "icons.db")
+    eng = PerceptionEngine(ocr=FakeOcr(), detector=det, icon_cache=cache, icon_classifier=FakeClf())
+
+    eng.parse(base, window_key="g1")
+    assert det.calls == 1
+    assert len(clf_calls) == 1  # full frame classified the initial icon
+
+    # Single-line text edit far from icons -> detector SKIPPED, classifier NOT called.
+    text_edit = base.copy()
+    ImageDraw.Draw(text_edit).rectangle((500, 300, 760, 316), fill=(220, 220, 220))
+    eng.parse(text_edit, window_key="g1")
+    assert det.calls == 1
+    assert len(clf_calls) == 1
+
+    # Popup with a NEW icon -> detector runs once, classifier called ONLY on the new icon box.
+    popup = text_edit.copy()
+    ImageDraw.Draw(popup).rectangle((450, 450, 620, 560), fill=(200, 200, 200))
+    icon_boxes.append(((500, 490, 540, 530), 0.90))
+    res = eng.parse(popup, window_key="g1")
+    assert det.calls == 2
+    assert len(clf_calls) == 2
+    assert clf_calls[1] == [(500, 490, 540, 530)]
+    labels = [el.label for el in res.elements if el.kind == "icon"]
+    assert "~New0" in labels
+    cache.close()
