@@ -6,10 +6,8 @@ import qs.Commons as Commons
 // Maps all visual tokens directly to Omarchy's active theme (zero hardcoded palettes).
 QtObject {
   readonly property color bg: Util.alpha(Commons.Color.popups.background, 0.90)
-  // Always keep the tesseract radial inverse-vignette dark, even if a light theme is active.
-  readonly property color scrimBase: Util.luminance(Commons.Color.popups.background) < 0.35
-    ? Qt.darker(Commons.Color.popups.background, 2.0)
-    : "#06080c"
+  // Follow the active Omarchy theme background directly (dark or light).
+  readonly property color scrimBase: Commons.Color.popups.background
   readonly property color bgElevated: Util.alpha(Commons.Color.popups.text, 0.08)
   readonly property color bgElevatedHover: Util.alpha(Commons.Color.popups.text, 0.14)
   readonly property color text: Commons.Color.popups.text
