@@ -276,3 +276,104 @@ def test_hud_gate_client_voice_resolve_clears_hud(tmp_path: Path) -> None:
             await srv.wait_closed()
 
     asyncio.run(_run())
+
+
+def test_scoped_session_threads_and_search(tmp_path: Path) -> None:
+    from voice_sessions import append_session_turn, search_session_logs
+
+    store = VoiceSessionStore(tmp_path / "sessions.json")
+    store.set_for_session("oa-1", "codex", "thr-1")
+    store.set_for_session("oa-2", "codex", "thr-2")
+    assert store.get_for_session("oa-1", "codex") == "thr-1"
+    assert store.get_for_session("oa-2", "codex") == "thr-2"
+    store.clear_for_session("oa-1", "codex")
+    assert store.get_for_session("oa-1", "codex") is None
+    assert store.get_for_session("oa-2", "codex") == "thr-2"
+
+    log_dir = tmp_path / "sessions"
+    append_session_turn("oa-1", role="user", text="Check battery health", backend="codex", log_dir=log_dir)
+    append_session_turn("oa-2", role="assistant", text="Battery is 94 percent.", backend="opencode", log_dir=log_dir)
+    hits = search_session_logs("battery", log_dir=log_dir)
+    assert len(hits) == 2
+    assert {h["session_id"] for h in hits} == {"oa-1", "oa-2"}
+    assert search_session_logs("nonexistent-xyz", log_dir=log_dir) == []
+
+
+def test_acp_adapter_session_stream_permission_and_resume(tmp_path: Path) -> None:
+    from voice_backend_acp import AcpAdapter
+
+    sent: list[dict[str, Any]] = []
+
+    class _FakeStream:
+        def __init__(self) -> None:
+            self.q: asyncio.Queue[bytes] = asyncio.Queue()
+
+        def write(self, data: bytes) -> None:
+            obj = json.loads(data.decode("utf-8"))
+            sent.append(obj)
+            method = obj.get("method")
+            rid = obj.get("id")
+            if method == "initialize":
+                self.q.put_nowait((json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"agentCapabilities": {"loadSession": True}}}) + "\n").encode())
+            elif method == "session/new":
+                self.q.put_nowait((json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "ses-abc"}}) + "\n").encode())
+            elif method == "session/load":
+                self.q.put_nowait((json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": obj["params"]["sessionId"]}}) + "\n").encode())
+            elif method == "session/prompt":
+                self.q.put_nowait((json.dumps({"jsonrpc": "2.0", "id": 77, "method": "session/request_permission", "params": {"toolCall": {"title": "run ls"}, "options": [{"optionId": "allow1", "kind": "allow_once"}, {"optionId": "rej1", "kind": "reject_once"}]}}) + "\n").encode())
+                self.q.put_nowait((json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "All good."}}}}) + "\n").encode())
+                self.q.put_nowait((json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}}) + "\n").encode())
+
+        async def drain(self) -> None:
+            return None
+
+        async def readline(self) -> bytes:
+            return await self.q.get()
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.stdin = _FakeStream()
+            self.stdout = self.stdin
+            self.stderr = None
+            self.returncode = None
+
+        def terminate(self) -> None:
+            self.returncode = 0
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+        async def wait(self) -> int:
+            return 0
+
+    async def _spawn(*_args: Any, **_kwargs: Any) -> _FakeProc:
+        return _FakeProc()
+
+    async def _approve(_rid: str, title: str) -> bool:
+        assert title == "run ls"
+        return True
+
+    async def _run() -> None:
+        store = VoiceSessionStore(tmp_path / "sessions.json")
+        a1 = AcpAdapter(
+            session_store=store,
+            oa_session_id="oa-99",
+            system_prompt="Speak short.",
+            spawn_fn=_spawn,
+            on_approval=_approve,
+        )
+        a1.probe = lambda: (True, "/usr/bin/opencode")  # type: ignore[method-assign]
+        chunks = [c async for c in a1.send_user("Status?", turn_id=1)]
+        assert chunks == ["All good."]
+        assert store.get_for_session("oa-99", "opencode") == "ses-abc"
+        assert any(m.get("id") == 77 and m["result"]["outcome"] == {"outcome": "selected", "optionId": "allow1"} for m in sent)
+        await a1.close()
+
+        sent.clear()
+        a2 = AcpAdapter(session_store=store, oa_session_id="oa-99", system_prompt="Speak short.", spawn_fn=_spawn)
+        a2.probe = lambda: (True, "/usr/bin/opencode")  # type: ignore[method-assign]
+        await a2.start()
+        assert any(m.get("method") == "session/load" and m["params"]["sessionId"] == "ses-abc" for m in sent)
+        await a2.close()
+
+    asyncio.run(_run())

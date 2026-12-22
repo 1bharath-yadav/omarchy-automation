@@ -12,6 +12,7 @@ from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
 
+from voice_backend_acp import AcpAdapter
 from voice_backend_codex import CodexAppServerAdapter
 from voice_sessions import (
     DEFAULT_VOICE_PROMPT,
@@ -36,6 +37,7 @@ from voice_stdio import stop_proc as _stop_proc
 
 __all__ = [
     "DEFAULT_VOICE_PROMPT",
+    "AcpAdapter",
     "AgentBackend",
     "BackendError",
     "BackendNotInstalledError",
@@ -280,6 +282,7 @@ def create_backend(
     tools: str = "none",
     auto_approve: bool = False,
     fallback: str = "omp",
+    oa_session_id: str | None = None,
     on_event: Callable[[AgentEvent], None] | None = None,
     on_approval: Callable[[str, str], Any] | None = None,
 ) -> AgentBackend:
@@ -292,13 +295,19 @@ def create_backend(
         ),
         "codex": lambda: CodexAppServerAdapter(
             model=model, tools=tools, auto_approve=auto_approve,
-            session_store=session_store, on_event=on_event, on_approval=on_approval,
+            session_store=session_store, oa_session_id=oa_session_id,
+            on_event=on_event, on_approval=on_approval,
+        ),
+        "opencode": lambda: AcpAdapter(
+            name="opencode", command=("opencode", "acp"), auto_approve=auto_approve,
+            session_store=session_store, oa_session_id=oa_session_id,
+            on_event=on_event, on_approval=on_approval,
         ),
         "claude": ClaudeStreamJsonAdapter,
     }
     choice = (backend or "codex").strip().lower()
     if choice not in registry:
-        raise ValueError(f"unknown voice backend {choice!r}; expected omp, codex, or claude")
+        raise ValueError(f"unknown voice backend {choice!r}; expected omp, codex, opencode, or claude")
     inst = registry[choice]()
     ok, reason = inst.probe()
     if ok:
