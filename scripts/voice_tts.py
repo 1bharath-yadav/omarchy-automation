@@ -11,6 +11,15 @@ import sys
 import time
 from collections.abc import Awaitable, Callable
 
+from voice_duplex import (
+    DEFAULT_DUCK_VOLUME,
+    DEFAULT_TTS_NODE_NAME,
+    fade_out_pcm,
+    find_stream_node_id,
+    last_pcm_sample,
+    set_stream_volume,
+)
+
 DEFAULT_TTS_HOST = "127.0.0.1"
 DEFAULT_TTS_PORT = 8880
 DEFAULT_TTS_VOICE = "default"
@@ -328,26 +337,56 @@ class PcmSpeaker:
         host: str = DEFAULT_TTS_HOST,
         port: int = DEFAULT_TTS_PORT,
         voice: str = DEFAULT_TTS_VOICE,
+        node_name: str = DEFAULT_TTS_NODE_NAME,
         spawn_fn: Callable[..., Awaitable[asyncio.subprocess.Process]] | None = None,
     ) -> None:
         self.host = host
         self.port = port
         self.voice = voice
+        self.node_name = node_name
         self._spawn_fn = spawn_fn or asyncio.create_subprocess_exec
         self._proc: asyncio.subprocess.Process | None = None
+        self._node_id: str | None = None
+        self._ducked = False
+        self.bytes_written = 0
+        self.last_sample = 0
+        self.current_raw_rms = 0.0
+
+    def reset_turn_counters(self) -> None:
+        self.bytes_written = 0
+        self.last_sample = 0
+        self.current_raw_rms = 0.0
+        self._ducked = False
 
     async def _ensure_player(self) -> asyncio.subprocess.Process:
         if self._proc is None or self._proc.returncode is not None:
+            self._node_id = None
+            self._ducked = False
             self._proc = await self._spawn_fn(
                 "pw-play", "--raw",
                 "--rate", str(PCM_RATE),
                 "--format", PCM_FORMAT,
                 "--channels", str(PCM_CHANNELS),
+                "-P", f'{{ "node.name": "{self.node_name}" }}',
                 "-",
                 stdin=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
             )
         return self._proc
+
+    async def set_ducked(self, ducked: bool, *, volume: float = DEFAULT_DUCK_VOLUME) -> bool:
+        """Smoothly duck or restore live pw-play stream volume without SIGSTOP XRUNs."""
+        if self._proc is None or self._proc.returncode is not None:
+            return False
+        if self._node_id is None:
+            self._node_id = await find_stream_node_id(self.node_name)
+        if not self._node_id:
+            return False
+        target = volume if ducked else 1.0
+        ok = await set_stream_volume(self._node_id, target)
+        if ok:
+            self._ducked = ducked
+        return ok
 
     async def speak_sentence(
         self,
@@ -366,21 +405,28 @@ class PcmSpeaker:
                 first = False
                 if on_first_chunk is not None:
                     on_first_chunk()
+            lvl = pcm_rms_level(chunk)
+            self.current_raw_rms = lvl / 3.2
             if on_rms is not None:
                 now = time.monotonic()
                 if (now - last_rms_ts) >= 0.05:
                     last_rms_ts = now
-                    on_rms(pcm_rms_level(chunk))
+                    on_rms(lvl)
             if proc.stdin is None or proc.returncode is not None:
                 raise BrokenPipeError("pw-play exited")
             proc.stdin.write(chunk)
             await proc.stdin.drain()
+            self.bytes_written += len(chunk)
+            self.last_sample = last_pcm_sample(chunk)
 
         return await stream_pcm_http(text, _write, host=self.host, port=self.port, voice=self.voice)
 
     async def finish(self) -> None:
         proc = self._proc
         self._proc = None
+        self._node_id = None
+        self.current_raw_rms = 0.0
+        self._ducked = False
         if proc is None:
             return
         try:
@@ -392,7 +438,23 @@ class PcmSpeaker:
 
     async def abort(self) -> None:
         proc = self._proc
+        last_s = self.last_sample
         self._proc = None
+        self._node_id = None
+        self.current_raw_rms = 0.0
+        self.last_sample = 0
+        self._ducked = False
+        if proc is None:
+            return
+        if proc.returncode is None and proc.stdin is not None and not proc.stdin.is_closing():
+            try:
+                proc.stdin.write(fade_out_pcm(last_s, sample_rate=PCM_RATE))
+                await proc.stdin.drain()
+                proc.stdin.close()
+                await asyncio.wait_for(proc.wait(), timeout=0.05)
+                return
+            except (BrokenPipeError, ConnectionResetError, OSError, TimeoutError):
+                pass
         await terminate_proc(proc, grace_sec=0.03)
 
 

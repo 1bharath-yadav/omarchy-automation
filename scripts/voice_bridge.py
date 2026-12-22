@@ -14,6 +14,15 @@ from hud_hub import publish_hud_event
 from lease_client import touch_lease, wake_lease
 from safety import evaluate_gate, load_policy
 from voice_backends import AgentBackend, BackendError, create_backend
+from voice_barge_in import confirm_barge_in, handle_duplex_chunk
+from voice_duplex import (
+    BargeInMonitor,
+    BargeInPolicy,
+    detect_aec_source,
+    detect_output_is_headset,
+    duplex_enabled,
+    estimate_heard_text,
+)
 from voice_hud_gate import HudGateClient, transcribe_and_resolve_gate
 from voice_ipc import cli_main, notify_voice_interrupt, voice_socket_path
 from voice_self_control import execute_self_command, parse_self_command
@@ -84,6 +93,18 @@ class VoiceBridge:
         self._handoff_note = ""
         self._cmd_lock = asyncio.Lock()
         self._vad = load_default_detector(max_initial_silence_ms=INITIAL_NO_SPEECH_MS)
+        self._duplex = BargeInMonitor(
+            chunk_ms=float(getattr(self._vad, "chunk_ms", 16.0)),
+            preroll_chunks=int(getattr(self._vad, "preroll_chunks", 20)),
+        )
+        self._duplex_enabled = duplex_enabled()
+        self._duck_event = asyncio.Event()
+        self._duck_event.set()
+        self._completed_sentences: list[str] = []
+        self._current_sentence = ""
+        self._sentence_start_bytes = 0
+        self._duck_snapshot: tuple[list[str], str, int] | None = None
+        self._interrupted_heard: dict[int, str] = {}
         self._mic_open = False
         self._mic_proc: asyncio.subprocess.Process | None = None
         self._mic_task: asyncio.Task[None] | None = None
@@ -149,6 +170,9 @@ class VoiceBridge:
         self._mic_open = True
         if not self._hud_enabled:
             return
+        aec_src = detect_aec_source()
+        if aec_src:
+            _log(f"mic target: {aec_src} (WebRTC AEC3)")
         self._mic_task = asyncio.create_task(
             run_persistent_mic_vad(
                 is_open=lambda: self._mic_open,
@@ -158,6 +182,8 @@ class VoiceBridge:
                 on_rms=lambda lvl: self._emit_hud({"t": "rms", "level": lvl, "source": "mic"}),
                 on_utterance=self._on_utterance,
                 on_no_speech=self._on_no_speech,
+                on_duplex_chunk=self._on_duplex_chunk if self._duplex_enabled else None,
+                target_source=aec_src,
                 terminate_fn=terminate_proc,
                 proc_holder=lambda p: setattr(self, "_mic_proc", p),
             )
@@ -179,7 +205,18 @@ class VoiceBridge:
                 pass
         self._emit_hud({"t": "rms", "level": 0.0, "source": "mic"})
 
+    def _on_duplex_chunk(self, chunk: bytes) -> bool:
+        return handle_duplex_chunk(self, chunk)
+
+    async def _confirm_barge_in(self, pcm: bytes, target_turn: int, *, from_speaking: bool) -> None:
+        await confirm_barge_in(
+            self, pcm, target_turn, from_speaking=from_speaking, followup_no_speech_ms=FOLLOWUP_NO_SPEECH_MS
+        )
+
     def _enter_listening(self, *, timeout_ms: float | None) -> None:
+        self._duplex.reset()
+        self._duck_snapshot = None
+        self._duck_event.set()
         self._vad.reset(max_initial_silence_ms=timeout_ms)
         self._set_state("LISTENING", text="")
 
@@ -280,6 +317,12 @@ class VoiceBridge:
         await self._run_agent_and_tts(text, my_turn, stt_ms=stt_ms)
 
     async def _run_agent_and_tts(self, text: str, my_turn: int, *, stt_ms: float = 0.0) -> None:
+        self._completed_sentences = []
+        self._current_sentence = ""
+        self._sentence_start_bytes = 0
+        self._duck_event.set()
+        if hasattr(self.speaker, "reset_turn_counters"):
+            self.speaker.reset_turn_counters()
         backend = self._ensure_backend()
         chunker = SentenceChunker()
         hb = asyncio.create_task(self._heartbeat(my_turn))
@@ -291,10 +334,17 @@ class VoiceBridge:
         async def _tts_consumer() -> None:
             nonlocal first_tts_ms
             while True:
+                await self._duck_event.wait()
                 sentence = await q.get()
                 if sentence is None or self.turn_id != my_turn:
                     break
+                await self._duck_event.wait()
+                if self.turn_id != my_turn:
+                    break
+                self._current_sentence = sentence
+                self._sentence_start_bytes = int(getattr(self.speaker, "bytes_written", 0))
                 if self.state == "PROCESSING":
+                    self._duplex.reset()
                     self._set_state("SPEAKING", text=sentence[:140])
                 await self._touch_fn()
 
@@ -314,6 +364,9 @@ class VoiceBridge:
                     await self.speaker.speak_sentence(sentence, on_first_chunk=_on_first)
                 except (BrokenPipeError, ConnectionResetError):
                     break
+                if self.turn_id == my_turn:
+                    self._completed_sentences.append(sentence)
+                    self._current_sentence = ""
             if self.turn_id == my_turn:
                 await self.speaker.finish()
 
@@ -377,13 +430,19 @@ class VoiceBridge:
                 elif self.turn_id == my_turn:
                     self._set_state("IDLE", text="")
         except asyncio.CancelledError:
-            partial = "".join(reply_chunks).strip()
-            if self._hud_enabled and partial and not turn_logged:
+            heard = self._interrupted_heard.pop(my_turn, None)
+            if heard is None:
+                heard = estimate_heard_text(
+                    self._completed_sentences,
+                    self._current_sentence,
+                    int(getattr(self.speaker, "bytes_written", 0)) - self._sentence_start_bytes,
+                )
+            if self._hud_enabled and heard and not turn_logged:
                 turn_logged = True
                 append_session_turn(
                     self.session_id,
                     role="assistant",
-                    text=partial,
+                    text=f"{heard} [interrupted by user]",
                     backend=backend.name,
                     interrupted=True,
                 )
@@ -406,6 +465,8 @@ class VoiceBridge:
                 await self._cancel_active_turn(wait_backend=True)
             self._spawn_bg(self._wake_fn())
             try:
+                headset = await asyncio.to_thread(detect_output_is_headset)
+                self._duplex.policy = BargeInPolicy(headset=headset)
                 backend = self._ensure_backend()
                 self._spawn_bg(backend.start())
                 await self._ensure_mic_open()

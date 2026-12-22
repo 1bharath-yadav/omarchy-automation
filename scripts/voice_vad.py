@@ -180,6 +180,8 @@ async def run_persistent_mic_vad(
     on_rms: Callable[[float], None],
     on_utterance: Callable[[bytes], None],
     on_no_speech: Callable[[], None],
+    on_duplex_chunk: Callable[[bytes], bool] | None = None,
+    target_source: str | None = None,
     terminate_fn: Callable[..., object] | None = None,
     proc_holder: Callable[[asyncio.subprocess.Process | None], None] | None = None,
 ) -> None:
@@ -192,16 +194,20 @@ async def run_persistent_mic_vad(
     was_speaking = False
     was_capturing = False
     last_emit = 0.0
+    cmd = [
+        "pw-record",
+        "--raw",
+        "--rate", str(SAMPLE_RATE),
+        "--channels", "1",
+        "--format", "s16",
+        "--latency", "16ms",
+    ]
+    if target_source:
+        cmd.extend(["--target", target_source])
+    cmd.extend(["-P", '{ "node.name": "oa-voice-mic" }', "-"])
     try:
         proc = await asyncio.create_subprocess_exec(
-            "pw-record",
-            "--raw",
-            "--rate", str(SAMPLE_RATE),
-            "--channels", "1",
-            "--format", "s16",
-            "--latency", "16ms",
-            "-P", '{ "node.name": "oa-voice-mic" }',
-            "-",
+            *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
         )
@@ -211,6 +217,13 @@ async def run_persistent_mic_vad(
         loop = asyncio.get_running_loop()
         while is_open():
             chunk = await proc.stdout.readexactly(chunk_bytes)
+            if on_duplex_chunk is not None and on_duplex_chunk(chunk):
+                if was_capturing:
+                    preroll.clear()
+                    utterance_buf.clear()
+                    was_speaking = False
+                was_capturing = False
+                continue
             capturing = is_capturing()
             if not capturing:
                 if was_capturing:

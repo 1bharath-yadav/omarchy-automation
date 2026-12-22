@@ -83,8 +83,11 @@ Local-first Linux & Hyprland desktop control CLI (`oa` / `omarchy-automation`) f
 git clone https://github.com/1bharath-yadav/omarchy-automation.git
 cd omarchy-automation
 ./scripts/setup.sh
+./install.sh --restart-pipewire --sync-plugin
 omarchy-automation setup --check
 ```
+
+See [docs/INSTALL.md](docs/INSTALL.md) for the complete manifest of installed systemd units, PipeWire AEC3 echo-cancel config, plugin/skill symlinks, and full-duplex environment flags.
 
 ---
 
