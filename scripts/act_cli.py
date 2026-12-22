@@ -18,7 +18,9 @@ def register_act_parser(
     act = subparsers.add_parser("act", help="execute gated desktop input action", allow_abbrev=False)
     act_sub = act.add_subparsers(dest="act_action", parser_class=parser_cls)
     for name in ("click", "dblclick"):
-        add_target_flags(act_sub.add_parser(name, help=f"{name} on target", allow_abbrev=False), for_act=True)
+        cp = act_sub.add_parser(name, help=f"{name} on target", allow_abbrev=False)
+        cp.add_argument("target_id", nargs="?", type=int, metavar="TARGET", help="element ID from observe (same as --target)")
+        add_target_flags(cp, for_act=True)
     drag = act_sub.add_parser("drag", help="drag from source spec to dest spec", allow_abbrev=False)
     drag.add_argument("--from", dest="from_spec", required=True, help="source spec: id:<n>|cell:<A1>|xy:<x,y>")
     drag.add_argument("--to", dest="to_spec", required=True, help="dest spec: id:<n>|cell:<A1>|xy:<x,y>")
@@ -94,6 +96,13 @@ def handle_act(
             emit_error_fn(f"invalid act run payload: {exc}", as_json=args.json, code="usage_error")
             return 2
     if args.act_action in ("click", "dblclick", "scroll", "type", "paste", "press"):
+        pos_target = getattr(args, "target_id", None)
+        flag_target = getattr(args, "target", None)
+        if pos_target is not None and flag_target is not None:
+            emit_error_fn("pass either positional TARGET or --target, not both", as_json=args.json, code="usage_error")
+            return 2
+        if pos_target is not None:
+            params["target"] = pos_target
         for k in ("target", "cell"):
             if getattr(args, k, None) is not None:
                 params[k] = getattr(args, k)

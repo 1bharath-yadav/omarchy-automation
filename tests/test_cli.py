@@ -98,6 +98,23 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(cli.main(["act", "click", "--target", "1"]), 0)
             rpc.assert_called_once_with("act", {"action": "click", "window": None, "frame_id": None, "target": 1}, timeout=60.0)
 
+        with patch.object(cli, "rpc_call", return_value={"status": "ok", "window": "0x1"}) as rpc:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cli.main(["act", "click", "94"]), 0)
+            rpc.assert_called_once_with("act", {"action": "click", "window": None, "frame_id": None, "target": 94}, timeout=60.0)
+
+        with patch.object(cli, "rpc_call", return_value={"status": "ok", "window": "0x1"}) as rpc:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cli.main(["act", "dblclick", "94"]), 0)
+            rpc.assert_called_once_with("act", {"action": "dblclick", "window": None, "frame_id": None, "target": 94}, timeout=60.0)
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cli.main(["act", "click", "94", "--target", "95"]), 2)
+        self.assertIn("not both", out.getvalue())
+
         with patch.object(cli, "rpc_call", return_value={"status": "cancelled_by_user", "strict_exit": True}):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
