@@ -293,8 +293,12 @@ def _windows(args: argparse.Namespace) -> int:
         if args.no_daemon:
             from compositor import HyprlandCompositor
 
-            raw_wins = [w.to_dict() for w in HyprlandCompositor().list_windows()]
+            comp = HyprlandCompositor()
+            raw_wins = [w.to_dict() for w in comp.list_windows()]
             res = {"count": len(raw_wins), "total": len(raw_wins), "windows": raw_wins}
+            ws_name = comp.active_workspace_name()
+            if ws_name:
+                res["active_workspace"] = ws_name
         else:
             res = rpc_call("windows")
     except ValueError as exc:
@@ -308,7 +312,9 @@ def _windows(args: argparse.Namespace) -> int:
         return 1
 
     rows = res.get("windows", [])[: args.limit]
-    payload = {"count": len(rows), "total": res.get("total", len(rows)), "windows": [{f: w.get(f) for f in fields if f in w} for w in rows]}
+    payload: dict[str, Any] = {"count": len(rows), "total": res.get("total", len(rows)), "windows": [{f: w.get(f) for f in fields if f in w} for w in rows]}
+    if res.get("active_workspace"):
+        payload["active_workspace"] = res["active_workspace"]
     emit_result(payload, root_name="windows", as_json=args.json, helps=["Run `oa observe --window <address> --ascii` to inspect a window."])
     return 0
 
@@ -316,12 +322,17 @@ def _windows(args: argparse.Namespace) -> int:
 def _workspace(args: argparse.Namespace) -> int:
     from compositor import CompositorError, HyprlandCompositor
 
+    comp = HyprlandCompositor()
     try:
-        HyprlandCompositor().switch_workspace(args.target)
+        if str(args.target).strip().lower() in ("current", "active"):
+            target = comp.active_workspace_name() or str(args.target)
+        else:
+            comp.switch_workspace(args.target)
+            target = args.target
     except CompositorError as exc:
         emit_error(str(exc), as_json=args.json)
         return 1
-    emit_result({"workspace": args.target, "status": "ok"}, root_name="workspace", as_json=args.json)
+    emit_result({"workspace": target, "status": "ok"}, root_name="workspace", as_json=args.json)
     return 0
 
 

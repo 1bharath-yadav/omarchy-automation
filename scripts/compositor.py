@@ -233,6 +233,16 @@ class HyprlandCompositor:
         payload = query_hypr_json("j/activewindow", self.sock_path)
         return str(payload.get("address", "")) if isinstance(payload, dict) else ""
 
+    def active_workspace_name(self) -> str:
+        payload = query_hypr_json("j/activeworkspace", self.sock_path)
+        if not isinstance(payload, dict):
+            return ""
+        name = str(payload.get("name") or "").strip()
+        if name:
+            return name
+        wid = payload.get("id")
+        return str(wid) if wid is not None else ""
+
     def focus_window(self, address: str) -> bool:
         mons = query_hypr_json("j/monitors", self.sock_path)
         clients = query_hypr_json("j/clients", self.sock_path)
@@ -268,6 +278,8 @@ class HyprlandCompositor:
         return f"hl.get_workspace({json.dumps(raw if ':' in raw else f'name:{raw}')})"
 
     def switch_workspace(self, workspace: str | int) -> None:
+        if str(workspace).strip().lower() in ("current", "active"):
+            return
         expr = self._workspace_expr(workspace)
         reply = send_hypr_dispatch(f"hl.dsp.focus({{workspace={expr}}})", self.sock_path)
         if reply and reply != "ok":

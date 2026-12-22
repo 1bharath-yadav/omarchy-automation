@@ -1,5 +1,6 @@
 pragma Singleton
 import QtQuick
+import Quickshell.Io
 import qs.Commons
 import qs.Commons as Commons
 
@@ -15,8 +16,28 @@ QtObject {
   readonly property color muted: Commons.Color.muted
   readonly property color rim: Util.alpha(Commons.Color.popups.text, 0.11)
   readonly property color accent: Commons.Color.accent
+  property color _parsedAccentAlt: Commons.Color.warning
+  readonly property color accentAlt: _parsedAccentAlt
   readonly property color warning: Commons.Color.warning
   readonly property color urgent: Commons.Color.urgent
+
+  property FileView _themeColorsFile: FileView {
+    path: Commons.Color.currentThemePath + "/colors.toml"
+    watchChanges: true
+    onFileChanged: reload()
+    onLoaded: {
+      var raw = String(text() || "")
+      var lines = raw.split("\n")
+      var named = Object.create(null)
+      for (var i = 0; i < lines.length; i++) {
+        var m = lines[i].match(/^\s*([A-Za-z0-9_-]+)\s*=\s*(?:"(#[0-9A-Fa-f]{6})"|'(#[0-9A-Fa-f]{6})'|(#[0-9A-Fa-f]{6}))/)
+        if (m) named[m[1]] = m[2] || m[3] || m[4]
+      }
+      // Pick a distinct secondary theme accent (magenta -> bright_magenta -> green -> cyan -> warning).
+      var pick = named.magenta || named.color5 || named.bright_magenta || named.green || named.cyan || named.color6 || ""
+      _parsedAccentAlt = pick ? pick : Commons.Color.warning
+    }
+  }
 
   readonly property string fontUi: Commons.Style.font.menuFamily
   readonly property int pxSmall: Math.max(13, Commons.Style.font.bodySmall + 1)

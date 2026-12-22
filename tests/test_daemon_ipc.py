@@ -322,6 +322,12 @@ def test_cross_window_run_resets_frame_and_stateless_interrupt_returns_remaining
     assert press_res["status"] == "ok"
     assert press_res["window"] == "0x2"
 
+    # Empty workspace (no focused window): untargeted press must NOT hijack windows[0] (0x1).
+    svc.compositor.focused = ""
+    empty_res = svc.handle("act", {"action": "press", "key": "Return"})
+    assert empty_res["status"] == "ok"
+    assert empty_res["window"] == ""
+
     # Active observe blocks TTL unload
     svc._active_observes = 1
     svc._last_observe_ts = 1.0

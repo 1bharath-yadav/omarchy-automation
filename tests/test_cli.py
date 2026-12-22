@@ -223,6 +223,12 @@ class CliTests(unittest.TestCase):
             comp_inst.move_window_workspace.assert_called_once_with("9", address="0x2", follow=False)
             comp_inst.close_window.assert_called_once_with("0x2")
 
+            comp_inst.active_workspace_name.return_value = "3"
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cli.main(["workspace", "current", "--json"]), 0)
+            self.assertEqual(json.loads(out.getvalue()), {"workspace": "3", "status": "ok"})
+
         with patch.object(cli, "rpc_call", return_value={"interrupted": True, "had_active_run": True}) as rpc:
             out = io.StringIO()
             with contextlib.redirect_stdout(out):

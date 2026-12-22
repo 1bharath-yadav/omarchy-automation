@@ -27,7 +27,7 @@ Item {
     switch (visualState) {
       case "error": return OA.Style.urgent
       case "paused": return OA.Style.warning
-      case "listening": return root.micSpeaking ? OA.Style.text : OA.Style.accent
+      case "listening": return root.micSpeaking ? OA.Style.accentAlt : OA.Style.accent
       case "speaking":
       case "thinking":
       case "acting":

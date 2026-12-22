@@ -148,7 +148,13 @@ class AutomationService:
             touch_lease()
         if method == "windows":
             wins = [w.to_dict() for w in self.compositor.list_windows()]
-            return {"count": len(wins), "total": len(wins), "windows": wins}
+            out: dict[str, Any] = {"count": len(wins), "total": len(wins), "windows": wins}
+            ws_fn = getattr(self.compositor, "active_workspace_name", None)
+            if callable(ws_fn):
+                ws_name = str(ws_fn() or "")
+                if ws_name:
+                    out["active_workspace"] = ws_name
+            return out
         if method == "observe":
             return self.observe_snapshot(params)
         if method == "act":
@@ -366,8 +372,9 @@ class AutomationService:
             cur_win = verify_window_bounds(self.compositor.list_windows(), str(win_addr), expected_bounds)
         elif action not in ("wait",):
             try:
-                cur_win = self.compositor.resolve_window(None)
-                win_addr = cur_win.address
+                # Never fall back to windows[0] on an empty workspace; stay on the active workspace.
+                cur_win = next((w for w in self.compositor.list_windows() if w.focused), None)
+                win_addr = cur_win.address if cur_win is not None else None
             except CompositorError:
                 cur_win = None
 
