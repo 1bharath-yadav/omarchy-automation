@@ -11,6 +11,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
+from hud_hub import HudHub, hud_socket_path
 from lease_client import lease_socket_path
 
 TARGET_UNIT = "oa-session.target"
@@ -132,6 +133,14 @@ class LeaseManager:
         self.last_error = ""
         self._transition_event: asyncio.Event | None = None
         self._bg_task: asyncio.Task[None] | None = None
+        self.on_state_change: Callable[[str, int, str], None] | None = None
+
+    def _emit_state(self) -> None:
+        if self.on_state_change is None:
+            return
+        ttl_rem = max(0, int(self.ttl_sec - (self._clock() - self.last_activity))) if self.state == WARM else 0
+        mapped = {COLD: "OFF", STARTING: "WAKING", WARM: "STANDBY", STOPPING: "OFF"}.get(self.state, "OFF")
+        self.on_state_change(mapped, ttl_rem, self.last_error)
 
     @staticmethod
     async def _default_is_active() -> bool:
@@ -145,12 +154,14 @@ class LeaseManager:
             self.last_activity = self._clock()
         else:
             self.state = COLD
+        self._emit_state()
 
     def touch(self) -> str:
         """Record activity; set pending_rewake if a stop transition is in flight."""
         self.last_activity = self._clock()
         if self.state == STOPPING:
             self.pending_rewake = True
+        self._emit_state()
         return "OK"
 
     async def wake(self) -> tuple[bool, str]:
@@ -174,6 +185,7 @@ class LeaseManager:
             self.state = STARTING
             self.pending_rewake = False
             self.last_error = ""
+            self._emit_state()
             ev = asyncio.Event()
             self._transition_event = ev
             try:
@@ -181,9 +193,11 @@ class LeaseManager:
                 if code == 0:
                     self.state = WARM
                     self.last_activity = self._clock()
+                    self._emit_state()
                     return True, "OK"
                 self.last_error = msg or f"exit {code}"
                 self.state = COLD
+                self._emit_state()
                 return False, f"ERR {self.last_error}"
             finally:
                 self._transition_event = None
@@ -202,6 +216,7 @@ class LeaseManager:
             if code != 0:
                 self.last_error = f"{reason}: {msg or code}"
             self.state = COLD
+            self._emit_state()
         finally:
             self._transition_event = None
             ev.set()
@@ -223,6 +238,7 @@ class LeaseManager:
         if (self._clock() - self.last_activity) >= self.ttl_sec:
             await self.stop(reason="idle")
             return "idle"
+        self._emit_state()
         return None
 
     def status(self) -> dict[str, Any]:
@@ -247,7 +263,56 @@ async def serve_forever(sock_path: Path | None = None) -> None:
     ttl_sec = float(os.environ.get("OA_LEASE_TTL_SEC", "900"))
     min_mem_mb = float(os.environ.get("OA_LEASE_MIN_MEM_MB", "2048"))
     manager = LeaseManager(ttl_sec=ttl_sec, min_mem_available_mb=min_mem_mb)
+
+    async def _forward_unix(sock_file: Path, payload: dict[str, Any]) -> None:
+        if not sock_file.exists():
+            return
+        try:
+            _r, w = await asyncio.wait_for(asyncio.open_unix_connection(str(sock_file)), timeout=0.5)
+            w.write((json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8"))
+            await w.drain()
+            w.close()
+            await w.wait_closed()
+        except (OSError, TimeoutError):
+            pass
+
+    async def _handle_hud_cmd(msg: dict[str, Any]) -> None:
+        cmd = str(msg.get("cmd") or "").lower()
+        runtime = target.parent
+        if cmd == "stop_session":
+            await manager.stop(reason="hud")
+        elif cmd == "extend_lease":
+            manager.touch()
+        elif cmd == "barge_in":
+            await _forward_unix(runtime / "voice.sock", {"cmd": "interrupt"})
+        elif cmd == "yield":
+            await _forward_unix(Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "omarchy-automation.sock", {"id": "hud", "method": "interrupt", "params": {}})
+            hub.update_state(session="YIELDED")
+        elif cmd == "resume":
+            hub.update_state(session="STANDBY")
+        elif cmd == "gate_reply":
+            hub.ingest_event({"t": "gate", "kind": "clear"})
+            hub.broadcast({"t": "gate_reply", "id": msg.get("id", ""), "value": msg.get("value", "deny")})
+        elif cmd == "set_config":
+            hub.ingest_event({"t": "config", **{k: msg[k] for k in ("backend", "model", "tools", "auto_approve") if k in msg}})
+
+    hub = HudHub(on_command=_handle_hud_cmd)
+
+    def _on_lease_state(session: str, ttl_rem: int, err: str) -> None:
+        # Preserve ACTING/YIELDED/GUARDRAIL while lease remains WARM.
+        if session == "STANDBY" and hub.state["session"] in ("ACTING", "YIELDED", "GUARDRAIL", "P1"):
+            hub.update_state(ttl_sec=ttl_rem, error=err, heartbeat=False)
+        else:
+            hub.update_state(session=session, ttl_sec=ttl_rem, error=err, heartbeat=(session != "OFF"))
+
+    manager.on_state_change = _on_lease_state
     await manager.recover_state()
+
+    hud_target = hud_socket_path()
+    hud_target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    hud_target.unlink(missing_ok=True)
+    hud_server = await asyncio.start_unix_server(hub.handle_client, path=str(hud_target))
+    os.chmod(hud_target, 0o600)
 
     async def _handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -294,6 +359,10 @@ async def serve_forever(sock_path: Path | None = None) -> None:
         await stop_event.wait()
     finally:
         wd_task.cancel()
+        await hub.close_all()
+        hud_server.close()
+        await hud_server.wait_closed()
+        hud_target.unlink(missing_ok=True)
         server.close()
         await server.wait_closed()
         if target.exists():

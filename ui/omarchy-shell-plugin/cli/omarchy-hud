@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""AXI CLI (`omarchy-hud`) for the multipurpose Omarchy top-notch HUD."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if len(sys.argv) == 2 and sys.argv[1] in ("-v", "-V", "--version"):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from cli.version import VERSION
+
+    print(VERSION)
+    raise SystemExit(0)
+
+ROOT_DIR = Path(__file__).resolve().parents[1]
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+if TYPE_CHECKING:
+    from cli.hud_ipc import RunnerFn
+
+DESCRIPTION = (
+    "Drive the Omarchy top-notch HUD "
+    "(status, checklists, confirm gates, 1-4 option selectors, and task hub)."
+)
+
+
+def _add_json(parser: Any) -> None:
+    import argparse
+
+    parser.add_argument(
+        "--json", action="store_true", default=argparse.SUPPRESS, help="emit JSON instead of TOON"
+    )
+
+
+def _build_parser() -> Any:
+    import argparse
+
+    from cli.axi_out import emit_error
+
+    class AxiHelpFormatter(argparse.ArgumentDefaultsHelpFormatter, argparse.RawDescriptionHelpFormatter):
+        pass
+
+    class AxiParser(argparse.ArgumentParser):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            kwargs.setdefault("formatter_class", AxiHelpFormatter)
+            super().__init__(*args, **kwargs)
+
+        def error(self, message: str) -> None:
+            emit_error(
+                message,
+                as_json=("--json" in sys.argv),
+                help_cmd=f"{self.prog} --help",
+                code="usage_error",
+            )
+            raise SystemExit(2)
+
+    p = AxiParser(prog="omarchy-hud", description=DESCRIPTION, allow_abbrev=False)
+    _add_json(p)
+    sub = p.add_subparsers(dest="cmd", parser_class=AxiParser)
+
+    st = sub.add_parser("status", help="show P3 status or loading pill", allow_abbrev=False)
+    st.add_argument("--title", required=True, help="headline text")
+    st.add_argument("--subtitle", default="", help="secondary context line")
+    st.add_argument("--kicker", default="", help="small eyebrow label")
+    st.add_argument(
+        "--state",
+        default="acting",
+        choices=["idle", "acting", "observing", "waiting", "paused", "done", "error", "steered"],
+    )
+    st.add_argument("--step", type=int, default=0, help="current step index")
+    st.add_argument("--total", type=int, default=0, help="total steps")
+    st.add_argument("--progress", type=float, default=None, help="0..1 progress (-1 indeterminate)")
+    st.add_argument("--source", default="cli", help="source key for sequencing/clearing")
+    st.add_argument("--seq", type=int, default=None, help="monotonic sequence number")
+    st.add_argument("--ttl-ms", type=int, default=6000, help="auto-clear lifetime in ms")
+    _add_json(st)
+
+    ck = sub.add_parser("checklist", help="show P3 checklist card with status rings", allow_abbrev=False)
+    ck.add_argument("--title", required=True, help="checklist headline")
+    ck.add_argument("--subtitle", default="", help="optional context line")
+    ck.add_argument(
+        "--step-item",
+        action="append",
+        default=[],
+        help="repeatable status:Label item (done|active|pending|error)",
+    )
+    ck.add_argument("--steps-json", default=None, help="JSON array of {status,label} objects")
+    ck.add_argument("--source", default="cli", help="source key for sequencing/clearing")
+    ck.add_argument("--cta-label", default="", help="optional action button label")
+    ck.add_argument("--cta-id", default="cta", help="optional CTA identifier")
+    ck.add_argument("--wait-cta", action="store_true", help="wait for CTA click before exiting")
+    ck.add_argument("--ttl-ms", type=int, default=15000, help="card lifetime in ms")
+    _add_json(ck)
+
+    cf = sub.add_parser("confirm", help="show blocking P0 confirm gate", allow_abbrev=False)
+    cf.add_argument("--title", required=True, help="confirmation question")
+    cf.add_argument("--subtitle", default="On your laptop", help="app/source context")
+    cf.add_argument("--detail", action="append", default=[], help="detail line (max 4)")
+    cf.add_argument("--allow", default="Allow", help="allow button text")
+    cf.add_argument("--cancel", default="Cancel", help="cancel button text")
+    cf.add_argument("--timeout-sec", type=int, default=30, help="fail-closed countdown seconds")
+    _add_json(cf)
+
+    sl = sub.add_parser("select", help="show blocking P1 1-4 option selector", allow_abbrev=False)
+    sl.add_argument("--title", required=True, help="selection prompt")
+    sl.add_argument("--subtitle", default="", help="app/source context")
+    sl.add_argument("--option", action="append", required=True, help="id:Label[:hint] choice (1..4)")
+    sl.add_argument("--timeout-sec", type=int, default=30, help="timeout seconds")
+    _add_json(sl)
+
+    tk = sub.add_parser("task", help="manage Multi-Task Hub tiles", allow_abbrev=False)
+    tk_sub = tk.add_subparsers(dest="task_cmd", parser_class=AxiParser)
+    ts = tk_sub.add_parser("set", help="upsert a task tile", allow_abbrev=False)
+    ts.add_argument("--id", required=True)
+    ts.add_argument("--title", required=True)
+    ts.add_argument("--source", default="task")
+    ts.add_argument(
+        "--state", default="working", choices=["working", "ready", "done", "warn", "paused", "error"]
+    )
+    ts.add_argument("--status-text", default="")
+    ts.add_argument("--waiting-prompt", action="store_true")
+    ts.add_argument("--ttl-ms", type=int, default=600000)
+    _add_json(ts)
+    tp_done = tk_sub.add_parser("done", help="remove a completed task tile by --id", allow_abbrev=False)
+    tp_done.add_argument("--id", required=True, help="task id")
+    _add_json(tp_done)
+    tp_clear = tk_sub.add_parser(
+        "clear", help="remove one task tile (--id) or wipe all tiles", allow_abbrev=False
+    )
+    tp_clear.add_argument("--id", default=None, help="task id (omit to wipe all tiles)")
+    _add_json(tp_clear)
+
+    hb = sub.add_parser("hub", help="control Hub Drawer visibility", allow_abbrev=False)
+    hb.add_argument("hub_action", choices=["open", "close", "toggle"])
+    _add_json(hb)
+
+    cl = sub.add_parser("clear", help="clear P3 status/checklist overlay", allow_abbrev=False)
+    cl.add_argument("--source", default="", help="restrict clear to matching source")
+    _add_json(cl)
+    return p
+
+
+def _handle_home(as_json: bool, runner: RunnerFn) -> int:
+    from cli.axi_out import emit_home
+    from cli.hud_ipc import call_hud_json
+
+    st = call_hud_json("status", runner=runner)
+    tasks = [
+        {"id": t.get("id"), "source": t.get("source"), "title": t.get("title"), "state": t.get("state")}
+        for t in (st.get("tasks") or [])
+    ]
+    data = {
+        "active_mode": st.get("activeMode", "hidden"),
+        "banner_state": st.get("bannerState", "idle"),
+        "banner_text": st.get("bannerText", ""),
+        "banner_source": st.get("bannerSource", ""),
+        "steps": st.get("bannerSteps") or [],
+        "tasks_count": len(tasks),
+        "tasks": tasks,
+    }
+    helps = ['Run `omarchy-hud status --title "Working"` or `omarchy-hud confirm --title "Proceed?"`.']
+    emit_home(bin_path=Path(__file__), description=DESCRIPTION, data=data, as_json=as_json, helps=helps)
+    return 0
+
+
+def _handle_checklist(args: Any, runner: RunnerFn) -> int:
+    import json
+
+    from cli.axi_out import emit_result
+    from cli.hud_ipc import call_hud, parse_step_spec, wait_result_file
+
+    steps = json.loads(args.steps_json) if args.steps_json else [parse_step_spec(s) for s in args.step_item]
+    if not isinstance(steps, list) or not steps:
+        raise ValueError("checklist requires at least one --step-item or non-empty --steps-json")
+    payload: dict[str, Any] = {
+        "title": args.title,
+        "subtitle": args.subtitle,
+        "steps": steps,
+        "source": args.source,
+        "ttlMs": args.ttl_ms,
+    }
+    if args.cta_label:
+        payload["ctaLabel"] = args.cta_label
+        payload["ctaId"] = args.cta_id
+    raw = call_hud("checklist", payload, runner=runner)
+    out: dict[str, Any] = {"status": "ok", "steps": len(steps)}
+    if args.wait_cta and raw.startswith("{"):
+        info = json.loads(raw)
+        res = wait_result_file(
+            Path(info["resultFile"]),
+            request_id=str(info["id"]),
+            timeout_sec=max(1.0, args.ttl_ms / 1000.0),
+            runner=runner,
+        )
+        out.update({"decision": res.get("decision"), "cta_id": res.get("ctaId")})
+    emit_result(out, as_json=bool(getattr(args, "json", False)))
+    return 0
+
+
+def _handle_task(args: Any, runner: RunnerFn) -> int:
+    from cli.axi_out import emit_error, emit_result
+    from cli.hud_ipc import call_hud
+
+    as_json = bool(getattr(args, "json", False))
+    if args.task_cmd == "set":
+        call_hud(
+            "taskUpsert",
+            {
+                "id": args.id,
+                "title": args.title,
+                "source": args.source,
+                "state": args.state,
+                "statusText": args.status_text or args.state,
+                "waitingPrompt": bool(args.waiting_prompt),
+                "ttlMs": args.ttl_ms,
+            },
+            runner=runner,
+        )
+        emit_result({"task": args.id, "state": args.state, "status": "ok"}, as_json=as_json)
+        return 0
+    if args.task_cmd in ("done", "clear"):
+        if args.id:
+            call_hud("taskRemove", args.id, runner=runner)
+            emit_result({"task": args.id, "status": f"{args.task_cmd} (ok)"}, as_json=as_json)
+        elif args.task_cmd == "clear":
+            call_hud("taskClear", runner=runner)
+            emit_result({"tasks": 0, "status": "cleared"}, as_json=as_json)
+        else:
+            emit_error(
+                "--id is required for `task done`",
+                as_json=as_json,
+                code="usage_error",
+                help_cmd="omarchy-hud task done --id <id>",
+            )
+            return 2
+        return 0
+    emit_error(
+        "task subcommand required (set|done|clear)",
+        as_json=as_json,
+        code="usage_error",
+        help_cmd="omarchy-hud task --help",
+    )
+    return 2
+
+
+def main(argv: list[str] | None = None, *, runner: RunnerFn | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    from cli.version import VERSION
+
+    if len(argv) == 1 and argv[0] in ("-v", "-V", "--version"):
+        print(VERSION)
+        return 0
+    import json
+
+    from cli.axi_out import emit_error, emit_result
+    from cli.hud_ipc import (
+        HudIpcError,
+        call_hud,
+        call_hud_json,
+        default_runner,
+        parse_option_spec,
+        wait_result_file,
+    )
+
+    run_fn = runner or default_runner
+    args = _build_parser().parse_args(argv)
+    as_json = bool(getattr(args, "json", False))
+    try:
+        if not args.cmd:
+            return _handle_home(as_json, run_fn)
+        if args.cmd == "status":
+            raw_p = {
+                "title": args.title, "subtitle": args.subtitle, "kicker": args.kicker,
+                "state": args.state, "step": args.step, "total": args.total,
+                "progress": args.progress, "source": args.source, "seq": args.seq, "ttlMs": args.ttl_ms,
+            }
+            payload = {k: v for k, v in raw_p.items() if v is not None}
+            emit_result({"status": call_hud("banner", payload, runner=run_fn)}, as_json=as_json)
+            return 0
+        if args.cmd == "checklist":
+            return _handle_checklist(args, run_fn)
+        if args.cmd == "confirm":
+            req = {
+                "subtitle": args.subtitle, "title": args.title, "details": args.detail[:4],
+                "allowLabel": args.allow, "cancelLabel": args.cancel, "timeoutSec": args.timeout_sec,
+            }
+            info = call_hud_json("prompt", req, runner=run_fn)
+            res = wait_result_file(
+                Path(info["resultFile"]),
+                request_id=str(info["id"]),
+                timeout_sec=args.timeout_sec,
+                runner=run_fn,
+            )
+            dec = str(res.get("decision") or "timeout")
+            emit_result({"id": info["id"], "decision": dec}, as_json=as_json)
+            return 0 if dec == "allow" else 1
+        if args.cmd == "select":
+            opts = [parse_option_spec(o) for o in args.option[:4]]
+            req = {
+                "subtitle": args.subtitle,
+                "title": args.title,
+                "options": opts,
+                "timeoutMs": args.timeout_sec * 1000,
+            }
+            info = call_hud_json("select", req, runner=run_fn)
+            res = wait_result_file(
+                Path(info["resultFile"]),
+                request_id=str(info["id"]),
+                timeout_sec=args.timeout_sec,
+                runner=run_fn,
+            )
+            dec = str(res.get("decision") or "timeout")
+            emit_result(
+                {
+                    "id": info["id"], "decision": dec, "index": res.get("index"),
+                    "option_id": res.get("optionId"), "label": res.get("label"),
+                },
+                as_json=as_json,
+            )
+            return 0 if dec == "select" else 1
+        if args.cmd == "task":
+            return _handle_task(args, run_fn)
+        if args.cmd == "hub":
+            fn = {"open": "openHub", "close": "closeHub", "toggle": "toggleHub"}[args.hub_action]
+            emit_result({"hub": call_hud(fn, runner=run_fn)}, as_json=as_json)
+            return 0
+        if args.cmd == "clear":
+            emit_result({"status": call_hud("clearBanner", args.source, runner=run_fn)}, as_json=as_json)
+            return 0
+    except (ValueError, json.JSONDecodeError) as exc:
+        emit_error(str(exc), as_json=as_json, code="usage_error", help_cmd=f"omarchy-hud {args.cmd} --help")
+        return 2
+    except HudIpcError as exc:
+        emit_error(str(exc), as_json=as_json, code=exc.code, help_cmd=exc.help_cmd)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

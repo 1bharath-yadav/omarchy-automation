@@ -1,0 +1,138 @@
+"""Unit tests for hud.sock HudHub, HudClient narration suppression, and PCM RMS."""
+
+from __future__ import annotations
+
+import array
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+
+from hud_client import HudClient
+from hud_hub import HudHub, publish_hud_event
+from voice_tts import pcm_rms_level
+
+
+def test_hud_hub_fanout_and_commands(tmp_path: Path) -> None:
+    async def _run() -> None:
+        cmds: list[dict[str, Any]] = []
+
+        async def _on_cmd(msg: dict[str, Any]) -> None:
+            cmds.append(msg)
+
+        hub = HudHub(on_command=_on_cmd)
+        sock = tmp_path / "hud.sock"
+        srv = await asyncio.start_unix_server(hub.handle_client, path=str(sock))
+        try:
+            r, w = await asyncio.open_unix_connection(str(sock))
+            w.write(b'{"cmd":"subscribe"}\n')
+            await w.drain()
+            # Initial snapshot: state, health, config, audit
+            init = [json.loads((await r.readline()).decode()) for _ in range(4)]
+            assert init[0]["t"] == "state" and init[0]["session"] == "OFF"
+
+            # Publisher pushes state, gate, capture_mask, audit
+            hub.ingest_event({"t": "state", "session": "ACTING", "voice": "SPEAKING", "text": "Hi"})
+            hub.ingest_event({"t": "gate", "kind": "p0_confirm", "id": "g1", "body": "rm -rf /tmp/x"})
+            hub.ingest_event({"t": "capture_mask", "hide": True})
+            hub.ingest_event({"t": "audit", "op": "click(10,20)", "ctx": "foot"})
+
+            ev_state = json.loads((await r.readline()).decode())
+            ev_gate = json.loads((await r.readline()).decode())
+            ev_mask = json.loads((await r.readline()).decode())
+            ev_audit = json.loads((await r.readline()).decode())
+            assert ev_state["session"] == "ACTING" and ev_state["voice"] == "SPEAKING"
+            assert ev_gate["id"] == "g1"
+            assert ev_mask["hide"] is True
+            assert ev_audit["items"][-1]["op"] == "click(10,20)"
+
+            # Subscriber sends UI commands
+            w.write(b'{"cmd":"gate_reply","id":"g1","value":"deny"}\n')
+            w.write(b'{"cmd":"stop_session"}\n')
+            await w.drain()
+            await asyncio.sleep(0.05)
+            assert any(c["cmd"] == "gate_reply" and c["value"] == "deny" for c in cmds)
+            assert any(c["cmd"] == "stop_session" for c in cmds)
+
+            w.close()
+            await w.wait_closed()
+        finally:
+            await hub.close_all()
+            srv.close()
+            await srv.wait_closed()
+
+    asyncio.run(_run())
+
+
+def test_hud_hub_drops_slow_subscriber() -> None:
+    hub = HudHub()
+
+    class _SlowTransport:
+        def get_write_buffer_size(self) -> int:
+            return 1024 * 1024  # exceeds 128 KiB limit
+
+    class _SlowWriter:
+        transport = _SlowTransport()
+        closed = False
+
+        def is_closing(self) -> bool:
+            return self.closed
+
+        def write(self, _data: bytes) -> None:
+            raise AssertionError("should not write to overloaded subscriber")
+
+        def close(self) -> None:
+            self.closed = True
+
+    sw = _SlowWriter()
+    hub._subscribers.add(sw)  # type: ignore[arg-type]
+    sent = hub.broadcast({"t": "rms", "level": 0.5})
+    assert sent == 0
+    assert sw.closed is True
+    assert not hub._subscribers
+
+
+def test_hud_client_suppresses_observing_narration() -> None:
+    sent: list[dict[str, Any]] = []
+    client = HudClient(runner=sent.append)
+    client.banner(state="observing", text="Observing window")
+    client.banner(state="acting", text="click", step=2, total=5)
+    client.audit("click(10,20)", ctx="foot")
+    client.capture_mask(True)
+    client.capture_mask(False)
+    client.close()
+    assert all(p.get("text") != "Observing window" for p in sent)
+    assert any(p.get("t") == "state" and p.get("session") == "ACTING" and p.get("text") == "2/5" for p in sent)
+    assert any(p.get("t") == "audit" and p.get("op") == "click(10,20)" for p in sent)
+    assert [p["hide"] for p in sent if p.get("t") == "capture_mask"] == [True, False]
+
+
+def test_publish_hud_event_missing_sock_returns_false(tmp_path: Path) -> None:
+    assert publish_hud_event({"t": "rms", "level": 0.1}, sock_path=tmp_path / "nope.sock") is False
+
+
+def test_pcm_rms_level_silence_and_tone() -> None:
+    assert pcm_rms_level(b"") == 0.0
+    assert pcm_rms_level(b"\x00\x00" * 100) == 0.0
+    tone = array.array("h", [8000, -8000] * 100).tobytes()
+    lvl = pcm_rms_level(tone)
+    assert 0.5 < lvl <= 1.0
+
+
+def test_toggle_session_wakes_and_listens_then_interrupts_and_stops(monkeypatch: Any) -> None:
+    import lease_client
+
+    calls: list[str] = []
+    state = {"lease": "COLD"}
+
+    monkeypatch.setattr(lease_client, "lease_status", lambda **_kw: {"state": state["lease"]})
+    monkeypatch.setattr(lease_client, "wake_lease", lambda **_kw: (calls.append("wake"), state.__setitem__("lease", "WARM"))[0] or "OK")
+    monkeypatch.setattr(lease_client, "stop_lease", lambda **_kw: (calls.append("stop"), state.__setitem__("lease", "COLD"))[0] or True)
+    monkeypatch.setattr(lease_client, "_send_voice_cmd", lambda cmd, **_kw: calls.append(f"voice:{cmd}") or "ok")
+    monkeypatch.setattr(lease_client, "_cancel_hex_capture", lambda **_kw: calls.append("hex:cancel"))
+
+    assert lease_client.toggle_session() == "listening"
+    assert calls == ["wake", "voice:start"]
+    calls.clear()
+    assert lease_client.toggle_session() == "stopped"
+    assert calls == ["voice:interrupt", "stop"]

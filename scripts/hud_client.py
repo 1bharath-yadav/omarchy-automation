@@ -1,24 +1,33 @@
-"""Non-blocking single-slot coalescing client for the omarchy-hud Quickshell plugin."""
+"""Non-blocking single-slot coalescing client publishing compact events to hud.sock."""
 
 from __future__ import annotations
 
-import json
-import subprocess
 import threading
+import time
+from pathlib import Path
 from typing import Any
+
+from hud_hub import publish_hud_event
 
 
 class HudClient:
-    """Coalesces banner updates on a single worker thread so hot paths never block."""
+    """Coalesces HUD events on one worker thread so hot automation paths never block."""
 
-    def __init__(self, runner: Any = None, *, enabled: bool = True, source: str = "automation") -> None:
-        self._runner = runner or subprocess.run
+    def __init__(
+        self,
+        runner: Any = None,
+        *,
+        enabled: bool = True,
+        source: str = "automation",
+        sock_path: Path | None = None,
+    ) -> None:
+        self._runner = runner
         self._enabled = enabled
         self._source = source
+        self._sock_path = sock_path
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
-        self._pending: tuple[str, dict[str, Any] | None] | None = None
-        self._task_queue: list[tuple[str, Any]] = []
+        self._queue: list[dict[str, Any]] = []
         self._stopped = False
         self._thread: threading.Thread | None = None
 
@@ -28,24 +37,49 @@ class HudClient:
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
 
-    def banner(self, *, state: str, text: str, step: int = 0, total: int = 0, ttl_ms: int = 4500) -> None:
+    def _enqueue(self, payload: dict[str, Any]) -> None:
         if not self._enabled:
             return
-        payload: dict[str, Any] = {
-            "source": self._source,
-            "state": state,
-            "text": text,
-            "step": step,
-            "total": total,
-            "ttlMs": ttl_ms,
-        }
-        if total > 0:
-            payload["progress"] = round(min(1.0, max(0.0, step / total)), 3)
         with self._cond:
-            if not self._stopped:
-                self._ensure_worker()
-                self._pending = ("banner", payload)
-                self._cond.notify()
+            if self._stopped:
+                return
+            self._ensure_worker()
+            self._queue.append(payload)
+            if len(self._queue) > 32:
+                self._queue = self._queue[-16:]
+            self._cond.notify()
+
+    def publish(self, payload: dict[str, Any]) -> None:
+        self._enqueue(payload)
+
+    def banner(self, *, state: str, text: str, step: int = 0, total: int = 0, ttl_ms: int = 4500) -> None:
+        del ttl_ms
+        # Map verbose automation states into compact handover pill state without narration spam.
+        low = state.lower()
+        if low in ("observing",):
+            return
+        if low in ("interrupted", "paused"):
+            session = "YIELDED"
+            label = ""
+        elif low in ("error", "aborted"):
+            session = "ERROR"
+            label = text[:80]
+        elif low in ("acting", "running"):
+            session = "ACTING"
+            label = f"{step}/{total}" if total > 0 else ""
+        else:
+            session = "STANDBY"
+            label = ""
+        self._enqueue({"t": "state", "session": session, "text": label})
+
+    def audit(self, op: str, *, ctx: str = "") -> None:
+        self._enqueue({"t": "audit", "ts": time.strftime("%H:%M:%S"), "op": op[:80], "ctx": ctx[:40]})
+
+    def capture_mask(self, hidden: bool) -> None:
+        # Send synchronously on hot capture path (<=50 ms timeout) so grim sees hidden pill.
+        if not self._enabled:
+            return
+        self._emit({"t": "capture_mask", "hide": bool(hidden)})
 
     def task_set(
         self,
@@ -56,39 +90,16 @@ class HudClient:
         status_text: str = "",
         ttl_ms: int = 120000,
     ) -> None:
-        if not self._enabled:
-            return
-        payload = {
-            "id": task_id,
-            "source": self._source,
-            "title": title,
-            "state": state,
-            "statusText": status_text or state,
-            "ttlMs": ttl_ms,
-        }
-        with self._cond:
-            if not self._stopped:
-                self._ensure_worker()
-                self._task_queue.append(("taskUpsert", payload))
-                self._cond.notify()
+        del task_id, status_text, ttl_ms
+        if state == "working":
+            self._enqueue({"t": "state", "session": "ACTING", "text": title[:60]})
 
     def task_done(self, task_id: str) -> None:
-        if not self._enabled:
-            return
-        with self._cond:
-            if not self._stopped:
-                self._ensure_worker()
-                self._task_queue.append(("taskRemove", task_id))
-                self._cond.notify()
+        del task_id
+        self._enqueue({"t": "state", "session": "STANDBY", "text": ""})
 
     def clear(self) -> None:
-        if not self._enabled:
-            return
-        with self._cond:
-            if not self._stopped:
-                self._ensure_worker()
-                self._pending = ("clear", None)
-                self._cond.notify()
+        self._enqueue({"t": "state", "session": "STANDBY", "text": ""})
 
     def close(self) -> None:
         with self._cond:
@@ -97,32 +108,23 @@ class HudClient:
         if self._thread is not None:
             self._thread.join(timeout=0.5)
 
-    def _send(self, kind: str, payload: Any) -> None:
-        if kind == "clear":
-            argv = ["omarchy", "shell", "hud", "clearBanner", self._source]
-        elif kind == "taskRemove":
-            argv = ["omarchy", "shell", "hud", "taskRemove", str(payload)]
-        elif kind == "taskUpsert":
-            argv = ["omarchy", "shell", "hud", "taskUpsert", json.dumps(payload or {}, separators=(",", ":"))]
-        else:
-            argv = ["omarchy", "shell", "hud", "banner", json.dumps(payload or {}, separators=(",", ":"))]
-        try:
-            self._runner(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=0.6)
-        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+    def _emit(self, payload: dict[str, Any]) -> None:
+        if self._runner is not None:
+            try:
+                self._runner(payload)
+            except Exception:  # noqa: BLE001
+                return
             return
+        publish_hud_event(payload, sock_path=self._sock_path, timeout=0.05)
 
     def _loop(self) -> None:
         while True:
             with self._cond:
-                while self._pending is None and not self._task_queue and not self._stopped:
+                while not self._queue and not self._stopped:
                     self._cond.wait(timeout=0.5)
-                if self._stopped and self._pending is None and not self._task_queue:
+                if self._stopped and not self._queue:
                     return
-                tasks = list(self._task_queue)
-                self._task_queue.clear()
-                item = self._pending
-                self._pending = None
-            for kind, payload in tasks:
-                self._send(kind, payload)
-            if item is not None:
-                self._send(item[0], item[1])
+                batch = list(self._queue)
+                self._queue.clear()
+            for item in batch:
+                self._emit(item)

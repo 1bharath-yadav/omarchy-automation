@@ -239,7 +239,14 @@ class AutomationService:
                     raise InputExecutionError("invalid_args", "--crop-only requires --crop <id|cell>")
                 from PIL import Image
 
-                img = _grab_fast(self.compositor, win)
+                mask_fn = getattr(self.hud, "capture_mask", None)
+                if callable(mask_fn):
+                    mask_fn(True)
+                try:
+                    img = _grab_fast(self.compositor, win)
+                finally:
+                    if callable(mask_fn):
+                        mask_fn(False)
                 pil_img = img if isinstance(img, Image.Image) else Image.fromarray(img, mode="RGB")
                 cached = next((f for f in reversed(list(self._frames.values())) if f.window.address == win.address), None)
                 center = PerceptionEngine._resolve_crop_center(crop_spec, cached.elements if cached else [], *pil_img.size)
@@ -494,7 +501,11 @@ class AutomationService:
                 out = execute_run(self, params)
                 return out
             pre_note = self.steering.consume()
-            self.hud.banner(state="acting", text=str(params.get("action") or "act"), ttl_ms=2500)
+            action_name = str(params.get("action") or "act")
+            self.hud.banner(state="acting", text=action_name, ttl_ms=2500)
+            audit_fn = getattr(self.hud, "audit", None)
+            if callable(audit_fn):
+                audit_fn(action_name, ctx=str(params.get("target") or ""))
             res = self.execute_step(params, clear_hud=True, manage_watcher=True)
             out = self.attach_post_observe(res, params, consume_steering=False)
             note = self.steering.consume() or pre_note

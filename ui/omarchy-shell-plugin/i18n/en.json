@@ -1,0 +1,14 @@
+{
+  "defaultSubtitle": "On your laptop",
+  "defaultTitle": "Allow this action?",
+  "action.cancel": "Cancel",
+  "action.allow": "Allow",
+  "keycap.esc": "esc",
+  "keycap.enter": "↵",
+  "selectHint": "1–4 select · ↵ confirm · esc cancel",
+  "pausedLabel": "Paused",
+  "resumeLabel": "Resume",
+  "stopLabel": "Stop",
+  "hubPlaceholder": "Type steer or command · Super+H to close…",
+  "emptyTasks": "No active background tasks"
+}

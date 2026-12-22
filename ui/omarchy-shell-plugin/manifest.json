@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "archer.oa-hud",
+  "name": "Omarchy Handover Pill",
+  "version": "1.0.0",
+  "author": "archer",
+  "description": "Single auto-sizing top-center handover pill for omarchy-automation and oa-voice.",
+  "kinds": [
+    "panel"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "panel": "Main.qml"
+  }
+}

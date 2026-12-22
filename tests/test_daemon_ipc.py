@@ -551,15 +551,17 @@ def test_privacy_block_secret_scrub_toctou_reticle_breaker_and_hud_tasks(tmp_pat
     raw_log = audit_path.read_text(encoding="utf-8")
     assert "sk-abcdefghijklmnop" not in raw_log and "tok_123456789" not in raw_log
 
-    # HudClient queues taskUpsert / taskRemove & banner progress
-    hud_cmds: list[list[str]] = []
-    client = HudClient(runner=lambda argv, **kw: hud_cmds.append(list(argv)))
+    # HudClient pushes compact hud.sock state events (ACTING, step ratio, STANDBY)
+    hud_events: list[dict] = []
+    client = HudClient(runner=hud_events.append)
     client.task_set("t1", title="Sync", state="working")
     client.banner(state="acting", text="Step 1", step=1, total=4)
     client.task_done("t1")
     time.sleep(0.08)
     client.close()
-    assert any("taskUpsert" in c for c in hud_cmds) and any("taskRemove" in c for c in hud_cmds)
+    assert any(ev.get("t") == "state" and ev.get("session") == "ACTING" and ev.get("text") == "Sync" for ev in hud_events)
+    assert any(ev.get("t") == "state" and ev.get("session") == "ACTING" and ev.get("text") == "1/4" for ev in hud_events)
+    assert any(ev.get("t") == "state" and ev.get("session") == "STANDBY" for ev in hud_events)
 
 
 def test_negative_monitor_annotate_restore_focus_and_audit_macro(tmp_path: Path):

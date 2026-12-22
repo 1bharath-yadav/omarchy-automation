@@ -267,6 +267,24 @@ def install_systemd(home: Path | None = None) -> dict[str, str]:
     }
 
 
+def install_oa_hud_plugin(home: Path | None = None) -> dict[str, str]:
+    """Symlink ui/omarchy-shell-plugin into ~/.config/omarchy/plugins/archer.oa-hud."""
+    root = home or Path.home()
+    cfg = (home / ".config") if home is not None else Path(os.environ.get("XDG_CONFIG_HOME", root / ".config"))
+    plugins_dir = cfg / "omarchy" / "plugins"
+    plugins_dir.mkdir(parents=True, exist_ok=True)
+    src = (repo_root() / "ui" / "omarchy-shell-plugin").resolve()
+    dest = plugins_dir / "archer.oa-hud"
+    if dest.is_symlink() and dest.resolve() == src:
+        return {"plugin": str(dest), "status": "unchanged"}
+    if dest.is_symlink() or dest.is_file():
+        dest.unlink()
+    elif dest.is_dir():
+        shutil.rmtree(dest)
+    dest.symlink_to(src)
+    return {"plugin": str(dest), "status": "linked"}
+
+
 def install_hypr_rule(home: Path | None = None) -> dict[str, str]:
     root = home or Path.home()
     cfg = (home / ".config") if home is not None else Path(os.environ.get("XDG_CONFIG_HOME", root / ".config"))
