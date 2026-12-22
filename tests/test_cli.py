@@ -201,7 +201,7 @@ class CliTests(unittest.TestCase):
         skill = render_skill_md()
         self.assertIn("mem-recall", skill)
         self.assertIn("references/bootstrap-and-memory.md", skill)
-        self.assertIn("Alt+a", skill)
+        self.assertIn("io.github.maajix.spotlight", skill)
         self.assertIn("{type|paste}", skill)
         self.assertIn("oa workspace 9", skill)
         self.assertIn("--crop-only", skill)

@@ -14,7 +14,7 @@ Notation: `{a|b}` = required choice, `[a|b]` = optional, `<x>` = value.
 
 ## Core Loop
 
-1. **Focus/launch fast:** Focus running windows with `omarchy hyprland focus app <app>`. To open any app, command, or plugin, use Spotlight (`oa act press --key Alt+a`, type name, press `Return`).
+1. **Focus/launch fast:** Focus running windows with `omarchy hyprland focus app <app>`. To open any app, command, or plugin on the current workspace, open Spotlight via IPC (`omarchy-shell shell toggle io.github.maajix.spotlight '{}'`), then type + `Return`.
 2. **Ground:** Run `oa observe --ascii` (or `--find <q>`) to read element `<id>`s and `A1..H8` grid cells; add `--crop <id|cell> [--crop-only]` for a 512x512 close-up.
 3. **Act & batch:** Pass `--observe` (or `--expect-change`) to verify in one call. For multi-step flows, send one JSON script via `oa act run --stdin` or `oa annotate run --stdin` synchronized with `wait_text`, `--until-stable`, or `--wait-change`.
 
@@ -26,7 +26,8 @@ oa windows
 oa workspace <n|name>
 oa window {focus|move|close} [--window <addr>] [--workspace <n>] [--follow]
 omarchy hyprland focus app <app>
-omarchy launch or focus <pattern>             # or open via Spotlight: Alt+a -> type -> Return
+omarchy-shell shell toggle io.github.maajix.spotlight '{}'   # open Spotlight (apps/commands/plugins)
+omarchy launch or focus <pattern>
 omarchy hyprland window {tile|minimize|pop|tiled fullscreen toggle}
 omarchy hyprland workspace layout toggle
 omarchy clipboard paste text --universal "<s>"
@@ -42,7 +43,7 @@ oa act {click|dblclick} {--target <id>|--cell <A1>|--xy <x,y>}
 oa act drag --from {id:<n>|cell:<A1>|xy:<x,y>} --to {id:<n>|cell:<A1>|xy:<x,y>}
 oa act scroll --dir {up|down|left|right} [--steps <n>] [--target <id>]
 oa act {type|paste} {--text <s>|--stdin} [--target <id>]   # type: --raw; paste: --key <paste-chord>
-oa act press --key <chord> [--target <id>]                # Open apps/commands: --key Alt+a
+oa act press --key <chord> [--target <id>]
 oa act run {--stdin|--file <p>} [--observe] [--restore-focus] [--speed fast|balanced|deliberate]
 
 # Overlays (annotate run op keys: box|circle|line|arrow=from/to, text|sticky=xy/text, path=d, poly=center/radius/sides, paste=image, style=color)
@@ -60,7 +61,7 @@ oa safety {status|rules}
 
 ```bash
 oa workspace 9
-oa act run --stdin <<< '{"steps":[{"action":"press","key":"Alt+a"},{"action":"type","text":"GenOffice"},{"action":"press","key":"Return"}]}'
+omarchy-shell shell toggle io.github.maajix.spotlight '{}' && oa act run --stdin <<< '{"steps":[{"action":"type","text":"GenOffice"},{"action":"press","key":"Return"}]}'
 oa observe --ascii --find "Submit"
 oa act click --target 14 --observe --speed balanced
 oa act run --observe --stdin <<< '{"steps":[{"action":"click","target":14},{"action":"wait_text","text":"Ready","timeout_ms":1500},{"action":"paste","target":15,"text":"=SUM(A1:A5)"},{"action":"press","key":"Return"}]}'

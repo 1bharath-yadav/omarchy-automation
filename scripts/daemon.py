@@ -349,7 +349,10 @@ class AutomationService:
 
         explicit_fid = params.get("frame_id")
         req_win = params.get("window")
-        fid = explicit_fid if explicit_fid is not None else self._last_frame_id
+        # Untargeted actions (press/type/paste/scroll) follow the active window/workspace
+        # rather than snapping back to a stale window from an earlier observe.
+        needs_frame = explicit_fid is not None or any(params.get(k) is not None for k in ("target", "cell", "xy", "from", "to"))
+        fid = explicit_fid if explicit_fid is not None else (self._last_frame_id if needs_frame else None)
         snap = self._frames.get(str(fid)) if fid else None
         if snap is not None and req_win and snap.window.address != req_win:
             if explicit_fid:

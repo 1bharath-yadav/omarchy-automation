@@ -315,6 +315,13 @@ def test_cross_window_run_resets_frame_and_stateless_interrupt_returns_remaining
         svc.handle("act", {"action": "click", "target": 2, "window": "0x2"})
     assert exc_info.value.code == "unknown_target"
 
+    # Untargeted press/type after observe must follow the active window, not snap back to stale 0x1.
+    svc.handle("observe", {"window": "0x1"})
+    svc.compositor.focused = "0x2"
+    press_res = svc.handle("act", {"action": "press", "key": "Return"})
+    assert press_res["status"] == "ok"
+    assert press_res["window"] == "0x2"
+
     # Active observe blocks TTL unload
     svc._active_observes = 1
     svc._last_observe_ts = 1.0
