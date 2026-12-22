@@ -157,6 +157,13 @@ flowchart LR
 
 </details>
 
+### What We Send to the Agent Every Session
+1. **Once on session start/resume:** `DEFAULT_VOICE_PROMPT` (or `~/.config/omarchy-automation/voice_prompt.txt`) via Codex `developerInstructions` or OMP `--append-system-prompt`, keeping each CLI's native tool/safety prompt intact.
+2. **Every normal voice turn:** Only your raw transcribed text (`turn/start` or `prompt` message) — the agent already holds the conversation history in its native persistent session (`thread/resume` or `--resume`).
+3. **Only on the first turn after `switch <backend>`:** Prepends one compact `[Prior context: user: ... | assistant: ...]` line from recent canonical `sessions/<id>.jsonl` turns for cross-agent handoff.
+4. **Runtime policy flags (on start/resume):** `sandbox` (`read-only` when `tools=none`, else `workspace-write`), `approvalPolicy` (`on-request` / `never`), `model`, and `effort="low"` (Codex) / `--thinking off` (OMP).
+5. **Never sent:** No screenshots, no UI narration spam, no bloated JSON tool schemas, and no full re-sent transcript arrays (preserving prompt caching).
+
 ---
 
 <a id="benchmarks"></a>

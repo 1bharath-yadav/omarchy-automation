@@ -9,6 +9,7 @@ QtObject {
   property string session: "OFF"       // OFF | WAKING | STANDBY | ACTING | YIELDED | GUARDRAIL | P1 | ERROR
   property string voice: "IDLE"        // IDLE | MUTED | LISTENING | TRANSCRIBING | THINKING | SPEAKING
   property string displayText: ""
+  property string meterText: ""
   property string errorText: ""
   property real sinceMs: 0
   property real heartbeatMs: 0
@@ -50,9 +51,17 @@ QtObject {
   readonly property bool isGuardrail: state.session === "GUARDRAIL" && state.gate !== null
   readonly property bool isP1: state.session === "P1" && state.gate !== null
   readonly property bool isError: state.session === "ERROR"
-  readonly property bool isVoiceActive: state.voice === "LISTENING" || state.voice === "SPEAKING" || state.voice === "TRANSCRIBING" || state.voice === "THINKING"
+  readonly property bool isVoiceActive: (
+    state.voice === "LISTENING"
+    || state.voice === "RECORDING"
+    || state.voice === "PROCESSING"
+    || state.voice === "SPEAKING"
+    || state.voice === "TRANSCRIBING"
+    || state.voice === "THINKING"
+  )
   readonly property bool shimmerActive: state.displayText.length > 0 && (
-    state.voice === "THINKING"
+    state.voice === "PROCESSING"
+    || state.voice === "THINKING"
     || state.voice === "TRANSCRIBING"
     || state.session === "ACTING"
   )
@@ -129,11 +138,15 @@ QtObject {
       if (state.session === "OFF") {
         state.controlsOpen = false
         state.gate = null
+        state.meterText = ""
       }
       if (state.voice === "IDLE") state.rmsLevel = 0.0
+      if (state.voice === "LISTENING" || state.voice === "RECORDING") state.meterText = ""
     } else if (t === "rms") {
       state.rmsLevel = Math.max(0.0, Math.min(1.0, Number(msg.level) || 0.0))
       state.rmsSource = String(msg.source || "tts")
+    } else if (t === "meter") {
+      state.meterText = String(msg.text || "").trim()
     } else if (t === "gate") {
       if (msg.kind === "clear") {
         state.gate = null

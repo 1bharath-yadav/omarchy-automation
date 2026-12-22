@@ -223,3 +223,56 @@ def test_hud_gate_client_approve_and_timeout_clear(tmp_path: Path) -> None:
             await srv.wait_closed()
 
     asyncio.run(_run())
+
+
+def test_parse_gate_voice_reply() -> None:
+    from voice_hud_gate import parse_gate_voice_reply
+
+    assert parse_gate_voice_reply("Yes, confirm.") is True
+    assert parse_gate_voice_reply("go ahead") is True
+    assert parse_gate_voice_reply("Approve!") is True
+    assert parse_gate_voice_reply("No cancel") is False
+    assert parse_gate_voice_reply("don't") is False
+    assert parse_gate_voice_reply("stop") is False
+    assert parse_gate_voice_reply("no wait yes") is None
+    assert parse_gate_voice_reply("let me think about this one for a second") is None
+    assert parse_gate_voice_reply("") is None
+
+
+def test_hud_gate_client_voice_resolve_clears_hud(tmp_path: Path) -> None:
+    from voice_hud_gate import HudGateClient
+
+    sock_path = tmp_path / "hud.sock"
+    cleared: list[dict[str, Any]] = []
+
+    async def _server(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        while True:
+            raw = await reader.readline()
+            if not raw:
+                break
+            msg = json.loads(raw.decode("utf-8"))
+            if msg.get("t") == "gate" and msg.get("kind") == "clear":
+                cleared.append(msg)
+        writer.close()
+
+    async def _run() -> None:
+        srv = await asyncio.start_unix_server(_server, path=str(sock_path))
+        try:
+            client = HudGateClient(sock_path=sock_path, timeout_sec=2.0, turn_id_fn=lambda: 3)
+
+            async def _speak() -> None:
+                await asyncio.sleep(0.05)
+                assert client.awaiting is True
+                assert client.resolve_active(True, turn_id=3) is True
+
+            t = asyncio.create_task(_speak())
+            allowed = await client.request_approval("99", "sudo ls", turn_id=3)
+            await t
+            assert allowed is True
+            await asyncio.sleep(0.05)
+            assert len(cleared) == 1
+        finally:
+            srv.close()
+            await srv.wait_closed()
+
+    asyncio.run(_run())

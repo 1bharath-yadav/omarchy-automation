@@ -152,6 +152,8 @@ class HudHub:
             )
         elif kind == "rms":
             self.broadcast({"t": "rms", "level": float(msg.get("level") or 0.0), "source": str(msg.get("source") or "tts")})
+        elif kind == "meter":
+            self.broadcast({"t": "meter", "text": str(msg.get("text") or "")[:120]})
         elif kind == "gate":
             if msg.get("kind") == "clear":
                 self.gate = None

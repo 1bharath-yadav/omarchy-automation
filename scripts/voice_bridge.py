@@ -13,7 +13,7 @@ from typing import Any
 from hud_hub import publish_hud_event
 from lease_client import touch_lease, wake_lease
 from voice_backends import AgentBackend, BackendError, create_backend
-from voice_hud_gate import HudGateClient
+from voice_hud_gate import HudGateClient, parse_gate_voice_reply
 from voice_ipc import cli_main, notify_voice_interrupt, voice_socket_path
 from voice_sessions import (
     VoiceSessionStore,
@@ -155,7 +155,7 @@ class VoiceBridge:
         self._mic_task = asyncio.create_task(
             run_persistent_mic_vad(
                 is_open=lambda: self._mic_open,
-                is_capturing=lambda: self.state in ("LISTENING", "RECORDING"),
+                is_capturing=lambda: self.state in ("LISTENING", "RECORDING") or self._gate_client.awaiting,
                 detector=self._vad,
                 on_speech_start=self._on_speech_start,
                 on_rms=lambda lvl: self._emit_hud({"t": "rms", "level": lvl, "source": "mic"}),
@@ -187,20 +187,37 @@ class VoiceBridge:
         self._set_state("LISTENING", text="")
 
     def _on_speech_start(self) -> None:
-        if self.state == "LISTENING":
+        if self.state == "LISTENING" and not self._gate_client.awaiting:
             self._set_state("RECORDING", text="")
 
     def _on_no_speech(self) -> None:
-        if self.state == "LISTENING":
+        if self.state == "LISTENING" and not self._gate_client.awaiting:
             self._spawn_bg(self._go_idle())
 
     def _on_utterance(self, pcm: bytes) -> None:
+        if self._gate_client.awaiting:
+            self._spawn_bg(self._handle_gate_voice(pcm, self.turn_id))
+            return
         if self.state not in ("LISTENING", "RECORDING"):
             return
         self.turn_id += 1
         my_turn = self.turn_id
         self._set_state("PROCESSING")
         self._active_turn_task = asyncio.create_task(self._process_utterance(pcm, my_turn))
+
+    async def _handle_gate_voice(self, pcm: bytes, my_turn: int) -> None:
+        wav_path = Path(f"/dev/shm/oa-gate-{os.getpid()}-{my_turn}.wav")
+        try:
+            await asyncio.to_thread(write_wav_file, pcm, wav_path)
+            rc, text, _err = await self._transcribe_fn(wav_path)
+            if rc == 0 and self._gate_client.awaiting:
+                decision = parse_gate_voice_reply(text)
+                if decision is not None:
+                    self._gate_client.resolve_active(decision, turn_id=my_turn)
+        except (asyncio.CancelledError, OSError, TimeoutError):
+            pass
+        finally:
+            wav_path.unlink(missing_ok=True)
 
     async def _go_idle(self) -> None:
         async with self._cmd_lock:

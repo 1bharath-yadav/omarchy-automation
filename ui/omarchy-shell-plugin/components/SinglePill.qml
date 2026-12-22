@@ -36,6 +36,7 @@ Rectangle {
   Connections {
     target: hud
     function onDisplayTextChanged() { pill.recomputeWidth(!pill.visible) }
+    function onMeterTextChanged() { pill.recomputeWidth(!pill.visible) }
     function onTtlWarnChanged() { pill.recomputeWidth(true) }
   }
 
@@ -55,7 +56,7 @@ Rectangle {
 
   function recomputeWidth(immediate) {
     var mode = pill.activeModeKey
-    if (mode === "standby") { hud.updateDesiredWidth(64, 64, true); return }
+    if (mode === "standby" && hud.displayText.length === 0) { hud.updateDesiredWidth(64, 64, true); return }
     if (mode === "waking") { hud.updateDesiredWidth(148, 148, true); return }
     if (mode === "yielded") { hud.updateDesiredWidth(216, 216, true); return }
     if (mode === "guardrail") {
@@ -65,9 +66,10 @@ Rectangle {
     if (mode === "p1") { hud.updateDesiredWidth(520, 300, immediate); return }
     if (mode === "error") { hud.updateDesiredWidth(380, 260, immediate); return }
     var leadW = (mode === "voice") ? 52 : 30
-    var tailW = (mode === "acting") ? 50 : ((hud.voice === "SPEAKING") ? 36 : 16)
-    var tw = Math.min(600, lineText.naturalWidth)
-    hud.updateDesiredWidth(leadW + tw + tailW + 24, mode === "voice" ? 164 : 132, immediate)
+    var meterW = (hud.meterText.length > 0 && hud.voice !== "SPEAKING" && mode !== "acting") ? Math.min(320, meterMeasure.implicitWidth + 16) : 0
+    var tailW = (mode === "acting") ? 50 : ((hud.voice === "SPEAKING") ? 36 : Math.max(16, meterW))
+    var tw = Math.min(480, lineText.naturalWidth)
+    hud.updateDesiredWidth(Math.min(740, leadW + tw + tailW + 28), mode === "voice" ? 164 : 132, immediate)
   }
 
   readonly property real targetHeight: {
@@ -96,6 +98,15 @@ Rectangle {
     text: hud.gate ? String(hud.gate.body || hud.gate.title || "") : ""
     font.family: OA.Style.fontUi
     font.pixelSize: OA.Style.pxSmall
+    maximumLineCount: 1
+  }
+
+  Text {
+    id: meterMeasure
+    visible: false
+    text: hud.meterText
+    font.family: OA.Style.fontUi
+    font.pixelSize: OA.Style.pxCaption
     maximumLineCount: 1
   }
 
@@ -172,7 +183,9 @@ Rectangle {
       id: tailSlot
       anchors.right: parent.right
       anchors.verticalCenter: parent.verticalCenter
-      width: (activeModeKey === "acting") ? elapsedLbl.implicitWidth : (hud.voice === "SPEAKING" ? 20 : 12)
+      width: (activeModeKey === "acting") ? elapsedLbl.implicitWidth
+           : (hud.voice === "SPEAKING" ? 20
+           : (hud.meterText.length > 0 ? Math.min(320, meterMeasure.implicitWidth + 8) : 12))
       height: 20
 
       Text {
@@ -183,6 +196,19 @@ Rectangle {
         color: OA.Style.muted
         font.family: OA.Style.fontUi
         font.pixelSize: OA.Style.pxCaption
+      }
+      Text {
+        id: meterLbl
+        visible: activeModeKey !== "acting" && hud.voice !== "SPEAKING" && hud.meterText.length > 0
+        anchors.fill: parent
+        verticalAlignment: Text.AlignVCenter
+        horizontalAlignment: Text.AlignRight
+        text: hud.meterText
+        color: OA.Style.muted
+        font.family: OA.Style.fontUi
+        font.pixelSize: OA.Style.pxCaption
+        elide: Text.ElideRight
+        maximumLineCount: 1
       }
       Text {
         visible: activeModeKey === "standby" && !hud.ttlWarn

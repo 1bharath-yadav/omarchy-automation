@@ -136,3 +136,30 @@ def test_toggle_session_wakes_and_listens_then_interrupts_and_stops(monkeypatch:
     calls.clear()
     assert lease_client.toggle_session() == "stopped"
     assert calls == ["voice:interrupt", "stop"]
+
+
+def test_hud_hub_forwards_meter_event() -> None:
+    hub = HudHub()
+    seen: list[bytes] = []
+
+    class _Transport:
+        def get_write_buffer_size(self) -> int:
+            return 0
+
+    class _Writer:
+        transport = _Transport()
+
+        def is_closing(self) -> bool:
+            return False
+
+        def write(self, data: bytes) -> None:
+            seen.append(data)
+
+        def close(self) -> None:
+            return None
+
+    hub._subscribers.add(_Writer())  # type: ignore[arg-type]
+    hub.ingest_event({"t": "meter", "text": "[stt:220ms | ttft:800ms | total:3.1s]"})
+    assert len(seen) == 1
+    assert b'"t":"meter"' in seen[0]
+    assert b"stt:220ms" in seen[0]
