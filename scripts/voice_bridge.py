@@ -254,7 +254,11 @@ class VoiceBridge:
         self._set_state("ERROR", text=msg[:120], error=msg[:120])
         await asyncio.sleep(ERROR_RECOVER_SEC)
         if self.turn_id == my_turn and self.state == "ERROR":
-            await self._go_idle()
+            if self._mic_open:
+                # Keep the active voice session alive on transient turn errors.
+                self._enter_listening(timeout_ms=FOLLOWUP_NO_SPEECH_MS)
+            else:
+                await self._go_idle()
 
     async def _cancel_active_turn(self, *, wait_backend: bool) -> None:
         await self.speaker.abort()

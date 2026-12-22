@@ -26,6 +26,7 @@ _HEADSET_TOKENS = ("headphone", "headset", "earbud", "earphone", "airpod", "blue
 BACKCHANNEL_WORDS = frozenset({
     "yeah", "yep", "yup", "yes", "uh", "huh", "mm", "hmm", "mhm",
     "ok", "okay", "right", "cool", "sure", "ah", "oh", "um", "er", "a", "the",
+    "good", "great", "nice", "awesome",
 })
 STOP_WORDS = frozenset({
     "stop", "wait", "hold", "cancel", "quiet", "shush", "enough", "abort", "pause",
@@ -134,7 +135,7 @@ class BargeInPolicy:
 
     @property
     def processing_confirm_ms(self) -> float:
-        return 320.0
+        return 400.0
 
     def is_speaking_frame_speech(
         self,
@@ -313,10 +314,10 @@ class BargeInMonitor:
             self.silence_ms = 0.0
         else:
             self.silence_ms += self.chunk_ms
-        if self.speech_ms >= self.policy.processing_confirm_ms and (self.silence_ms >= 280.0 or self.speech_ms >= 900.0):
+        if self.speech_ms >= self.policy.processing_confirm_ms and (self.silence_ms >= 520.0 or self.speech_ms >= 1400.0):
             self.confirming = True
             return "confirm_processing", b"".join(self._buf)
-        if self.silence_ms >= 400.0 and self.speech_ms < self.policy.processing_confirm_ms:
+        if self.silence_ms >= 600.0 and self.speech_ms < self.policy.processing_confirm_ms:
             self._buf.clear()
             self.speech_ms = 0.0
             self.silence_ms = 0.0

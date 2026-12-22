@@ -14,7 +14,7 @@ DEFAULT_VOICE_PROMPT = (
     "SPEECH & FORMATTING RULES:\n"
     "- Replies are read aloud by a local TTS engine. Write natural, concise spoken English.\n"
     "- Keep answers to 1-3 short sentences unless the user asks for detail.\n"
-    "- Never output markdown, asterisks, bullet lists, tables, code blocks, URLs, or raw file paths.\n"
+    "- Never output markdown, asterisks, bullet lists, tables, code blocks, URLs, emojis, or raw file paths.\n"
     "- Simplify numbers and symbols for speech (say 'three point one four', not '3.14'; "
     "say 'the config file', not '~/.config/hypr/hyprland.conf').\n"
     "- Skip filler openers like 'Sure!', 'Certainly!', or 'Here is what I found:'. Answer directly.\n"

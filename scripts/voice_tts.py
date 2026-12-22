@@ -64,13 +64,20 @@ def pcm_rms_level(chunk: bytes) -> float:
 
 
 def strip_markdown_for_tts(text: str) -> str:
-    """Strip inline markdown so TTS reads prose instead of punctuation."""
+    """Strip inline markdown and non-speakable symbols/emoji so TTS only gets prose."""
     s = _MD_LINK_RE.sub(r"\1", text)
     s = _MD_HEADING_RE.sub("", s)
     s = _MD_BULLET_RE.sub("", s)
     s = _MD_INLINE_RE.sub("", s)
+    # Remove emoji/pictographs/symbols outside Latin/punctuation ranges that cause ptts HTTP 400.
+    s = re.sub(r"[^\w\s.,!?;:'\"()\-\u2013\u2014\u2018\u2019\u201c\u201d/%$@#&+|]", " ", s)
     s = re.sub(r"\s+", " ", s).strip()
     return s
+
+
+def is_speakable_text(text: str) -> bool:
+    """Return True when text contains at least one alphanumeric character to synthesize."""
+    return bool(re.search(r"[A-Za-z0-9]", text))
 
 
 def _mask_periods(text: str) -> str:
@@ -108,7 +115,7 @@ class SentenceChunker:
 
     def _finalize_chunk(self, raw: str, *, force: bool = False) -> list[str]:
         cleaned = strip_markdown_for_tts(_unmask_periods(raw))
-        if not cleaned:
+        if not cleaned or not is_speakable_text(cleaned):
             return []
         if self._pending_short:
             cleaned = f"{self._pending_short} {cleaned}"
@@ -241,8 +248,8 @@ async def stream_pcm_http(
     timeout: float = 30.0,
 ) -> int:
     """POST /v1/audio/speech (response_format=pcm) over pure asyncio HTTP/1.1 chunked transfer."""
-    cleaned = text.strip()
-    if not cleaned:
+    cleaned = strip_markdown_for_tts(text.strip())
+    if not cleaned or not is_speakable_text(cleaned):
         return 0
     payload = json.dumps({
         "model": "default",
@@ -268,7 +275,11 @@ async def stream_pcm_http(
             await writer.drain()
             status_line = await asyncio.wait_for(reader.readline(), timeout=timeout)
             if not status_line or b" 200" not in status_line:
-                raise RuntimeError(f"TTS HTTP error: {status_line.decode('utf-8', errors='replace').strip()!r}")
+                msg = status_line.decode("utf-8", errors="replace").strip()
+                if b" 400 " in status_line:
+                    _log(f"skipping non-synthesizable TTS chunk ({msg}): {cleaned[:60]!r}")
+                    return 0
+                raise RuntimeError(f"TTS HTTP error: {msg!r}")
             headers: dict[str, str] = {}
             while True:
                 hline = await asyncio.wait_for(reader.readline(), timeout=timeout)
