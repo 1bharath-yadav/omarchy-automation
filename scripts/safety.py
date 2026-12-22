@@ -15,6 +15,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from gate_policy import GateDecision, evaluate_gate, normalize_gate_mode
+
 DEFAULT_PATTERNS = ("delete", "remove", "send", "submit", "publish", "purchase", "sudo", "rm -rf")
 DEFAULT_DENY_APPS = (
     "1password",
@@ -57,6 +59,10 @@ class SafetyPolicy:
     allow_apps: tuple[str, ...] = ()
     deny_apps: tuple[str, ...] = DEFAULT_DENY_APPS
     deny_titles: tuple[str, ...] = DEFAULT_DENY_TITLES
+    allow_commands: tuple[str, ...] = ()
+    ask_commands: tuple[str, ...] = ()
+    deny_commands: tuple[str, ...] = ()
+    mode: str = "smart"
     app_rules: dict[str, AppRule] = field(default_factory=dict)
     strict_exit: bool = False
     prompt_timeout_sec: int = 30
@@ -88,12 +94,19 @@ def load_policy(path: Path | None = None) -> SafetyPolicy:
         allow_apps=tuple(str(a).lower() for a in gate.get("allow_apps", ())),
         deny_apps=tuple(str(a).lower() for a in gate.get("deny_apps", DEFAULT_DENY_APPS)),
         deny_titles=tuple(str(t) for t in gate.get("deny_titles", DEFAULT_DENY_TITLES)),
+        allow_commands=tuple(str(c).strip() for c in gate.get("allow_commands", ()) if str(c).strip()),
+        ask_commands=tuple(str(c).strip() for c in gate.get("ask_commands", ()) if str(c).strip()),
+        deny_commands=tuple(str(c).strip() for c in gate.get("deny_commands", ()) if str(c).strip()),
+        mode=normalize_gate_mode(gate.get("mode", "smart")),
         app_rules=app_rules,
         strict_exit=bool(gate.get("strict_exit", False)),
         prompt_timeout_sec=max(1, int(gate.get("prompt_timeout_sec", 30))),
         action_speed=normalize_action_speed(raw_speed),
         rules_path=target,
     )
+
+
+__all__ = ["GateDecision", "SafetyPolicy", "evaluate_gate"]
 
 
 def match_privacy_zone(policy: SafetyPolicy, *, app: str = "", title: str = "") -> str | None:
