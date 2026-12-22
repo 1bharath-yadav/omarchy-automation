@@ -161,3 +161,27 @@ def test_wayscriber_handwrite_settle_dot_and_clear_rollback() -> None:
     execs = [payload for kind, payload in events if kind == "exec"]
     assert ["wtype", "-k", "e"] in execs
     assert sum(1 for cmd in execs if "z" in cmd) == 0
+
+
+def test_circle_op_draws_closed_arc_without_tab_modifier() -> None:
+    events: list[tuple[str, Any]] = []
+    moves: list[tuple[int, int]] = []
+
+    ctrl = WayscriberController(
+        exec_cmd=lambda argv, _env: events.append(("exec", list(argv))),
+        move_abs=lambda x, y, _env: moves.append((x, y)),
+        click_btn=lambda code_hex, _env, **_k: events.append(("click", code_hex)),
+        mark_synthetic=lambda *_a, **_k: None,
+        env_fn=dict,
+        error_cls=RuntimeError,
+        sleep_fn=lambda _s: None,
+        fast_socket=True,
+    )
+    res = ctrl.run_batch(ops=[{"op": "circle", "from": [100, 100], "to": [140, 140]}], board="transparent")
+    assert res["status"] == "ok"
+    assert res["stroke_count"] == 1
+    assert not any("15:1" in cmd for kind, cmd in events if kind == "exec")
+    assert len(moves) >= 12
+    assert moves[0] == moves[-1]
+    assert min(x for x, _ in moves) == pytest.approx(100, abs=2)
+    assert max(x for x, _ in moves) == pytest.approx(140, abs=2)

@@ -471,11 +471,22 @@ class WayscriberController:
                         self._sleep(0.015)
                         self._click_btn("0xC0", env)
                         state["committed_undos"] += 1
+                    elif kind == "circle":
+                        # Draw circles as deterministic elliptical-arc strokes (avoids flaky Tab modifier drag).
+                        if state["active_tool"] != "pen":
+                            self._select_tool(state, "pen", bindings, env)
+                        pts = elliptical_arc((fx + tx) * 0.5, (fy + ty) * 0.5, max(1.0, abs(tx - fx) * 0.5), max(1.0, abs(ty - fy) * 0.5), 0.0, 360.0)
+                        ok = self._stream_stroke(state, pts, speed=op_speed, duration_ms=op_dur, jitter_px=0.0, mod_codes=[], env=env, abort_event=abort_event)
+                        if not ok:
+                            return {"status": "aborted_by_user", "undone_steps": self._rollback(state, env), "stroke_count": state["stroke_count"]}
+                        state["committed_undos"] += 1
+                        state["stroke_count"] += 1
                     else:
                         ok = self._stream_stroke(state, [(fx, fy), (tx, ty)], speed=op_speed, duration_ms=op_dur, jitter_px=0.0, mod_codes=DRAG_MOD_CODES.get(kind, []), env=env, abort_event=abort_event)
                         if not ok:
                             return {"status": "aborted_by_user", "undone_steps": self._rollback(state, env)}
                         state["committed_undos"] += 1
+                        state["stroke_count"] += 1
                 elif kind == "handwrite":
                     txt = str(raw_op.get("text") or "")
                     if not txt.strip():
