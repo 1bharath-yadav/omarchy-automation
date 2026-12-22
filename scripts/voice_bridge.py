@@ -38,8 +38,9 @@ from voice_vad_ten import load_default_detector
 __all__ = ["VoiceBridge", "main", "notify_voice_interrupt", "voice_socket_path"]
 
 HEARTBEAT_INTERVAL_SEC = 60.0
-INITIAL_NO_SPEECH_MS = 12_000.0
-FOLLOWUP_NO_SPEECH_MS = 7_000.0
+# Keep the mic continuously listening while the session is open; lease TTL handles idle expiry.
+INITIAL_NO_SPEECH_MS: float | None = None
+FOLLOWUP_NO_SPEECH_MS: float | None = None
 POST_TTS_COOLDOWN_SEC = 0.30
 PROCESSING_WATCHDOG_SEC = 30.0
 ERROR_RECOVER_SEC = 1.5
@@ -177,7 +178,7 @@ class VoiceBridge:
                 pass
         self._emit_hud({"t": "rms", "level": 0.0, "source": "mic"})
 
-    def _enter_listening(self, *, timeout_ms: float) -> None:
+    def _enter_listening(self, *, timeout_ms: float | None) -> None:
         self._vad.reset(max_initial_silence_ms=timeout_ms)
         self._set_state("LISTENING", text="")
 

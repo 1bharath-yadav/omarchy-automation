@@ -321,9 +321,11 @@ def test_bridge_empty_transcript_returns_to_listening() -> None:
         )
         r1 = await bridge.cmd_start()
         assert r1["ok"] and bridge.state == "LISTENING"
+        assert bridge._vad.max_initial_silence_ms is None
         bridge._on_utterance(b"\x00" * 1024)
         await asyncio.sleep(0.05)
         assert bridge.state == "LISTENING"
+        assert bridge._vad.max_initial_silence_ms is None
         res = await bridge.cmd_interrupt()
         assert res["interrupted_from"] == "LISTENING"
         assert bridge.state == "IDLE"
