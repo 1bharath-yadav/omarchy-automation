@@ -60,7 +60,7 @@ instructions = "Use F2 before typing formulas into cells."
 - **Host Profile:** `Intel Core i5-13500H` + `Iris Xe` (`16 GB` RAM), `Arch Linux` + `Hyprland` (`eDP-1`, `1920x1080`, `scale = 1.25`).
 - **OpenVINO & `uv`:** Inference runs on Intel Iris Xe (`OpenVINO GPU` / `AUTO:GPU,CPU` + `intel-compute-runtime` + `level-zero-loader`). Use `uv` with Python `3.12`/`3.13`. Never install CUDA or `nvidia-*` wheels.
 - **Hard Bans:** Never use AT-SPI2/accessibility APIs, and never invoke raw `hyprctl` (`oa` + native `omarchy` cover windows, workspaces, focus, and clipboards cleanly).
-- **Quick Navigation:** `Alt+a` (`oa act press --key "Alt+a"`) or `omarchy-shell shell toggle io.github.maajix.spotlight '{}'` opens Omarchy Spotlight (Raycast-style search for apps, Omarchy commands, actions, and plugins). Chrome binary is `google-chrome-stable`.
+- **Quick Navigation:** `Super+x` (`oa act press --key "Super+x"`) or `omarchy-shell shell toggle io.github.maajix.spotlight '{}'` opens Omarchy Spotlight (Raycast-style search for apps, Omarchy commands, actions, and plugins). Chrome binary is `google-chrome-stable`.
 
 ## 4. Cold-Start Setup & Verification
 

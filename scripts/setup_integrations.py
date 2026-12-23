@@ -46,7 +46,7 @@ Notation: `{a|b}` = required choice, `[a|b]` = optional, `<x>` = value.
 
 ## Core Loop
 
-1. **Focus/launch fast:** Focus running windows with `omarchy hyprland focus app <app>`. To open any app, command, or plugin, press `Alt+a` (Spotlight), type + `Enter`.
+1. **Focus/launch fast:** Focus running windows with `omarchy hyprland focus app <app>`. To open any app, command, or plugin, press `Super+x` (Spotlight), type + `Enter`.
 2. **Ground:** Run `oa observe --ascii` (or `--find <q>`) to read element `<id>`s and `A1..H8` grid cells; add `--crop <id|cell> [--crop-only]` for a 512x512 close-up. If toolbar icons lack labels, run `oa observe --learn-icons` once to learn their tooltips into `icons.db`.
 3. **Act & batch:** Pass `--observe` (or `--expect-change`) to verify in one call. For multi-step flows, send one JSON script via `oa act run --stdin` or `oa annotate run --stdin` synchronized with `wait_text`, `--until-stable`, or `--wait-change`.
 
@@ -58,7 +58,7 @@ oa windows
 oa workspace <n|name>
 oa window {focus|move|close} [--window <addr>] [--workspace <n>] [--follow]
 omarchy hyprland focus app <app>
-oa act press --key Alt+a   # open Spotlight (apps/commands/plugins)
+oa act press --key Super+x # open Spotlight (apps/commands/plugins)
 omarchy launch or focus <pattern>
 omarchy hyprland window {tile|minimize|pop|tiled fullscreen toggle}
 omarchy hyprland workspace layout toggle
@@ -97,7 +97,7 @@ oa safety {status|rules}
 
 ```bash
 oa workspace 9
-oa act run --stdin <<< '{"steps":[{"action":"press","key":"Alt+a"},{"action":"type","text":"GenOffice"},{"action":"press","key":"Enter"}]}'
+oa act run --stdin <<< '{"steps":[{"action":"press","key":"Super+x"},{"action":"type","text":"GenOffice"},{"action":"press","key":"Enter"}]}'
 oa observe --ascii --find "Submit"
 oa act click --target 14 --observe --speed balanced
 oa act run --observe --stdin <<< '{"steps":[{"action":"click","target":14},{"action":"wait_text","text":"Ready","timeout_ms":1500},{"action":"paste","target":15,"text":"=SUM(A1:A5)"},{"action":"press","key":"Enter"}]}'

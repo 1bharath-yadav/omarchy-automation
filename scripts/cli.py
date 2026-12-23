@@ -225,7 +225,7 @@ def _home(as_json: bool) -> int:
             "daemon": daemon_state,
             "action_speed": pol.action_speed,
             "rules_path": str(pol.rules_path),
-            "spotlight": "Alt+a | omarchy-shell shell toggle io.github.maajix.spotlight '{}'",
+            "spotlight": "Super+x | omarchy-shell shell toggle io.github.maajix.spotlight '{}'",
             "memory": {
                 "prefs": str(prefs_file) if prefs_file.is_file() else "",
                 "recall": str(mem_recall) if mem_recall.is_file() else "",
@@ -237,7 +237,7 @@ def _home(as_json: bool) -> int:
         as_json=as_json,
         helps=[
             "Prefs & Memory: run `mem-recall \"<topic>\"` or read `~/.agents/memories/preferences.md`; check `oa safety rules`.",
-            "Quick Launch & Routing: press `Alt+a` for Spotlight, run `omarchy-automation commands --group hyprland` or `omarchy` routes (NEVER raw `hyprctl`).",
+            "Quick Launch & Routing: press `Super+x` for Spotlight, run `omarchy-automation commands --group hyprland` or `omarchy` routes (NEVER raw `hyprctl`).",
             "Observe: run `oa observe --ascii` to inspect UI targets without raw coordinates.",
         ],
     )
