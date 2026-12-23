@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from oa_config import cfg_float, cfg_str, load_config
 from voice_vad import SpeechEndpointDetector, pcm_raw_rms
 
 HOP_SAMPLES = 256  # 16 ms @ 16 kHz mono s16le (exact native TEN-VAD hop size)
@@ -95,8 +96,9 @@ class TenVadEndpointDetector:
         chunk_ms: float = HOP_MS,
     ) -> None:
         self._engine = engine if engine is not None else TenVadEngine(lib_path=lib_path)
-        self.start_prob = start_prob if start_prob is not None else float(os.environ.get("OA_VAD_START_PROB", "0.65"))
-        self.end_prob = end_prob if end_prob is not None else float(os.environ.get("OA_VAD_END_PROB", "0.48"))
+        cfg = load_config() if (start_prob is None or end_prob is None) else {}
+        self.start_prob = start_prob if start_prob is not None else cfg_float(cfg, "voice", "vad_start_prob", 0.65, env="OA_VAD_START_PROB")
+        self.end_prob = end_prob if end_prob is not None else cfg_float(cfg, "voice", "vad_end_prob", 0.48, env="OA_VAD_END_PROB")
         self.warmup_frames = warmup_frames
         self.min_speech_ms = min_speech_ms
         self.endpoint_silence_ms = endpoint_silence_ms
@@ -180,7 +182,7 @@ def load_default_detector(
     lib_path: Path | None = None,
 ) -> TenVadEndpointDetector | SpeechEndpointDetector:
     """Use TEN-VAD when available (OA_VOICE_VAD != 'rms'), else fall back to adaptive RMS."""
-    mode = os.environ.get("OA_VOICE_VAD", "auto").strip().lower()
+    mode = cfg_str(load_config(), "voice", "vad", "auto", env="OA_VOICE_VAD").lower()
     if mode != "rms":
         try:
             det = TenVadEndpointDetector(lib_path=lib_path, max_initial_silence_ms=max_initial_silence_ms)

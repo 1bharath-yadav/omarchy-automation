@@ -72,6 +72,13 @@ class WindowInfo:
     w: int
     h: int
     scale: float = 1.0
+    floating: bool = False
+    pinned: bool = False
+    hidden: bool = False
+    monitor_x: int = 0
+    monitor_y: int = 0
+    monitor_w: int = 0
+    monitor_h: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -159,18 +166,17 @@ def parse_monitors(raw_monitors: list[dict[str, Any]]) -> list[MonitorInfo]:
     return monitors
 
 
-def _scale_for_rect(x: int, y: int, w: int, h: int, monitors: list[MonitorInfo]) -> float:
+def _monitor_for_rect(x: int, y: int, w: int, h: int, monitors: list[MonitorInfo]) -> MonitorInfo | None:
+    if not monitors:
+        return None
     cx = x + w / 2.0
     cy = y + h / 2.0
     for mon in monitors:
         lw = mon.width / max(0.1, mon.scale)
         lh = mon.height / max(0.1, mon.scale)
         if mon.x <= cx <= mon.x + lw and mon.y <= cy <= mon.y + lh:
-            return mon.scale
-    for mon in monitors:
-        if mon.focused:
-            return mon.scale
-    return monitors[0].scale if monitors else 1.0
+            return mon
+    return next((m for m in monitors if m.focused), monitors[0])
 
 
 def parse_windows(
@@ -189,6 +195,7 @@ def parse_windows(
         addr = str(item.get("address", ""))
         ws = item.get("workspace") or {}
         ws_name = str(ws.get("name") or ws.get("id") or "")
+        mon = _monitor_for_rect(wx, wy, ww, wh, monitors)
         windows.append(
             WindowInfo(
                 address=addr,
@@ -200,7 +207,14 @@ def parse_windows(
                 y=wy,
                 w=ww,
                 h=wh,
-                scale=_scale_for_rect(wx, wy, ww, wh, monitors),
+                scale=mon.scale if mon else 1.0,
+                floating=bool(item.get("floating", False)),
+                pinned=bool(item.get("pinned", False)),
+                hidden=bool(item.get("hidden", False)),
+                monitor_x=mon.x if mon else 0,
+                monitor_y=mon.y if mon else 0,
+                monitor_w=mon.width if mon else 0,
+                monitor_h=mon.height if mon else 0,
             )
         )
     return windows
@@ -328,6 +342,28 @@ class HyprlandCompositor:
         clients = query_hypr_json("j/clients", self.sock_path)
         return parse_windows(clients, mons, active_addr=active)
 
+    def list_workspace_windows(self, workspace: str | None = None) -> list[WindowInfo]:
+        ws = workspace if workspace is not None else self.active_workspace_name()
+        all_wins = self.list_windows()
+        if not ws:
+            return all_wins
+        return [w for w in all_wins if w.workspace == ws or w.pinned]
+
+    def list_mapped_layers(self) -> list[str]:
+        payload = query_hypr_json("j/layers", self.sock_path)
+        if not isinstance(payload, dict):
+            return []
+        names: list[str] = []
+        for mon in payload.values():
+            levels = mon.get("levels", {}) if isinstance(mon, dict) else {}
+            for entries in levels.values():
+                if not isinstance(entries, list):
+                    continue
+                for item in entries:
+                    if isinstance(item, dict) and (ns := str(item.get("namespace", "")).strip()):
+                        names.append(ns)
+        return names
+
     def active_monitor_window(self) -> WindowInfo:
         """Return a logical-bounds WindowInfo covering the focused monitor (for empty workspaces/overlays)."""
         mons = self.monitors()
@@ -347,6 +383,10 @@ class HyprlandCompositor:
             w=round(mon.width / scale),
             h=round(mon.height / scale),
             scale=scale,
+            monitor_x=mon.x,
+            monitor_y=mon.y,
+            monitor_w=mon.width,
+            monitor_h=mon.height,
         )
 
     def resolve_window(self, address: str | None = None) -> WindowInfo:

@@ -13,6 +13,7 @@ from typing import Any
 
 from hud_hub import HudHub, hud_socket_path
 from lease_client import lease_socket_path
+from oa_config import cfg_float, load_config
 
 TARGET_UNIT = "oa-session.target"
 SLICE_UNIT = "oa-warm.slice"
@@ -260,8 +261,9 @@ async def serve_forever(sock_path: Path | None = None) -> None:
     if target.exists():
         target.unlink()
 
-    ttl_sec = float(os.environ.get("OA_LEASE_TTL_SEC", "900"))
-    min_mem_mb = float(os.environ.get("OA_LEASE_MIN_MEM_MB", "2048"))
+    cfg = load_config()
+    ttl_sec = cfg_float(cfg, "lease", "ttl_sec", 900.0, env="OA_LEASE_TTL_SEC")
+    min_mem_mb = cfg_float(cfg, "lease", "min_mem_mb", 2048.0, env="OA_LEASE_MIN_MEM_MB")
     manager = LeaseManager(ttl_sec=ttl_sec, min_mem_available_mb=min_mem_mb)
 
     async def _forward_unix(sock_file: Path, payload: dict[str, Any]) -> None:

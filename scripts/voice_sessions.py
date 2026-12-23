@@ -8,6 +8,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from oa_config import cfg_str, load_config
+
 DEFAULT_VOICE_PROMPT = (
     "You are a local Linux desktop voice and automation assistant on Arch Linux (Hyprland/Wayland).\n"
     "\n"
@@ -33,6 +35,9 @@ DEFAULT_VOICE_PROMPT = (
 
 
 def default_voice_prompt_path() -> Path:
+    override = cfg_str(load_config(), "voice", "prompt_file", "")
+    if override:
+        return Path(override).expanduser()
     cfg = os.environ.get("XDG_CONFIG_HOME")
     base = Path(cfg) if cfg else (Path.home() / ".config")
     return base / "omarchy-automation" / "voice_prompt.txt"

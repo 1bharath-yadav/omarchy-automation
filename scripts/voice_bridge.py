@@ -12,6 +12,7 @@ from typing import Any
 
 from hud_hub import publish_hud_event
 from lease_client import touch_lease, wake_lease
+from oa_config import agent_section, cfg_bool, cfg_int, cfg_str, load_config
 from safety import evaluate_gate, load_policy
 from voice_backends import AgentBackend, BackendError, create_backend
 from voice_barge_in import confirm_barge_in, handle_duplex_chunk
@@ -71,11 +72,12 @@ class VoiceBridge:
         wake_fn: Any = None,
         touch_fn: Any = None,
     ) -> None:
+        cfg = load_config()
         self.backend = backend
         self.speaker = speaker or PcmSpeaker(
-            host=os.environ.get("OA_TTS_HOST", DEFAULT_TTS_HOST),
-            port=int(os.environ.get("OA_TTS_PORT", str(DEFAULT_TTS_PORT))),
-            voice=os.environ.get("OA_TTS_VOICE", DEFAULT_TTS_VOICE),
+            host=cfg_str(cfg, "tts", "host", DEFAULT_TTS_HOST, env="OA_TTS_HOST"),
+            port=cfg_int(cfg, "tts", "port", DEFAULT_TTS_PORT, env="OA_TTS_PORT"),
+            voice=cfg_str(cfg, "tts", "voice", DEFAULT_TTS_VOICE, env="OA_TTS_VOICE"),
         )
         self._transcribe_fn = transcribe_fn or run_hex_transcribe
         self._wake_fn = wake_fn or (lambda: asyncio.to_thread(wake_lease))
@@ -83,7 +85,7 @@ class VoiceBridge:
         self._hud_enabled = transcribe_fn is None
         self.state = "IDLE"
         self.turn_id = 0
-        self.backend_name = os.environ.get("OA_VOICE_BACKEND", "codex").strip().lower()
+        self.backend_name = cfg_str(cfg, "voice", "default_backend", "codex", env="OA_VOICE_BACKEND").lower()
         self._session_store = VoiceSessionStore()
         self.session_id = self._session_store.get_active_session_id() or uuid.uuid4().hex[:12]
         if self._hud_enabled:
@@ -152,12 +154,16 @@ class VoiceBridge:
 
     def _ensure_backend(self) -> AgentBackend:
         if self.backend is None:
+            cfg = load_config()
+            acfg = agent_section(cfg, self.backend_name)
             self.backend = create_backend(
                 self.backend_name,
-                model=os.environ.get("OA_VOICE_MODEL") or None,
-                tools=os.environ.get("OA_VOICE_TOOLS", "none"),
-                sandbox=os.environ.get("OA_VOICE_SANDBOX", "auto"),
-                auto_approve=os.environ.get("OA_VOICE_AUTO_APPROVE", "0").lower() in ("1", "true", "yes"),
+                model=cfg_str(cfg, "voice", "model", "", env="OA_VOICE_MODEL") or None,
+                tools=cfg_str(cfg, "voice", "tools", "none", env="OA_VOICE_TOOLS"),
+                sandbox=cfg_str(cfg, "voice", "sandbox", "auto", env="OA_VOICE_SANDBOX"),
+                auto_approve=cfg_bool(cfg, "voice", "auto_approve", False, env="OA_VOICE_AUTO_APPROVE"),
+                fallback=cfg_str(cfg, "voice", "fallback_backend", "omp", env="OA_VOICE_FALLBACK_BACKEND").lower(),
+                agent_cfg=acfg,
                 oa_session_id=self.session_id,
                 on_event=self._on_backend_event,
                 on_approval=self._on_backend_approval,

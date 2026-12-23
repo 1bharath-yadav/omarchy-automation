@@ -59,14 +59,24 @@ systemctl --user status oa-lease.service  # Check warm lease daemon
 | `~/.local/share/omarchy-automation/models/` | Local OpenVINO / ONNX models (`omniparser_v2_icon`, `siglip2_icon`, `ten_vad`). |
 | `~/.local/state/omarchy-automation/sessions/` | Voice session JSONL logs (0600 permissions). |
 | `~/.local/state/omarchy-automation/voice_sessions.json` | Native agent thread/session pointers and prompt/sandbox hashes. |
-| `~/.config/omarchy-automation/voice_prompt.txt` | Optional custom voice system prompt override. |
-| `~/.config/omarchy-automation/rules.toml` | Optional privacy/safety rules override. |
+| `~/.config/omarchy-automation/config.toml` | Unified config for `[voice]`, `[agents.{codex,omp,opencode,claude}]`, `[tts]`, `[lease]`, `[execution]`, `[gate]`, and `[apps.*]`. Precedence: `OA_*` env > `[agents.<name>]` > `[voice]` > default. Legacy `rules.toml` is still read as a fallback when `config.toml` is absent. |
+| `~/.config/omarchy-automation/voice_prompt.txt` | Optional custom voice system prompt override (or set `[voice].prompt_file`). |
 
-## Environment Flags (Full-Duplex Voice)
+## Environment Overrides (Optional)
 
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `OA_VOICE_DUPLEX` | `1` | Enable full-duplex barge-in during `PROCESSING` and `SPEAKING`. Set `0` for half-duplex. |
-| `OA_VOICE_AEC_SOURCE` | `oa_aec_source` | PipeWire source name for echo-cancelled mic capture (auto-falls back to default if missing). |
-| `OA_VOICE_AUDIO_PROFILE` | auto | Force `headset` or `speaker` barge-in thresholds (auto-detected from `@DEFAULT_AUDIO_SINK@`). |
-| `OA_VOICE_SANDBOX` | `false` (in unit) | Sandbox mode passed to agent backends. |
+Environment variables override `config.toml` for one-off runs or systemd drop-ins:
+
+| Variable | `config.toml` Key | Default | Purpose |
+| --- | --- | --- | --- |
+| `OA_VOICE_BACKEND` | `[voice].default_backend` | `codex` | Default voice agent (`codex`, `omp`, `opencode`, `claude`). |
+| `OA_VOICE_FALLBACK_BACKEND` | `[voice].fallback_backend` | `omp` | Fallback when default CLI is unavailable. |
+| `OA_VOICE_MODEL` | `[voice].model` | `""` | Optional model override passed to the agent backend. |
+| `OA_VOICE_TOOLS` | `[voice].tools` | `bash` | Tool list passed to agent backends (`none`, `bash`, etc.). |
+| `OA_VOICE_SANDBOX` | `[voice].sandbox` | `false` | Sandbox mode passed to agent backends. |
+| `OA_VOICE_AUTO_APPROVE` | `[voice].auto_approve` | `false` | Auto-approve agent actions without prompting. |
+| `OA_VOICE_DUPLEX` | `[voice].duplex` | `true` | Full-duplex barge-in during `PROCESSING` and `SPEAKING`. |
+| `OA_VOICE_AEC_SOURCE` | `[voice].aec_source` | `oa_aec_source` | PipeWire AEC source name (falls back to default mic if missing). |
+| `OA_VOICE_AUDIO_PROFILE` | `[voice].audio_profile` | `""` (auto) | Force `headset` or `speaker` barge-in thresholds. |
+| `OA_VOICE_VAD` / `OA_VAD_START_PROB` / `OA_VAD_END_PROB` | `[voice].vad*` | `auto` / `0.65` / `0.48` | VAD engine and probability hysteresis thresholds. |
+| `OA_TTS_HOST` / `OA_TTS_PORT` / `OA_TTS_VOICE` | `[tts].*` | `127.0.0.1` / `8880` / `default` | Phonon TTS server connection and voice. |
+| `OA_LEASE_TTL_SEC` / `OA_LEASE_MIN_MEM_MB` | `[lease].*` | `900` / `2048` | Warm session idle TTL and memory floor. |

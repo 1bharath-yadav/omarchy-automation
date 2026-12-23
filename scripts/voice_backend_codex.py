@@ -54,6 +54,10 @@ class CodexAppServerAdapter:
         sandbox: str | bool = "auto",
         auto_approve: bool = False,
         effort: str = "low",
+        service_tier: str | None = None,
+        approval_policy: str | None = None,
+        ephemeral: bool = False,
+        extra_args: tuple[str, ...] | list[str] = (),
         system_prompt: str | None = None,
         session_store: VoiceSessionStore | None = None,
         oa_session_id: str | None = None,
@@ -68,7 +72,11 @@ class CodexAppServerAdapter:
         self.tools = (tools or "none").strip()
         self.sandbox = sandbox
         self.auto_approve = auto_approve
-        self.effort = effort
+        self.effort = (effort or "low").strip()
+        self.service_tier = (service_tier or "").strip() or None
+        self.approval_policy = (approval_policy or "").strip() or None
+        self.ephemeral = bool(ephemeral)
+        self.extra_args = tuple(str(a) for a in extra_args if str(a).strip())
         self.system_prompt = system_prompt if system_prompt is not None else load_voice_prompt()
         self.session_store = session_store
         self.oa_session_id = oa_session_id
@@ -131,7 +139,7 @@ class CodexAppServerAdapter:
             home = prepare_codex_voice_home(self.codex_home)
             env = {**os.environ, "CODEX_HOME": str(home)}
             self._proc = await self._spawn_fn(
-                self.binary, "app-server", "--listen", "stdio://",
+                self.binary, "app-server", "--listen", "stdio://", *self.extra_args,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -142,7 +150,7 @@ class CodexAppServerAdapter:
             self._stderr_task = asyncio.create_task(_drain_stderr(self._proc.stderr, self._stderr_buf, "codex"))
             await self._rpc_call("initialize", {"clientInfo": {"name": "oa-voice", "version": "1.0.0"}})
             sandbox = normalize_codex_sandbox(self.sandbox, tools=self.tools)
-            approval = "never" if self.auto_approve else "on-request"
+            approval = self.approval_policy or ("never" if self.auto_approve else "on-request")
             common_params: dict[str, Any] = {
                 "approvalPolicy": approval,
                 "sandbox": sandbox,
@@ -150,6 +158,8 @@ class CodexAppServerAdapter:
             }
             if self.model:
                 common_params["model"] = self.model
+            if self.service_tier:
+                common_params["serviceTier"] = self.service_tier
 
             res: dict[str, Any] | None = None
             store = self.session_store
@@ -175,7 +185,7 @@ class CodexAppServerAdapter:
             elif saved_tid and not same_prompt:
                 _log("codex thread prompt/sandbox changed; starting fresh thread to apply new config")
             if res is None:
-                res = await self._rpc_call("thread/start", {"ephemeral": False, **common_params})
+                res = await self._rpc_call("thread/start", {"ephemeral": self.ephemeral, **common_params})
             self._thread_id = str((res.get("thread") or {}).get("id") or "")
             if not self._thread_id:
                 raise BackendError("codex thread/start returned no thread id")
@@ -221,6 +231,8 @@ class CodexAppServerAdapter:
             "input": [{"type": "text", "text": text}],
             "effort": self.effort,
         }
+        if self.service_tier:
+            params["serviceTier"] = self.service_tier
         await self._write_json({"id": rid, "method": "turn/start", "params": params})
         try:
             while True:

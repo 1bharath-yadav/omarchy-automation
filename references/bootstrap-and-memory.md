@@ -1,6 +1,6 @@
 # Bootstrap, Memory & Companion Stack
 
-Read this Tier-3 reference only when setting up a fresh machine, loading/saving user preferences manually, configuring `rules.toml`, or checking companion Omarchy tools.
+Read this Tier-3 reference only when setting up a fresh machine, loading/saving user preferences manually, configuring `config.toml`, or checking companion Omarchy tools.
 
 ## 1. Cross-Session Memory & User Preferences (`~/.agents/`)
 
@@ -16,21 +16,38 @@ If `~/.agents/` was not automatically loaded into your system prompt (e.g., an e
   - Persist new verified user preferences, app quirks, or mistakes:
     `~/.agents/scripts/mem-log --cat <pref|app|mistake|workflow> --scope <global|repo> --rule "<concise rule <=180 chars>" --evidence "<verified proof>"`
 
-## 2. Desktop Policy & Per-App Instructions (`rules.toml`)
+## 2. Unified Configuration (`config.toml`)
 
-Inspect effective runtime policy anytime via `oa safety rules` (`~/.config/omarchy-automation/rules.toml`):
+Inspect effective safety policy anytime via `oa safety rules` (`~/.config/omarchy-automation/config.toml`; falls back to legacy `rules.toml` when `config.toml` is absent). Precedence is `OA_*` env > `[agents.<name>]` > `[voice]` > default. Supported per-agent sections: `[agents.codex]` (`effort`, `service_tier`, `approval_policy`, `sandbox`, `ephemeral`, `extra_args`), `[agents.omp]` (`thinking`, `profile`, `service_tier`, `tools`, `no_context_files`, `no_rules`, `no_skills`, `no_judge`, `no_spotlight`, `session_dir`, `add_dirs`), `[agents.opencode]` (`model`, `effort`, `mode`, `cwd`, `log_level`, `extra_args`), and `[agents.claude]` (`model`, `fallback_model`, `effort`, `bare`, `permission_mode`, `tools`, `allowed_tools`, `disallowed_tools`, `add_dirs`, `persist_sessions`).
 
 ```toml
+[voice]
+default_backend = "codex" # codex | omp | opencode | claude
+fallback_backend = "omp"
+tools = "bash"
+sandbox = "false"
+duplex = true
+
+[tts]
+host = "127.0.0.1"
+port = 8880
+voice = "default"
+
+[lease]
+ttl_sec = 900
+min_mem_mb = 2048
+
+[execution]
+action_speed = "fast" # deliberate | balanced | fast
+
 [gate]
+mode = "smart"
 patterns = ["delete", "remove", "send", "submit", "publish", "purchase", "sudo", "rm -rf"]
 allow_apps = []
 deny_apps = ["1password", "bitwarden", "keepassxc", "polkit-gnome-authentication-agent-1", "pinentry"]
 deny_titles = ["pinentry", "unlock keyring", "polkit agent"]
 strict_exit = false
 prompt_timeout_sec = 30
-
-[execution]
-action_speed = "fast" # deliberate | balanced | fast
 
 # Per-app overrides returned inside `oa observe` as `app_instructions`:
 [apps.genoffice]

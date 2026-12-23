@@ -127,6 +127,96 @@ def test_privacy_zones_and_per_app_rules(tmp_path: Path):
     assert rule.instructions == "Use F2 for cell edits"
 
 
+def test_default_privacy_denylist_blocks_sensitive_without_dev_false_positives():
+    from safety import match_privacy_zone
+
+    pol = load_policy(Path("/nonexistent/config.toml"))
+    # Sensitive apps and OS prompts
+    assert match_privacy_zone(pol, app="hyprpolkitagent", title="") is not None
+    assert match_privacy_zone(pol, app="proton-pass", title="Vault") is not None
+    assert match_privacy_zone(pol, app="electrum", title="wallet") is not None
+    assert match_privacy_zone(pol, app="kitty", title="Enter passphrase for key") is not None
+    # Browser-only sign-in, MFA, checkout, banking, and private browsing
+    assert match_privacy_zone(pol, app="google-chrome", title="Sign in - Google Accounts") is not None
+    assert match_privacy_zone(pol, app="firefox", title="Two-factor authentication") is not None
+    assert match_privacy_zone(pol, app="chromium", title="Stripe Checkout") is not None
+    assert match_privacy_zone(pol, app="google-chrome", title="NetBanking - Example Bank") is not None
+    assert match_privacy_zone(pol, app="google-chrome", title="Docs - Incognito") is not None
+    # Must NOT false-positive on editors, terminals, or developer documentation
+    assert match_privacy_zone(pol, app="kitty", title="nvim auth.py") is None
+    assert match_privacy_zone(pol, app="dev.zed.Zed", title="Checkout - payment_service.py") is None
+    assert match_privacy_zone(pol, app="google-chrome", title="Stripe Billing Docs") is None
+    assert match_privacy_zone(pol, app="google-chrome", title="Fix OAuth token refresh · PR #42") is None
+    assert match_privacy_zone(pol, app="google-chrome", title="How to build a login form") is None
+
+
+def test_workspace_privacy_3tier_mask_and_fractional_scale():
+    import numpy as np
+    from compositor import WindowInfo
+    from safety import (
+        apply_privacy_mask,
+        check_point_privacy,
+        check_workspace_privacy,
+        logical_rect_to_px_rect,
+    )
+
+    pol = load_policy(Path("/nonexistent/config.toml"))
+    # Fractional scale 1.25 on secondary monitor offset (100, 50)
+    px = logical_rect_to_px_rect((200, 150, 400, 300), (100, 50), 1.25, (1920, 1080), pad_px=6)
+    assert px == (119, 119, 631, 506)
+
+    term = WindowInfo("0x1", "kitty", "zsh", "1", True, 768, 0, 768, 864, scale=1.25, monitor_x=0, monitor_y=0, monitor_w=1920, monitor_h=1080)
+    secret_split = WindowInfo("0x2", "keepassxc", "vault.kdbx", "1", False, 0, 0, 768, 864, scale=1.25, monitor_x=0, monitor_y=0, monitor_w=1920, monitor_h=1080)
+    # Full-monitor observe masks the unfocused denied split
+    v_full = check_workspace_privacy(pol, windows=[term, secret_split], full_monitor=True)
+    assert v_full.action == "mask"
+    assert len(v_full.mask_rects) == 1
+    assert any("keepassxc" in r for r in v_full.redacted_windows)
+
+    frame = np.full((1080, 1920, 3), 200, dtype=np.uint8)
+    masked = apply_privacy_mask(frame, v_full.mask_rects)
+    assert int(masked[100, 100].sum()) == 0
+    assert int(masked[100, 1500].sum()) == 600
+
+    # Window-scoped observe on term ignores non-overlapping background tiled split
+    assert check_workspace_privacy(pol, windows=[term, secret_split], target_window=term, full_monitor=False).action == "allow"
+
+    # Floating denied window covering <=50% masks intersection; >50% hard-refuses
+    small_float = WindowInfo("0x3", "google-chrome", "Sign in - Example", "1", False, 800, 100, 200, 200, scale=1.25, floating=True)
+    v_small = check_workspace_privacy(pol, windows=[term, small_float], target_window=term, full_monitor=False)
+    assert v_small.action == "mask"
+    huge_float = WindowInfo("0x4", "1password", "1Password", "1", False, 768, 0, 700, 800, scale=1.25, floating=True)
+    v_huge = check_workspace_privacy(pol, windows=[term, huge_float], target_window=term, full_monitor=False)
+    assert v_huge.action == "deny"
+
+    # Mapped auth layer-shell modal denies everywhere
+    assert check_workspace_privacy(pol, windows=[term], layers=["hyprpolkitagent"], full_monitor=False).action == "deny"
+
+    # Click inside denied rect blocked; click outside allowed
+    assert check_point_privacy(pol, 200, 200, [term, secret_split]) is not None
+    assert check_point_privacy(pol, 1200, 200, [term, secret_split]) is None
+
+
+def test_false_positive_regression_matrix():
+    from safety import match_privacy_zone
+
+    pol = load_policy(Path("/nonexistent/config.toml"))
+    safe_cases = [
+        ("kitty", "nvim oauth_client.py"),
+        ("kitty", "git diff billing/stripe.py"),
+        ("dev.zed.Zed", "login_handler.ts — project"),
+        ("google-chrome", "Stripe Billing Documentation"),
+        ("google-chrome", "OAuth 2.0 RFC 6749 - Google Chrome"),
+        ("google-chrome", "GitHub PR: Fix auth middleware"),
+        ("google-chrome", "Pricing - Acme SaaS"),
+        ("google-chrome", "Tax filing checklist article"),
+        ("google-chrome", "Medical clinic appointment FAQ"),
+        ("google-chrome", "localhost:3000 - dashboard"),
+    ]
+    for app, title in safe_cases:
+        assert match_privacy_zone(pol, app=app, title=title) is None, f"false positive for ({app!r}, {title!r})"
+
+
 def test_match_destructive_pattern_splits_camel_case_ocr():
     from safety import match_destructive_pattern
 

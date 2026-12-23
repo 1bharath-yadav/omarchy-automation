@@ -84,11 +84,16 @@ def capture_with_wait(
     poll_ms: int = 80,
     include_ascii: bool = False,
     crop_spec: str | None = None,
+    mask_rects: tuple[tuple[int, int, int, int], ...] = (),
     abort_event: Any = None,
     interrupt_event: Any = None,
 ) -> tuple[Any, ParseResult, bool]:
     """Capture frame once or poll cheaply by PPM tile hash until change, text, or stability."""
+    from safety import apply_privacy_mask
+
     img = _grab_fast(compositor, win)
+    if mask_rects:
+        img = apply_privacy_mask(img, mask_rects)
     if not wait_change and not wait_text and not until_stable:
         parsed = perception.parse(img, window_key=win.address, app_class=win.app, include_ascii=include_ascii, crop_spec=crop_spec)
         return img, parsed, False
@@ -112,6 +117,8 @@ def capture_with_wait(
         if _stopped(abort_event, interrupt_event):
             break
         cand = _grab_fast(compositor, win)
+        if mask_rects:
+            cand = apply_privacy_mask(cand, mask_rects)
         cand_hashes = tile_hashes(cand)
         changed = dirty_tiles(prev_hashes, cand_hashes)
         if len(changed) > (blink_tiles if until_stable else 0):

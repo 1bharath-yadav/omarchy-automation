@@ -13,8 +13,6 @@ RuntimeDirectoryPreserve=yes
 WorkingDirectory=%h/projects/omarchy-automation
 Environment=HOME=%h
 Environment=PATH=%h/.local/bin:%h/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin
-Environment=OA_VOICE_TOOLS=bash
-Environment=OA_VOICE_SANDBOX=false
 ExecStart=/usr/bin/python3 %h/projects/omarchy-automation/scripts/voice_bridge.py serve
 Restart=on-failure
 RestartSec=2

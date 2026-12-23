@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 import collections
 import json
-import os
 import re
 import struct
 import subprocess
 from dataclasses import dataclass
 from typing import Literal
+
+from oa_config import cfg_bool, cfg_str, load_config
 
 DEFAULT_AEC_SOURCE = "oa_aec_source"
 DEFAULT_TTS_NODE_NAME = "oa-voice-tts"
@@ -156,12 +157,12 @@ class BargeInPolicy:
 
 def duplex_enabled() -> bool:
     """Return True when full-duplex barge-in is enabled (default on)."""
-    return os.environ.get("OA_VOICE_DUPLEX", "1").strip().lower() not in ("0", "false", "no", "off")
+    return cfg_bool(load_config(), "voice", "duplex", True, env="OA_VOICE_DUPLEX")
 
 
 def detect_aec_source(target: str | None = None) -> str | None:
     """Return PipeWire AEC source name if present in the live graph, else None."""
-    want = (target if target is not None else os.environ.get("OA_VOICE_AEC_SOURCE", DEFAULT_AEC_SOURCE)).strip()
+    want = (target if target is not None else cfg_str(load_config(), "voice", "aec_source", DEFAULT_AEC_SOURCE, env="OA_VOICE_AEC_SOURCE")).strip()
     if not want or want.lower() in ("none", "off", "0"):
         return None
     try:
@@ -185,7 +186,7 @@ def detect_aec_source(target: str | None = None) -> str | None:
 
 def detect_output_is_headset() -> bool:
     """Best-effort check whether @DEFAULT_AUDIO_SINK@ is headphones/headset/Bluetooth."""
-    override = os.environ.get("OA_VOICE_AUDIO_PROFILE", "").strip().lower()
+    override = cfg_str(load_config(), "voice", "audio_profile", "", env="OA_VOICE_AUDIO_PROFILE").lower()
     if override in ("headset", "headphones"):
         return True
     if override in ("speaker", "speakers"):

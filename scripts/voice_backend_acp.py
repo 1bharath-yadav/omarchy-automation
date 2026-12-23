@@ -35,6 +35,9 @@ class AcpAdapter:
         name: str = "opencode",
         command: tuple[str, ...] = ("opencode", "acp"),
         cwd: Path | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        mode: str | None = None,
         system_prompt: str | None = None,
         auto_approve: bool = False,
         session_store: VoiceSessionStore | None = None,
@@ -46,7 +49,10 @@ class AcpAdapter:
     ) -> None:
         self.name = name
         self.command = command
-        self.cwd = str(cwd or Path.cwd())
+        self.cwd = str((cwd or Path.cwd()).resolve())
+        self.model = (model or "").strip() or None
+        self.effort = (effort or "").strip() or None
+        self.mode = (mode or "").strip() or None
         self.system_prompt = system_prompt if system_prompt is not None else load_voice_prompt()
         self.auto_approve = auto_approve
         self.session_store = session_store
@@ -163,8 +169,30 @@ class AcpAdapter:
                 raise BackendError(f"{self.name} session/new returned no sessionId")
             self._session_id = sid
             self._save_sid(sid)
+            await self._apply_session_options(sid, res)
             self._settled.set()
             self._aborted = False
+
+    async def _apply_session_options(self, sid: str, session_res: dict[str, Any]) -> None:
+        if self.mode:
+            try:
+                await self._rpc_call("session/set_mode", {"sessionId": sid, "modeId": self.mode})
+            except BackendError as exc:
+                _log(f"{self.name} session/set_mode({self.mode!r}) skipped: {exc}")
+        advertised = {
+            str(opt.get("id") or opt.get("configId") or "")
+            for opt in (session_res.get("configOptions") or [])
+            if isinstance(opt, dict)
+        }
+        for config_id, value in (("model", self.model), ("effort", self.effort)):
+            if not value:
+                continue
+            if config_id == "effort" and advertised and "effort" not in advertised:
+                continue
+            try:
+                await self._rpc_call("session/set_config_option", {"sessionId": sid, "configId": config_id, "value": value})
+            except BackendError as exc:
+                _log(f"{self.name} session/set_config_option({config_id}={value!r}) skipped: {exc}")
 
     async def _handle_permission(self, obj: dict[str, Any]) -> None:
         req_id = obj.get("id")

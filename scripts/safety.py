@@ -1,33 +1,98 @@
-"""Safety policy gate (rules.toml + desktop confirm) and Escx2 / input override watcher."""
+"""Safety policy gate (config.toml / legacy rules.toml + desktop confirm) and Escx2 / input override watcher."""
 
 from __future__ import annotations
 
 import json
-import os
 import re
 import selectors
 import subprocess
 import threading
 import time
-import tomllib
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from gate_policy import GateDecision, evaluate_gate, normalize_gate_mode
+from oa_config import load_raw_config, resolve_config_path
 
 DEFAULT_PATTERNS = ("delete", "remove", "send", "submit", "publish", "purchase", "sudo", "rm -rf")
 DEFAULT_DENY_APPS = (
+    # Password managers & secret vaults
     "1password",
     "bitwarden",
     "keepassxc",
+    "org.keepassxc.keepassxc",
+    "proton pass",
+    "proton-pass",
+    "dashlane",
+    "enpass",
+    "seahorse",
+    "org.gnome.seahorse.application",
+    "kwalletmanager",
+    "org.kde.kwalletmanager",
+    "kwalletd5",
+    "kwalletd6",
+    "buttercup",
+    "nordpass",
+    "keeperpasswordmanager",
+    "pwsafe",
+    "com.belmoussaoui.authenticator",
+    "otpclient",
+    "yubioath-flutter",
+    "yubikey-authenticator",
+    # OS auth, keyring, GPG, SSH & FIDO prompts
     "polkit-gnome-authentication-agent-1",
     "org.kde.polkit-kde-authentication-agent-1",
+    "hyprpolkitagent",
+    "lxqt-policykit-agent",
+    "xfce-polkit",
     "gcr-prompter",
     "pinentry",
+    "pinentry-gtk-2",
+    "pinentry-gnome3",
+    "pinentry-qt",
+    "pinentry-qt5",
+    "pinentry-curses",
+    "ksshaskpass",
+    "ssh-askpass",
+    "x11-ssh-askpass",
+    # Crypto wallets & privacy browsers
+    "electrum",
+    "exodus",
+    "ledger live",
+    "trezor-suite",
+    "monero-wallet-gui",
+    "sparrow",
+    "feather",
+    "tor browser",
 )
-DEFAULT_DENY_TITLES = ("pinentry", "unlock keyring", "polkit agent")
+# Global title regexes (safe on terminals, editors, and browsers).
+DEFAULT_DENY_TITLES = (
+    r"\b(pinentry|unlock\s+keyring|polkit\s+agent|authentication\s+required|enter\s+passphrase|gpg\s+passphrase|ssh\s+passphrase)\b",
+    r"(\s[-—|·]\s|\()(inprivate|incognito|private\s+browsing)\b",
+    r"\b(bitwarden|1password|proton\s+pass|dashlane|lastpass|vaultwarden|metamask|phantom\s+wallet|rabby\s+wallet)\b",
+)
+# Browser-only title regexes to avoid false positives on dev docs/editors (e.g. auth.py, Stripe Billing Docs).
+DEFAULT_DENY_TITLES_BROWSER = (
+    r"(^|\s[-—|·]\s)(sign\s+in|log\s+in|login|single\s+sign[- ]on|authorize\s+application|oauth\s+consent)(\s[-—|·]\s|$)",
+    r"\b(two[- ]factor|2fa|multi[- ]factor|mfa\s+verification|verify\s+your\s+identity|enter\s+(verification|security|one[- ]time)\s+code|recovery\s+codes?|backup\s+codes?|security\s+key|passkey\s+sign[- ]in)\b",
+    r"\b(checkout|complete\s+(your\s+)?payment|payment\s+(details|method)|enter\s+card\s+details|credit\s+card\s+payment|upi\s+payment|razorpay\s+checkout|stripe\s+checkout|paypal\s+checkout|google\s+pay|apple\s+pay)\b",
+    r"\b(online\s+banking|net\s*banking|internet\s+banking|account\s+summary\s+[-—|]\s+.*bank|wire\s+transfer)\b",
+)
+BROWSER_APPS = (
+    "firefox",
+    "zen",
+    "chromium",
+    "google-chrome",
+    "chrome",
+    "brave",
+    "vivaldi",
+    "librewolf",
+    "epiphany",
+    "ladybird",
+)
 ACTION_SPEEDS = ("fast", "balanced", "deliberate")
 VIRTUAL_KEYWORDS = ("ydotool", "uinput", "virtual")
 BUS_VIRTUAL = 0x06
@@ -35,8 +100,7 @@ ESC_CODE = 1
 
 
 def default_rules_path() -> Path:
-    cfg = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
-    return cfg / "omarchy-automation" / "rules.toml"
+    return resolve_config_path()
 
 
 def normalize_action_speed(value: object, *, default: str = "fast") -> str:
@@ -59,6 +123,7 @@ class SafetyPolicy:
     allow_apps: tuple[str, ...] = ()
     deny_apps: tuple[str, ...] = DEFAULT_DENY_APPS
     deny_titles: tuple[str, ...] = DEFAULT_DENY_TITLES
+    deny_titles_browser: tuple[str, ...] = DEFAULT_DENY_TITLES_BROWSER
     allow_commands: tuple[str, ...] = ()
     ask_commands: tuple[str, ...] = ()
     deny_commands: tuple[str, ...] = ()
@@ -71,10 +136,9 @@ class SafetyPolicy:
 
 
 def load_policy(path: Path | None = None) -> SafetyPolicy:
-    target = path or default_rules_path()
+    data, target = load_raw_config(path)
     if not target.is_file():
         return SafetyPolicy(rules_path=target)
-    data = tomllib.loads(target.read_text(encoding="utf-8"))
     gate = data.get("gate", {})
     execution = data.get("execution", {})
     raw_speed = execution.get("action_speed", gate.get("action_speed", "fast"))
@@ -94,6 +158,7 @@ def load_policy(path: Path | None = None) -> SafetyPolicy:
         allow_apps=tuple(str(a).lower() for a in gate.get("allow_apps", ())),
         deny_apps=tuple(str(a).lower() for a in gate.get("deny_apps", DEFAULT_DENY_APPS)),
         deny_titles=tuple(str(t) for t in gate.get("deny_titles", DEFAULT_DENY_TITLES)),
+        deny_titles_browser=tuple(str(t) for t in gate.get("deny_titles_browser", DEFAULT_DENY_TITLES_BROWSER)),
         allow_commands=tuple(str(c).strip() for c in gate.get("allow_commands", ()) if str(c).strip()),
         ask_commands=tuple(str(c).strip() for c in gate.get("ask_commands", ()) if str(c).strip()),
         deny_commands=tuple(str(c).strip() for c in gate.get("deny_commands", ()) if str(c).strip()),
@@ -106,7 +171,188 @@ def load_policy(path: Path | None = None) -> SafetyPolicy:
     )
 
 
-__all__ = ["GateDecision", "SafetyPolicy", "evaluate_gate"]
+@dataclass(frozen=True)
+class PrivacyVerdict:
+    action: str  # "allow" | "mask" | "deny"
+    reason: str = ""
+    mask_rects: tuple[tuple[int, int, int, int], ...] = ()
+    redacted_windows: tuple[str, ...] = ()
+
+
+def logical_rect_to_px_rect(
+    win_rect: tuple[int, int, int, int],
+    origin: tuple[int, int],
+    scale: float,
+    frame_size: tuple[int, int],
+    *,
+    pad_px: int = 6,
+) -> tuple[int, int, int, int] | None:
+    """Convert logical (x, y, w, h) relative to capture origin into padded physical pixel (x1, y1, x2, y2)."""
+    wx, wy, ww, wh = win_rect
+    ox, oy = origin
+    fw, fh = frame_size
+    if ww <= 0 or wh <= 0 or fw <= 0 or fh <= 0:
+        return None
+    sc = max(0.1, float(scale))
+    x1 = max(0, int((wx - ox) * sc) - pad_px)
+    y1 = max(0, int((wy - oy) * sc) - pad_px)
+    x2 = min(fw, int((wx - ox + ww) * sc) + pad_px)
+    y2 = min(fh, int((wy - oy + wh) * sc) + pad_px)
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return (x1, y1, x2, y2)
+
+
+def _rect_intersection(
+    a: tuple[int, int, int, int],
+    b: tuple[int, int, int, int],
+) -> tuple[int, int, int, int] | None:
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    x1, y1 = max(ax, bx), max(ay, by)
+    x2, y2 = min(ax + aw, bx + bw), min(ay + ah, by + bh)
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return (x1, y1, x2 - x1, y2 - y1)
+
+
+def check_workspace_privacy(
+    policy: SafetyPolicy,
+    *,
+    windows: list[Any],
+    layers: list[str] | tuple[str, ...] = (),
+    target_window: Any | None = None,
+    full_monitor: bool = True,
+    pad_px: int = 6,
+) -> PrivacyVerdict:
+    """3-tier workspace privacy check: ALLOW | MASK | DENY."""
+    for ns in layers:
+        if rule := match_privacy_zone(policy, app=str(ns), title=str(ns)):
+            return PrivacyVerdict(action="deny", reason=rule)
+
+    active = target_window if target_window is not None else next((w for w in windows if getattr(w, "focused", False)), None)
+    if active is not None and (rule := match_privacy_zone(policy, app=getattr(active, "app", ""), title=getattr(active, "title", ""))):
+        return PrivacyVerdict(action="deny", reason=rule)
+
+    if not windows:
+        return PrivacyVerdict(action="allow")
+
+    if full_monitor:
+        ref = target_window if target_window is not None else (active or windows[0])
+        origin = (int(getattr(ref, "monitor_x", getattr(ref, "x", 0))), int(getattr(ref, "monitor_y", getattr(ref, "y", 0))))
+        scale = float(getattr(ref, "scale", 1.0) or 1.0)
+        fw = int(getattr(ref, "monitor_w", 0) or round(int(getattr(ref, "w", 0)) * scale))
+        fh = int(getattr(ref, "monitor_h", 0) or round(int(getattr(ref, "h", 0)) * scale))
+        masks: list[tuple[int, int, int, int]] = []
+        redacted: list[str] = []
+        for win in windows:
+            if getattr(win, "hidden", False):
+                continue
+            rule = match_privacy_zone(policy, app=getattr(win, "app", ""), title=getattr(win, "title", ""))
+            if not rule:
+                continue
+            px = logical_rect_to_px_rect(
+                (int(win.x), int(win.y), int(win.w), int(win.h)),
+                origin, scale, (fw, fh), pad_px=pad_px,
+            )
+            if px is not None:
+                masks.append(px)
+                redacted.append(f"{win.app}:{rule}")
+        if masks:
+            return PrivacyVerdict(action="mask", reason=redacted[0], mask_rects=tuple(masks), redacted_windows=tuple(redacted))
+        return PrivacyVerdict(action="allow")
+
+    if target_window is None:
+        return PrivacyVerdict(action="allow")
+
+    t_rect = (int(target_window.x), int(target_window.y), int(target_window.w), int(target_window.h))
+    t_area = max(1, t_rect[2] * t_rect[3])
+    t_scale = float(getattr(target_window, "scale", 1.0) or 1.0)
+    t_frame = (round(t_rect[2] * t_scale), round(t_rect[3] * t_scale))
+    t_addr = str(getattr(target_window, "address", ""))
+    masks = []
+    redacted = []
+    for win in windows:
+        if getattr(win, "hidden", False) or str(getattr(win, "address", "")) == t_addr:
+            continue
+        if not (getattr(win, "floating", False) or getattr(win, "pinned", False)):
+            continue
+        rule = match_privacy_zone(policy, app=getattr(win, "app", ""), title=getattr(win, "title", ""))
+        if not rule:
+            continue
+        ov = _rect_intersection(t_rect, (int(win.x), int(win.y), int(win.w), int(win.h)))
+        if ov is None:
+            continue
+        if (ov[2] * ov[3]) / float(t_area) > 0.50:
+            return PrivacyVerdict(action="deny", reason=f"overlap:{win.app}:{rule}")
+        px = logical_rect_to_px_rect(ov, (t_rect[0], t_rect[1]), t_scale, t_frame, pad_px=pad_px)
+        if px is not None:
+            masks.append(px)
+            redacted.append(f"{win.app}:{rule}")
+    if masks:
+        return PrivacyVerdict(action="mask", reason=redacted[0], mask_rects=tuple(masks), redacted_windows=tuple(redacted))
+    return PrivacyVerdict(action="allow")
+
+
+def apply_privacy_mask(img: Any, mask_rects: tuple[tuple[int, int, int, int], ...] | list[tuple[int, int, int, int]]) -> Any:
+    """Fill each (x1, y1, x2, y2) physical pixel rect with solid #000000 in memory."""
+    if not mask_rects:
+        return img
+    if hasattr(img, "shape") and hasattr(img, "copy"):
+        out = img.copy()
+        h, w = out.shape[:2]
+        for x1, y1, x2, y2 in mask_rects:
+            out[max(0, y1) : min(h, y2), max(0, x1) : min(w, x2)] = 0
+        return out
+    from PIL import ImageDraw
+
+    out = img.copy()
+    draw = ImageDraw.Draw(out)
+    for x1, y1, x2, y2 in mask_rects:
+        draw.rectangle([x1, y1, x2, y2], fill=(0, 0, 0))
+    return out
+
+
+def point_in_denied_rect(x: float, y: float, rects: tuple[tuple[int, int, int, int], ...] | list[tuple[int, int, int, int]]) -> bool:
+    return any(x1 <= x <= x2 and y1 <= y <= y2 for x1, y1, x2, y2 in rects)
+
+
+def check_point_privacy(
+    policy: SafetyPolicy,
+    x: float,
+    y: float,
+    windows: list[Any],
+    *,
+    pad_logical: int = 6,
+) -> str | None:
+    """Return matched rule if logical point (x, y) falls inside any visible denied window rect."""
+    for win in windows:
+        if getattr(win, "hidden", False):
+            continue
+        rule = match_privacy_zone(policy, app=getattr(win, "app", ""), title=getattr(win, "title", ""))
+        if not rule:
+            continue
+        if (win.x - pad_logical) <= x <= (win.x + win.w + pad_logical) and (win.y - pad_logical) <= y <= (win.y + win.h + pad_logical):
+            return f"{win.app}:{rule}"
+    return None
+
+
+__all__ = [
+    "GateDecision",
+    "PrivacyVerdict",
+    "SafetyPolicy",
+    "apply_privacy_mask",
+    "check_point_privacy",
+    "check_workspace_privacy",
+    "evaluate_gate",
+    "logical_rect_to_px_rect",
+    "point_in_denied_rect",
+]
+
+
+def is_browser_app(app: str) -> bool:
+    low = app.strip().lower()
+    return bool(low) and any(tok in low for tok in BROWSER_APPS)
 
 
 def match_privacy_zone(policy: SafetyPolicy, *, app: str = "", title: str = "") -> str | None:
@@ -119,6 +365,10 @@ def match_privacy_zone(policy: SafetyPolicy, *, app: str = "", title: str = "") 
         for pat in policy.deny_titles:
             if pat and re.search(pat, title, flags=re.IGNORECASE):
                 return f"title:{pat}"
+        if is_browser_app(low_app):
+            for pat in policy.deny_titles_browser:
+                if pat and re.search(pat, title, flags=re.IGNORECASE):
+                    return f"title:{pat}"
     return None
 
 

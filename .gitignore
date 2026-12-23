@@ -6,3 +6,5 @@ __pycache__/
 .coverage
 *.tmp.*
 .artifacts/
+native/gen/
+native/oa_capture

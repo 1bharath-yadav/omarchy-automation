@@ -28,6 +28,7 @@ from rpc_client import (
     start_daemon_background,
     stop_daemon,
 )
+from stream_cli import handle_stream, register_stream_parser
 from version import VERSION
 
 DESCRIPTION = "Discover Omarchy routes and run non-AT-SPI grounded desktop actions with safety gates."
@@ -121,6 +122,7 @@ def _parser() -> argparse.ArgumentParser:
     register_observe_parser(sub, AxiParser)
     register_act_parser(sub, AxiParser, _add_act_target_flags)
     register_annotate_parser(sub, AxiParser, _add_act_target_flags)
+    register_stream_parser(sub, AxiParser)
 
     safety = sub.add_parser("safety", help="inspect safety rules and abort watcher", allow_abbrev=False)
     saf_sub = safety.add_subparsers(dest="safety_cmd", parser_class=AxiParser)
@@ -383,13 +385,17 @@ def _annotate(args: argparse.Namespace) -> int:
     return handle_annotate(args, rpc_call_fn=rpc_call, emit_error_fn=emit_error, emit_result_fn=emit_result, daemon_err_cls=DaemonUnavailableError, rpc_err_cls=RpcCallError)
 
 
+def _stream(args: argparse.Namespace) -> int:
+    return handle_stream(args, rpc_call_fn=rpc_call, emit_error_fn=emit_error, emit_result_fn=emit_result, daemon_err_cls=DaemonUnavailableError, rpc_err_cls=RpcCallError)
+
+
 def _safety(args: argparse.Namespace) -> int:
     if args.safety_cmd == "rules":
         from safety import load_policy
 
         pol = load_policy()
         apps_summary = {k: {"speed": v.speed, "instructions": v.instructions} for k, v in pol.app_rules.items()}
-        emit_result({"rules_path": str(pol.rules_path), "strict_exit": pol.strict_exit, "prompt_timeout_sec": pol.prompt_timeout_sec, "action_speed": pol.action_speed, "patterns": list(pol.patterns), "allow_apps": list(pol.allow_apps), "deny_apps": list(pol.deny_apps), "deny_titles": list(pol.deny_titles), "app_rules": apps_summary}, root_name="rules", as_json=args.json)
+        emit_result({"rules_path": str(pol.rules_path), "strict_exit": pol.strict_exit, "prompt_timeout_sec": pol.prompt_timeout_sec, "action_speed": pol.action_speed, "patterns": list(pol.patterns), "allow_apps": list(pol.allow_apps), "deny_apps": list(pol.deny_apps), "deny_titles": list(pol.deny_titles), "deny_titles_browser": list(pol.deny_titles_browser), "app_rules": apps_summary}, root_name="rules", as_json=args.json)
         return 0
     if args.safety_cmd != "status":
         emit_error("safety subcommand required (status|rules)", as_json=args.json, help_cmd="omarchy-automation safety --help")
@@ -525,7 +531,7 @@ def main(argv: list[str] | None = None) -> int:
     if not argv or argv == ["--json"]:
         return _home(argv == ["--json"])
     args = parser.parse_args(argv)
-    dispatch = {"commands": _list, "run": _run, "windows": _windows, "workspace": _workspace, "window": _window, "observe": _observe, "act": _act, "annotate": _annotate, "safety": _safety, "daemon": _daemon, "audit": _audit, "setup": _setup}
+    dispatch = {"commands": _list, "run": _run, "windows": _windows, "workspace": _workspace, "window": _window, "observe": _observe, "act": _act, "annotate": _annotate, "stream": _stream, "safety": _safety, "daemon": _daemon, "audit": _audit, "setup": _setup}
     handler = dispatch.get(args.command)
     return handler(args) if handler else (parser.print_help(sys.stdout) or 0)
 

@@ -18,7 +18,9 @@ from pathlib import Path
 from typing import Any
 
 from audit_macro import build_audit_step
+from capture_client import create_capture_client
 from compositor import CompositorError, HyprlandCompositor, WindowInfo, image_px_to_logical
+from frame_stream import RingBuffer, StreamSampler, load_stream_config
 from grounding_layout import DetectedElement, cell_bounds, save_crop
 from hud_client import HudClient
 from input_exec import InputExecutionError, InputExecutor, verify_window_bounds
@@ -28,7 +30,11 @@ from perception import PerceptionEngine, dirty_tiles, tile_hashes
 from run_engine import _compact_elements, execute_run
 from safety import (
     AbortWatcher,
+    PrivacyVerdict,
     SafetyPolicy,
+    apply_privacy_mask,
+    check_point_privacy,
+    check_workspace_privacy,
     confirm_desktop_action,
     evaluate_gate,
     load_policy,
@@ -122,6 +128,57 @@ class AutomationService:
         self._frames: dict[str, FrameSnapshot] = {}
         self._last_frame_id: str | None = None
         self._last_observe_ts = 0.0
+        self.stream_buffer = RingBuffer(load_stream_config())
+        self.stream_sampler = StreamSampler(
+            self.stream_buffer,
+            capture_client_factory=lambda: create_capture_client(self.compositor),
+            monitor_fn=lambda: next((m for m in self.compositor.monitors() if m.focused), self.compositor.monitors()[0]),
+            privacy_fn=lambda: self._workspace_privacy(None, full_monitor=True),
+        )
+
+    def _workspace_privacy(self, target: WindowInfo | None, *, full_monitor: bool = False) -> PrivacyVerdict:
+        ws_fn = getattr(self.compositor, "list_workspace_windows", None)
+        layer_fn = getattr(self.compositor, "list_mapped_layers", None)
+        if not callable(ws_fn):
+            if target is not None and (rule := match_privacy_zone(self.policy, app=target.app, title=target.title)):
+                return PrivacyVerdict(action="deny", reason=rule)
+            return PrivacyVerdict(action="allow")
+        try:
+            ws_wins = ws_fn(target.workspace if target is not None and target.workspace else None)
+            layers = layer_fn() if callable(layer_fn) else ()
+        except CompositorError:
+            if target is not None and (rule := match_privacy_zone(self.policy, app=target.app, title=target.title)):
+                return PrivacyVerdict(action="deny", reason=rule)
+            return PrivacyVerdict(action="allow")
+        return check_workspace_privacy(
+            self.policy,
+            windows=ws_wins,
+            layers=layers,
+            target_window=target,
+            full_monitor=full_monitor,
+        )
+
+    def _reuse_stream_frame(self, win: WindowInfo, *, max_age_ms: float = 750.0) -> tuple[Any, float] | None:
+        if not self.stream_buffer.config.enabled:
+            return None
+        latest = self.stream_buffer.latest_if_fresh(max_age_ms=max_age_ms)
+        if latest is None or abs(latest.scale - float(win.scale or 1.0)) > 1e-3:
+            return None
+        sc = float(win.scale or 1.0)
+        age_ms = round(max(0.0, (time.monotonic() - latest.ts) * 1000.0), 1)
+        if not win.address:
+            exp_w = int(win.monitor_w or round(win.w * sc))
+            exp_h = int(win.monitor_h or round(win.h * sc))
+            if latest.w == exp_w and latest.h == exp_h:
+                return latest.rgb, age_ms
+            return None
+        x1 = round((win.x - win.monitor_x) * sc)
+        y1 = round((win.y - win.monitor_y) * sc)
+        x2 = x1 + round(win.w * sc)
+        y2 = y1 + round(win.h * sc)
+        if 0 <= x1 < x2 <= latest.w and 0 <= y1 < y2 <= latest.h:
+            return latest.rgb[y1:y2, x1:x2], age_ms
+        return None
 
     def maybe_unload_models(self, now: float | None = None) -> bool:
         if self.model_ttl_sec <= 0:
@@ -146,6 +203,7 @@ class AutomationService:
     def handle(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         if method in ("observe", "act", "annotate", "steer"):
             touch_lease()
+            self.stream_sampler.touch()
         if method == "windows":
             wins = [w.to_dict() for w in self.compositor.list_windows()]
             out: dict[str, Any] = {"count": len(wins), "total": len(wins), "windows": wins}
@@ -170,6 +228,30 @@ class AutomationService:
                 "strict_exit": self.policy.strict_exit,
                 "action_speed": self.policy.action_speed,
                 "audit_path": str(self.audit.path),
+            }
+        if method == "stream_status":
+            self.stream_sampler.touch()
+            return {**self.stream_buffer.status(), "sampling": self.stream_sampler.is_running()}
+        if method == "stream_timeline":
+            self.stream_sampler.touch()
+            last_sec = float(params.get("last_sec") or 6.0)
+            items = self.stream_buffer.timeline(last_sec=last_sec)
+            return {"last_sec": last_sec, "count": len(items), "items": items}
+        if method == "stream_strip":
+            self.stream_sampler.touch()
+            last_sec = float(params.get("last_sec") or 6.0)
+            grid = str(params.get("grid") or "").strip() or None
+            out_raw = params.get("out")
+            out_path = Path(str(out_raw)).expanduser() if out_raw else None
+            try:
+                data, meta = self.stream_buffer.render_contact_sheet(last_sec=last_sec, grid=grid, out_path=out_path)
+            except ValueError as exc:
+                raise InputExecutionError("stream_empty", str(exc)) from exc
+            return {
+                "grid": grid or self.stream_buffer.config.strip_grid,
+                "bytes": len(data),
+                "out": str(out_path) if out_path else "",
+                "tiles": meta,
             }
         if method == "abort":
             was_busy = self._act_lock.locked()
@@ -240,11 +322,17 @@ class AutomationService:
                     win = self.compositor.active_monitor_window()
                 else:
                     win = self.compositor.resolve_window(None)
-            if deny_rule := match_privacy_zone(self.policy, app=win.app, title=win.title):
-                self.audit.log("privacy_block", app=win.app, action="observe", status="denied", target=win.title[:120], rule=deny_rule, window=win.address)
-                raise InputExecutionError("denied_privacy_zone", f"blocked by privacy rule {deny_rule!r}")
+            is_full_monitor = not bool(win.address)
+            verdict = self._workspace_privacy(win, full_monitor=is_full_monitor)
+            if verdict.action == "deny":
+                self.audit.log("privacy_block", app=win.app, action="observe", status="denied", target=win.title[:120], rule=verdict.reason, window=win.address)
+                raise InputExecutionError("denied_privacy_zone", f"blocked by privacy rule {verdict.reason!r}")
             if req_win and self._ensure_visible_focus(win):
                 win = self.compositor.resolve_window(win.address)
+                verdict = self._workspace_privacy(win, full_monitor=not bool(win.address))
+                if verdict.action == "deny":
+                    self.audit.log("privacy_block", app=win.app, action="observe", status="denied", target=win.title[:120], rule=verdict.reason, window=win.address)
+                    raise InputExecutionError("denied_privacy_zone", f"blocked by privacy rule {verdict.reason!r}")
             has_layer_fn = getattr(self.compositor, "has_layer", None)
             if not params.get("with_overlays") and callable(has_layer_fn) and has_layer_fn("wayscriber"):
                 subprocess.run(["wayscriber", "--daemon-toggle"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=0.6)
@@ -264,6 +352,8 @@ class AutomationService:
                 finally:
                     if callable(mask_fn):
                         mask_fn(False)
+                if verdict.mask_rects:
+                    img = apply_privacy_mask(img, verdict.mask_rects)
                 pil_img = img if isinstance(img, Image.Image) else Image.fromarray(img, mode="RGB")
                 cached = next((f for f in reversed(list(self._frames.values())) if f.window.address == win.address), None)
                 center = PerceptionEngine._resolve_crop_center(crop_spec, cached.elements if cached else [], *pil_img.size)
@@ -280,20 +370,39 @@ class AutomationService:
                     "crop_path": crop_path,
                     "latency_ms": round((time.perf_counter_ns() - t_start) / 1_000_000.0, 1),
                 }
+                if verdict.redacted_windows:
+                    out["redacted_windows"] = list(verdict.redacted_windows)
                 if consume_steering and (note := self.steering.consume()):
                     out["steering_note"] = note
                 return out
             wait_change = bool(params.get("wait_change", False))
             wait_text = params.get("wait_text")
             until_stable = bool(params.get("until_stable", False))
-            img, parsed, timed_out = capture_with_wait(
-                self.compositor, self.perception, win,
-                wait_change=wait_change, wait_text=wait_text, until_stable=until_stable,
-                stable_ms=int(params.get("stable_ms") or 300), blink_tiles=int(params.get("blink_tiles") or 1),
-                timeout_ms=int(params.get("timeout_ms") or 2500), poll_ms=int(params.get("poll_ms") or 80),
-                include_ascii=bool(params.get("ascii", False)), crop_spec=params.get("crop"),
-                abort_event=abort_event, interrupt_event=interrupt_event,
+            reused = (
+                self._reuse_stream_frame(win)
+                if not (wait_change or wait_text or until_stable or params.get("fresh") or params.get("with_overlays") or hid_wayscriber)
+                else None
             )
+            stream_age_ms: float | None = None
+            if reused is not None:
+                img, stream_age_ms = reused
+                if verdict.mask_rects:
+                    img = apply_privacy_mask(img, verdict.mask_rects)
+                parsed = self.perception.parse(
+                    img, window_key=win.address, app_class=win.app,
+                    include_ascii=bool(params.get("ascii", False)), crop_spec=params.get("crop"),
+                )
+                timed_out = False
+            else:
+                img, parsed, timed_out = capture_with_wait(
+                    self.compositor, self.perception, win,
+                    wait_change=wait_change, wait_text=wait_text, until_stable=until_stable,
+                    stable_ms=int(params.get("stable_ms") or 300), blink_tiles=int(params.get("blink_tiles") or 1),
+                    timeout_ms=int(params.get("timeout_ms") or 2500), poll_ms=int(params.get("poll_ms") or 80),
+                    include_ascii=bool(params.get("ascii", False)), crop_spec=params.get("crop"),
+                    mask_rects=verdict.mask_rects,
+                    abort_event=abort_event, interrupt_event=interrupt_event,
+                )
             icons_learned = 0
             if params.get("learn_icons") and win.address:
                 from grounding_layout import enrich_neighbors, render_ascii_map
@@ -338,6 +447,11 @@ class AutomationService:
                 self._frames.pop(next(iter(self._frames)), None)
 
             out = build_observe_response(win, frame_id, parsed, params)
+            if verdict.redacted_windows:
+                out["redacted_windows"] = list(verdict.redacted_windows)
+            if stream_age_ms is not None:
+                out["stream_reused"] = True
+                out["stream_age_ms"] = stream_age_ms
             if params.get("learn_icons"):
                 out["icons_learned"] = icons_learned
             out["latency_ms"] = round((time.perf_counter_ns() - t_start) / 1_000_000.0, 1)
@@ -434,6 +548,17 @@ class AutomationService:
         from_xy, _ = self._resolve_spec(snap=snap, spec=params.get("from"))
         to_xy, _ = self._resolve_spec(snap=snap, spec=params.get("to"))
 
+        ws_fn = getattr(self.compositor, "list_workspace_windows", None)
+        if callable(ws_fn):
+            try:
+                ws_wins = ws_fn(cur_win.workspace if cur_win is not None and cur_win.workspace else None)
+            except CompositorError:
+                ws_wins = []
+            for pt in (target_xy, from_xy, to_xy):
+                if pt is not None and (hit := check_point_privacy(self.policy, pt[0], pt[1], ws_wins)):
+                    self.audit.log("privacy_block", app=cur_win.app if cur_win else "", action=action, status="denied", target=f"{pt[0]},{pt[1]}", rule=hit, window=win_addr or "")
+                    return self.apply_strict({"status": "denied_privacy_zone", "window": win_addr or "", "matched_rule": hit})
+
         if cur_win is not None:
             self._ensure_visible_focus(cur_win)
 
@@ -495,15 +620,20 @@ class AutomationService:
 
         pre_hashes: list[str] | None = None
         if cur_win is not None:
-            try:
-                pre_hashes = tile_hashes(_grab_fast(self.compositor, cur_win))
-            except (CompositorError, OSError):
-                pre_hashes = None
+            reused_pre = self._reuse_stream_frame(cur_win)
+            if reused_pre is not None:
+                pre_hashes = tile_hashes(reused_pre[0])
+            else:
+                try:
+                    pre_hashes = tile_hashes(_grab_fast(self.compositor, cur_win))
+                except (CompositorError, OSError):
+                    pre_hashes = None
 
         if manage_watcher:
             self.watcher.begin_run(expected_cursor=target_xy or from_xy)
         elif target_xy or from_xy:
             self.watcher.set_expected_cursor(target_xy or from_xy)  # type: ignore[arg-type]
+        t_action = time.monotonic()
         try:
             if action == "type" and params.get("guard") and not params.get("raw"):
                 if target_xy is None or cur_win is None:
@@ -551,6 +681,10 @@ class AutomationService:
             except (CompositorError, OSError):
                 pass
         res["window"] = win_addr or ""
+        if self.stream_buffer.config.enabled:
+            bracket = self.stream_buffer.pin_bracket(t_action)
+            if any(bracket.get(k) is not None for k in ("t_before", "t_immediate", "t_settled")):
+                res["stream_bracket"] = bracket
         step_spec = (
             build_audit_step(action=action, params=params, target_xy=target_xy, from_xy=from_xy, to_xy=to_xy, key_val=key_val, speed=speed)
             if res.get("status") == "ok" else None
@@ -685,6 +819,7 @@ def serve_forever(sock_path: Path | None = None, service: AutomationService | No
         server.serve_forever(poll_interval=0.25)
     finally:
         stop_event.set()
+        svc.stream_sampler.stop()
         svc.hud.close()
         svc.watcher.stop()
         server.server_close()
