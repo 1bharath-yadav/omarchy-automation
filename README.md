@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="./assets/brand-tesseract.svg" width="148" height="148" alt="omarchy-automation animated 4D tesseract" />
+
 # Omarchy Automation
 
 **System 1 for your OS — local desktop control for AI agents on Omarchy.**
