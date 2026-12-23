@@ -54,6 +54,7 @@ tools = "bash"
 sandbox = "false"
 auto_approve = false
 duplex = true
+earcon = true               # 50ms local chime on VAD speech endpoint
 aec_source = "oa_aec_source"
 audio_profile = ""          # auto | headset | speaker
 vad = "auto"                # auto | rms

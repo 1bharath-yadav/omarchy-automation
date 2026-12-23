@@ -75,6 +75,7 @@ Environment variables override `config.toml` for one-off runs or systemd drop-in
 | `OA_VOICE_SANDBOX` | `[voice].sandbox` | `false` | Sandbox mode passed to agent backends. |
 | `OA_VOICE_AUTO_APPROVE` | `[voice].auto_approve` | `false` | Auto-approve agent actions without prompting. |
 | `OA_VOICE_DUPLEX` | `[voice].duplex` | `true` | Full-duplex barge-in during `PROCESSING` and `SPEAKING`. |
+| `OA_VOICE_EARCON` | `[voice].earcon` | `true` | Play a soft `50 ms` local chime when TEN-VAD endpoints speech. |
 | `OA_VOICE_AEC_SOURCE` | `[voice].aec_source` | `oa_aec_source` | PipeWire AEC source name (falls back to default mic if missing). |
 | `OA_VOICE_AUDIO_PROFILE` | `[voice].audio_profile` | `""` (auto) | Force `headset` or `speaker` barge-in thresholds. |
 | `OA_VOICE_VAD` / `OA_VAD_START_PROB` / `OA_VAD_END_PROB` | `[voice].vad*` | `auto` / `0.65` / `0.48` | VAD engine and probability hysteresis thresholds. |

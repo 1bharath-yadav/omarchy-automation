@@ -269,3 +269,27 @@ def test_acp_apply_session_options_skips_unadvertised_effort() -> None:
         ("session/set_mode", {"sessionId": "sid-1", "modeId": "voice"}),
         ("session/set_config_option", {"sessionId": "sid-1", "configId": "model", "value": "p/m"}),
     ]
+
+
+def test_earcon_pcm_shape_and_config_toggle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import struct
+
+    from voice_tts import build_earcon_pcm
+
+    pcm = build_earcon_pcm()
+    assert len(pcm) == 2400  # 50 ms @ 24 kHz s16le mono
+    vals = struct.unpack(f"<{len(pcm) // 2}h", pcm)
+    assert vals[0] == 0 and vals[-1] == 0
+    assert 0 < max(abs(v) for v in vals) <= 3277
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.delenv("OA_VOICE_EARCON", raising=False)
+    cfg_dir = tmp_path / "omarchy-automation"
+    cfg_dir.mkdir()
+    (cfg_dir / "config.toml").write_text("[voice]\nearcon = false\n", encoding="utf-8")
+    b1 = VoiceBridge(transcribe_fn=lambda _p: (0, "", ""))
+    assert b1._earcon_enabled is False
+
+    monkeypatch.setenv("OA_VOICE_EARCON", "1")
+    b2 = VoiceBridge(transcribe_fn=lambda _p: (0, "", ""))
+    assert b2._earcon_enabled is True

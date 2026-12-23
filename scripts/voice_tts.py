@@ -7,6 +7,7 @@ import asyncio
 import json
 import math
 import re
+import struct
 import sys
 import time
 from collections.abc import Awaitable, Callable
@@ -488,3 +489,54 @@ async def query_default_sink_mute() -> tuple[str | None, bool]:
 
 async def set_sink_mute(sink_id: str, muted: bool) -> None:
     await _run_capture("wpctl", "set-mute", sink_id, "1" if muted else "0")
+
+
+def build_earcon_pcm(
+    *,
+    freq_hz: float = 660.0,
+    duration_ms: float = 50.0,
+    amplitude: float = 0.10,
+    sample_rate: int = PCM_RATE,
+) -> bytes:
+    """Synthesize a soft, click-free 50 ms s16le mono acknowledgment chime (zero audio files)."""
+    n_samples = max(1, round(sample_rate * duration_ms / 1000.0))
+    fade_in = max(1, round(sample_rate * 0.005))
+    samples = array.array("h")
+    peak = max(0.0, min(1.0, amplitude)) * 32767.0
+    for i in range(n_samples):
+        if i == 0 or i == n_samples - 1:
+            env = 0.0
+        elif i < fade_in:
+            env = i / float(fade_in)
+        else:
+            frac = (i - fade_in) / float(max(1, n_samples - 1 - fade_in))
+            env = 0.5 * (1.0 + math.cos(math.pi * frac))
+        val = round(peak * env * math.sin(2.0 * math.pi * freq_hz * i / float(sample_rate)))
+        samples.append(max(-32768, min(32767, val)))
+    return struct.pack(f"<{len(samples)}h", *samples)
+
+
+_EARCON_PCM = build_earcon_pcm()
+
+
+async def play_earcon(pcm: bytes | None = None) -> bool:
+    """Play the local acknowledgment earcon non-blockingly via pw-play; never raises."""
+    payload = _EARCON_PCM if pcm is None else pcm
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "pw-play",
+            "--raw",
+            "--rate", str(PCM_RATE),
+            "--format", PCM_FORMAT,
+            "--channels", str(PCM_CHANNELS),
+            "--media-role", "Notification",
+            "-P", '{ "node.name": "oa-voice-earcon" }',
+            "-",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await asyncio.wait_for(proc.communicate(payload), timeout=0.6)
+        return proc.returncode == 0
+    except (OSError, TimeoutError):
+        return False

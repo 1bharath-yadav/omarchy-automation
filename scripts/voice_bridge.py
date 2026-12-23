@@ -40,6 +40,7 @@ from voice_tts import (
     DEFAULT_TTS_VOICE,
     PcmSpeaker,
     SentenceChunker,
+    play_earcon,
     terminate_proc,
 )
 from voice_vad import run_hex_transcribe, run_persistent_mic_vad, write_wav_file
@@ -83,6 +84,7 @@ class VoiceBridge:
         self._wake_fn = wake_fn or (lambda: asyncio.to_thread(wake_lease))
         self._touch_fn = touch_fn or (lambda: asyncio.to_thread(touch_lease))
         self._hud_enabled = transcribe_fn is None
+        self._earcon_enabled = cfg_bool(cfg, "voice", "earcon", True, env="OA_VOICE_EARCON")
         self.state = "IDLE"
         self.turn_id = 0
         self.backend_name = cfg_str(cfg, "voice", "default_backend", "codex", env="OA_VOICE_BACKEND").lower()
@@ -246,6 +248,8 @@ class VoiceBridge:
         self.turn_id += 1
         my_turn = self.turn_id
         self._set_state("PROCESSING")
+        if self._hud_enabled and self._earcon_enabled:
+            self._spawn_bg(play_earcon())
         self._active_turn_task = asyncio.create_task(self._process_utterance(pcm, my_turn))
 
     async def _go_idle(self) -> None:
