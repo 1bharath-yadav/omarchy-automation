@@ -2,8 +2,7 @@
 
 # Omarchy Automation
 
-**Skydive, but as an AI agent skill for Omarchy.**  
-**Harness is built in but model decides performance.**
+**System 1 for your OS — local desktop control for AI agents on Omarchy.**
 
 <p>
   <a href="https://archlinux.org"><img src="https://img.shields.io/badge/Arch_Linux-1793D1?style=flat-square&logo=archlinux&logoColor=white" alt="Arch Linux" /></a>
@@ -14,70 +13,44 @@
 </p>
 
 <p>
-  <a href="https://youtu.be/gY4mydRAJ5w"><img src="https://img.shields.io/badge/Watch_6--Min_Demo-FF0000?style=for-the-badge&logo=youtube&logoColor=white" alt="Watch 6-Min Demo" /></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/Quick_Start-10B981?style=for-the-badge&logo=gnubash&logoColor=white" alt="Quick Start" /></a>
 </p>
 
 <p>
-  <a href="#demo">Demo</a> •
   <a href="#comparison">Comparison</a> •
   <a href="#quick-start">Quick Start</a> •
   <a href="#core-loop">Core Loop</a> •
-  <a href="#architecture">Architecture</a> •
+  <a href="#how-it-works">How It Works</a> •
   <a href="#safety">Safety</a> •
-  <a href="#benchmarks">Benchmarks</a>
+  <a href="#benchmarks">Benchmarks</a> •
+  <a href="#design-docs">Design Docs</a>
 </p>
-
-<br />
-
-<a id="demo" href="https://youtu.be/gY4mydRAJ5w">
-  <img src="https://img.youtube.com/vi/gY4mydRAJ5w/maxresdefault.jpg" alt="Watch Omarchy Automation — 6-Minute Live Showcase" width="840" />
-</a>
 
 </div>
 
 ---
 
-Local-first Linux & Hyprland desktop control CLI (`oa` / `omarchy-automation`) for AI agents. Grounds any window using **parallel OpenVINO CPU `PP-OCRv4` + GPU `OmniParser v2 icon_detect` + `icons.db` (`--learn-icons`) + SigLIP 2 fallback + `4x` `dirty_crops` + scroll fast path**, previews intent via **Wayscriber**, and hands control back immediately on **`Esc`×2** — **no AT-SPI, no cloud VLM, no raw `hyprctl` guesswork.**
-
-<details>
-<summary><b>📺 6-Minute Live Showcase Chapters (1080p60, −14.7 LUFS)</b></summary>
-
-| Time | Workflow | What Runs Live |
-| :---: | :--- | :--- |
-| `00:00` | Intro | Overview & visual language |
-| `00:03` | Calendar | `Alt+A` Spotlight → saved invite |
-| `00:22` | Spreadsheet | GenOffice 12-row SaaS P&L (`$296,020` rev · `73.5%` margin) |
-| `00:45` | Live 3D Teaching | Qt 6 QML Raspberry Pi 5 exploded teardown |
-| `02:09` | Live Whiteboard | BSD Conjecture from a blank canvas |
-| `03:31` | Audacity Tutorial | Fade Out, Hall Reverb & `Ctrl+Z` dry/wet compare |
-| `04:41` | Safety & Override | Confirm gates & `Esc`×2 instant stop |
-| `05:00` | Multi-App Dev | `Alt+A` → `Kitty/tmux/agy` ↔ `Claude Desktop` relay + 4-app Hyprland layouts |
-| `05:52` | Recap | Key workflows side by side |
-
-</details>
+`omarchy-automation` (`oa`) lets an AI agent — or your voice — see what is on your Omarchy screen, click, type, and draw directly inside desktop apps, ask permission before risky steps, and hand control back the moment you tap `Esc` twice or move your mouse. Screen reading and privacy rules run locally on your machine, and direct CLIs or MCP tools are preferred whenever a structured route already exists.
 
 ---
 
 <a id="comparison"></a>
-## Why Not AT-SPI or Cloud Agents?
+## Why `omarchy-automation`?
 
-| Capability | `omarchy-automation` | OpenAI Skydive | Cloud VLM Agents | AT-SPI / DOM |
-| :--- | :---: | :---: | :---: | :---: |
-| **100% local execution** | OpenVINO + RapidOCR | Cloud | Cloud | Local |
-| **Works on canvas / non-AT-SPI** | Vision + `dHash` | Vision | Vision | Fails |
-| **Incremental diffing** | `16×9` `xxhash` + `4x` `dirty_crops` | Video stream | Full frames | DOM events |
-| **Visual intent overlay** | Wayscriber click-through | Built-in | Rarely | None |
-| **Kill-switch & gates** | `Esc`×2 `evdev` + `rules.toml` | Built-in | Basic | Script-only |
-| **Token output format** | Compact `TOON` / `--json` | Proprietary | JSON / text | Verbose trees |
+| Capability | `omarchy-automation` | Cloud Computer-Use Agents | Accessibility-Tree Tools |
+| :--- | :---: | :---: | :---: |
+| **Runs locally** | Yes (no screenshot streaming) | No (cloud vision) | Yes |
+| **Works in any visual app or canvas** | Yes | Yes | Often fails |
+| **Shows live guides on screen** | Yes (click-through overlays) | Rarely | No |
+| **Approval gates & instant takeover** | Built in (`Esc`×2 or move mouse) | Basic | Script-only |
+| **Agent-friendly output** | Compact, structured text | Verbose JSON / images | Large element trees |
 
 ---
 
 <a id="quick-start"></a>
 ## Quick Start
 
-> [!NOTE]
-> Requires **Arch Linux + Hyprland (Omarchy)**, `uv` (Python `3.12`/`3.13`), `ydotool`, `wtype`, `grim`, and `wl-clipboard`. Install `intel-compute-runtime` and `level-zero-loader` for Intel Iris Xe FP16 on OpenVINO `GPU`.
+Requires **Arch Linux + Hyprland (Omarchy)**.
 
 ```sh
 git clone https://github.com/1bharath-yadav/omarchy-automation.git
@@ -87,7 +60,7 @@ cd omarchy-automation
 omarchy-automation setup --check
 ```
 
-See [docs/INSTALL.md](docs/INSTALL.md) for the complete manifest of installed systemd units, PipeWire AEC3 echo-cancel config, plugin/skill symlinks, and full-duplex environment flags.
+See [docs/INSTALL.md](./docs/INSTALL.md) for runtime prerequisites, hardware notes, installed services, plugin/skill symlinks, and configuration options.
 
 ---
 
@@ -95,21 +68,21 @@ See [docs/INSTALL.md](docs/INSTALL.md) for the complete manifest of installed sy
 ## Core Loop
 
 ```sh
-# 1. Navigate workspaces and native Omarchy routes (no raw hyprctl)
+# 1. Focus windows and switch workspaces
 oa windows
 oa workspace 9
 oa run "omarchy hyprland focus app" -- chrome
 
-# 2. Ground active window into an ID-indexed TOON table + 120×40 ASCII map (opt-in visual fallback when warned)
+# 2. Inspect what is on screen (plus optional image fallback when needed)
 oa observe --ascii
 oa observe --som --img-format webp
 oa observe --crop F2 --crop-only
 
-# 3. Preview intent on screen with Wayscriber before acting
+# 3. Preview intent directly on screen before acting
 oa annotate box --target 14
 oa annotate text --target 14 --text "Click here"
 
-# 4. Act safely (use --guard on web canvases to prevent hotkey leaks), replay macros, or compile verified audit traces
+# 4. Act safely, replay macros, or compile verified audit traces
 oa act click --target 14 --observe
 oa act type --xy 380,342 --text "#3b82f6" --guard --select word --submit
 oa act run --observe --stdin < macro.json
@@ -118,26 +91,14 @@ oa audit compile --app genoffice --since-min 15 --out macro.json
 
 ---
 
-<a id="architecture"></a>
-## Architecture
+<a id="how-it-works"></a>
+## How It Works
 
-```mermaid
-flowchart LR
-    A["grim Capture"] --> B["16×9 xxhash Diff"]
-    B -->|0 changed| C["Cache (0 ms)"]
-    B -->|"<= 35% tiles"| D["4× dirty_crops"]
-    B -->|"> 35% (scroll)"| S["Scroll-Shift Fast Path"]
-    B -->|"> 35% / cold"| E["Full Frame"]
-    D --> F["Parallel: OV CPU PP-OCRv4 + OV GPU OmniParser v2"]
-    S --> F
-    E --> F
-    F --> G["dHash + SigLIP 2 Fallback + Spatial Merge"]
-    G --> H["TOON / JSON + ASCII"]
-    H --> I["Agent CLI"]
-    I --> J{"rules.toml Gate"}
-    J -->|Allow| K["ydotool / wtype + Wayscriber"]
-    J -->|Confirm / Stop| L["omarchy-hud + Esc×2 evdev"]
-```
+1. **Capture & diff locally:** Reads the active screen on your machine (and optionally maintains a lightweight rolling screen stream), skipping work when nothing changed and focusing only on updated regions or scrolls.
+2. **Ground visible controls:** Matches text, buttons, and learned app icons into compact numbered targets for the agent, with an optional annotated image fallback when a layout is ambiguous.
+3. **Check rules & act:** Applies your privacy and confirmation rules before clicking, typing, scrolling, or drawing guides on screen.
+
+See [docs/designs/](./docs/designs/) for full technical write-ups.
 
 ---
 
@@ -145,47 +106,38 @@ flowchart LR
 ## Safety & Human Takeover
 
 > [!IMPORTANT]
-> Human input always wins. Double-tapping `Esc` (`≤ 400 ms`), pressing `SUPER + SHIFT + ESCAPE`, or touching your mouse/keyboard immediately aborts actuation.
+> Human input always wins. Double-tapping `Esc` (`≤ 400 ms`), pressing `SUPER + SHIFT + ESCAPE`, or touching your mouse or keyboard immediately aborts the active action.
 
-- **Confirm gates:** Risky actions (`delete`, `send`, `submit`, `publish`, `sudo`, `rm -rf`) draw a Wayscriber target reticle and wait for an `omarchy-hud` Allow/Cancel prompt.
-- **Privacy zones:** `deny_apps` (`1password`, `bitwarden`, `keepassxc`, `pinentry`) and `deny_titles` block both capture and input.
-- **Runtime guards:** TOCTOU `focus_drift` checks, `no_change_3x` circuit breaker, credential-scrubbed `~/.local/state/omarchy-automation/audit.jsonl`, and `--restore-focus` on `act`.
+- **Confirm gates:** Risky actions (`delete`, `send`, `submit`, `publish`, `sudo`, `rm -rf`) highlight the target on screen and wait for an Allow/Cancel prompt.
+- **Privacy rules:** Configurable app and title denylists block sensitive windows (password managers, sign-in dialogs, payment prompts) from both capture and input.
+- **Runtime guards:** Checks for unexpected focus changes, stops after repeated no-op actions, scrubs credentials from the audit log, and can restore focus when finished.
 
 <details>
-<summary><b>⚙️ Companion Integrations & Config (<code>~/.config/omarchy-automation/rules.toml</code>)</b></summary>
+<summary><b>Companion Integrations & Config (<code>~/.config/omarchy-automation/config.toml</code>)</b></summary>
 
-- **Wayscriber live drawing:** `annotate run --stdin` draws SVG paths, Beziers, arcs, polygons, and labels in transparent click-through mode with partial-stroke undo on abort; `annotate paste --image` restores the clipboard afterward.
-- **`archer.oa-hud` (Handover 3D Tesseract + Single-Line Pill):** Dedicated Quickshell / `QtQuick3D` plugin (`ui/omarchy-shell-plugin/`, separate from `archer.hud`) connected to `$XDG_RUNTIME_DIR/oa/hud.sock`. Shows a transparent, borderless 4D tesseract with soft radial dark inverse vignette and neon center glow just below the bar; all loading/voice states live on the tesseract + monospace ASCII/Braille micro-glyphs, while the single-line auto-sizing pill opens only for real transcription/response text or guardrail/P1/error prompts.
-- **`oa-voice` (6-State Full-Duplex Voice Bridge):** Keeps one persistent `pw-record --raw` stream open across turns targeting `oa_aec_source` (PipeWire 1.6 WebRTC AEC3, auto-fallback to default mic) with `TEN-VAD` (`16 ms` hops, RMS fallback), continuous listening while open, headless `hex transcribe /dev/shm/oa-utt-*.wav`, and two-stage barge-in during `PROCESSING`/`SPEAKING` (`wpctl set-volume --pid` soft-ducking, backchannel resume on `"yeah"`/`"mm-hmm"`/`"okay"`, 15 ms zero-click fade-out on hard cancel, byte-accurate `heard_so_far [interrupted by user]` logging, and cancel-only `"stop"`/`"wait"` support). Also skips emoji/non-speakable TTS chunks and keeps the mic open on transient errors. Uses native per-CLI stdio adapters (`codex app-server`, `omp --mode rpc`, `opencode acp`, future `claude`) with persistent sessions (`voice_sessions.json` + `~/.local/state/omarchy-automation/sessions/<id>.jsonl`), voice self-control (`close`/`bye`, `new session`, `switch to <agent>`), FIFO `hud.sock` approval gating (`HudGateClient`), and an `asyncio.timeout(30)` progress watchdog.
-- **`oa-lease` + Phonon TTS (`127.0.0.1:8880`):** 15-minute rolling warm session (`oa-session.target`) toggled with `SUPER + H` (wakes + starts listening; closes + interrupts cleanly). Direct chunked `audio/pcm` streaming to `pw-play` on Vulkan Iris Xe.
-- **Agent hooks:** `setup.sh` installs `SessionStart` hooks for Claude Code, Codex, and OpenCode, keeping [SKILL.md](./SKILL.md) synced.
+- **Live screen drawing:** Annotates windows with shapes, curves, handwriting, math, and labels in transparent click-through mode, with undo on cancel and clipboard restore when pasting images.
+- **Handover overlay pill:** Optional desktop plugin (`SUPER + H`) showing a borderless status indicator and a single-line pill that appears only for live speech transcripts, responses, or approval prompts.
+- **Local voice bridge:** Continuous full-duplex voice control with a soft 50 ms acknowledgment chime, barge-in interruption, and native session adapters for supported coding agents.
+- **On-demand warm session:** Keeps supporting local services warm for 15 minutes while active, then releases them cleanly when idle.
+- **Agent skill sync:** `setup.sh` keeps [SKILL.md](./SKILL.md) linked into supported agent harnesses.
+
+See [docs/INSTALL.md](./docs/INSTALL.md) and [docs/designs/multi-agent-voice-bridge.md](./docs/designs/multi-agent-voice-bridge.md) for setup details and internal flags.
 
 </details>
 
 ### What We Send to the Agent Every Session
-1. **Once on session start/resume:** `DEFAULT_VOICE_PROMPT` (or `~/.config/omarchy-automation/voice_prompt.txt`) via Codex `developerInstructions` or OMP `--append-system-prompt`, keeping each CLI's native tool/safety prompt intact.
-2. **Every normal voice turn:** Only your raw transcribed text (`turn/start` or `prompt` message) — the agent already holds the conversation history in its native persistent session (`thread/resume` or `--resume`).
-3. **Only on the first turn after `switch <backend>`:** Prepends one compact `[Prior context: user: ... | assistant: ...]` line from recent canonical `sessions/<id>.jsonl` turns for cross-agent handoff.
-4. **Runtime policy flags (on start/resume):** `sandbox` (configurable via `OA_VOICE_SANDBOX`; default `false` in `oa-voice.service`), `approvalPolicy` (`on-request` / `never`), `model`, and `effort="low"` (Codex) / `--thinking off` (OMP).
-5. **Never sent:** No screenshots, no UI narration spam, no bloated JSON tool schemas, and no full re-sent transcript arrays (preserving prompt caching).
+- **Once on start or resume:** A short voice/behavior prompt alongside the agent's own native instructions.
+- **On each normal turn:** Only your transcribed message — conversation history stays inside the agent's native session.
+- **When switching agents:** One compact summary line of recent turns so the new agent picks up context.
+- **Configured policy:** Sandbox, approval mode, and model preferences from `config.toml`.
+- **Never sent:** No screenshots by default, no noisy UI narration, and no re-sent full transcripts.
 
 ---
 
 <a id="benchmarks"></a>
 ## Benchmarks
 
-Measured on `i5-13500H` (4P+8E) + Intel `Iris Xe` (`16 GB` RAM, Arch Linux, `powersave` governor, `OpenVINO 2026.5.1`, `RapidOCR 1.4.4`):
-
-| Metric | Prior (ORT OCR) | Current (`OV_CPU t=4` + Parallel) | Notes |
-| :--- | ---: | ---: | :--- |
-| Cached model load | `558.0 ms` | **`535.5 ms`** | `~/.cache/omarchy-automation/ov_cache` |
-| Full-frame `p50` (`1080p` synthetic) | `974.0 ms` (`707.9 ms` ORT `t=4`) | **`293.6 ms`** | **3.3×** faster (**2.4×** vs ORT `t=4`) |
-| Dirty-crop `p50` (`~1–3%` changed) | `645.6 ms` (`749.5 ms` ORT `t=4`) | **`306.1 ms`** | **2.1×** faster |
-| Scroll-shift `p50` (`-42 px`, `68/144` dirty) | `1,618.3 ms` (ORT `t=4`) | **`429.4 ms`** | Inner-strip match + thin-strip clamp |
-| Live `oa observe` (dense terminal, warm) | `6.8–7.3 s` | **`1.04 s`** | `89/144` dirty tiles |
-| Grounding (`click_in_box` / `iou_50` / `ocr_cer`) | `1.000` / `1.000` / `0.000` | `1.000` / `1.000` / `0.000` | Synthetic UI suite |
-
-Env overrides: `OMARCHY_AUTOMATION_OCR_BACKEND=openvino|ort` (default `openvino`), `OMARCHY_AUTOMATION_OCR_THREADS=4`. See [benchmarks/README.md](./benchmarks/README.md) and [benchmarks/EXPERIMENTS.md](./benchmarks/EXPERIMENTS.md) for the full log of adopted & rejected experiments (including Ollama `d3:4b`, `en_PP-OCRv4/v5`, and OpenVINO GPU `det`).
+Full frame observations run in a few hundred milliseconds on integrated laptop graphics with exact target accuracy across synthetic and real-world desktop captures. See [docs/benchmarks.md](./docs/benchmarks.md), [benchmarks/README.md](./benchmarks/README.md), and [benchmarks/EXPERIMENTS.md](./benchmarks/EXPERIMENTS.md) for measured timings, hardware details, and tested alternatives.
 
 ---
 
@@ -195,17 +147,21 @@ Env overrides: `OMARCHY_AUTOMATION_OCR_BACKEND=openvino|ort` (default `openvino`
   <img src="https://skillicons.dev/icons?i=linux,python,bash,git,sqlite" alt="Built with Linux, Python, Bash, Git, SQLite" />
 </p>
 
+<a id="design-docs"></a>
 ## Design Docs
 
 - [Installation & Config Manifest](./docs/INSTALL.md)
 - [Benchmarks Summary](./docs/benchmarks.md)
 - [Desktop Control Architecture](./docs/designs/omarchy-automation-desktop-control.md)
+- [Live Screen Stream & Privacy Masking](./docs/designs/live-screen-stream.md)
+- [Perception Fallback & Input Guards](./docs/designs/perception-fallback-and-input-guards.md)
+- [Cursor Intelligence (Handwriting & Math)](./docs/designs/cursor-intelligence.md)
 - [On-Demand Warm Session Pool](./docs/designs/on-demand-warm-pool.md)
 - [Multi-Agent Voice Bridge](./docs/designs/multi-agent-voice-bridge.md)
 - [Harness Engineering Research](./docs/designs/harness-engineering-research.md)
-- [Handover 3D Tesseract Pill (`archer.oa-hud`)](./docs/designs/oa-handover-pill.md)
+- [Handover Pill (`archer.oa-hud`)](./docs/designs/oa-handover-pill.md)
 - [UI Framework: Rune vs Quickshell](./docs/designs/ui-framework-rune-vs-quickshell.md)
-- [Interactive HUD & Dirty Crops](./docs/designs/skydive-interactive-hud-and-crops.md)
+- [Interactive HUD & Screen Crops](./docs/designs/skydive-interactive-hud-and-crops.md)
 - [HUD & Live Steering](./docs/designs/omarchy-hud-and-steering.md)
 - [Wayscriber Human Drawing](./docs/designs/wayscriber-human-drawing.md)
 - [Agent Skill Reference](./SKILL.md) · [Repository Guide](./AGENTS.md)
