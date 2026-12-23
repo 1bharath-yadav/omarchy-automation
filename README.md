@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="./assets/brand-tesseract.svg" width="148" height="148" alt="omarchy-automation animated 4D tesseract" />
+<img src="./assets/brand-tesseract.webp" width="160" height="160" alt="omarchy-automation 4D tesseract" />
 
 # Omarchy Automation
 
