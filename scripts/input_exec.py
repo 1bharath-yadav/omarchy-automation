@@ -9,7 +9,10 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from act_draw import build_draw_subpaths
 from annotate_geom import sample_minimum_jerk
+from annotate_handwrite import layout_handwriting
+from annotate_math import MissingMathDependencyError, layout_math
 from annotate_wayscriber import WayscriberController
 from compositor import WindowInfo
 from wayscriber_keymap import restore_clipboard, snapshot_clipboard
@@ -351,6 +354,69 @@ class InputExecutor:
             return "interrupted_by_user"
         return None
 
+    def _execute_strokes(
+        self,
+        subpaths: list[list[tuple[float, float]]],
+        env: dict[str, str],
+        *,
+        speed: str,
+        abort_event: threading.Event | None,
+        interrupt_event: threading.Event | None,
+    ) -> dict[str, Any]:
+        geom_speed = "fast" if speed == "fast" else ("normal" if speed == "balanced" else "slow")
+        fast_sock = self._yd_sock is not None and self._yd_sock.available()
+        down_settle = 0.008 if fast_sock else 0.014
+        up_settle = 0.010 if fast_sock else 0.016
+        dot_hold = 0.016 if fast_sock else 0.022
+        drawn = 0
+        for sp in subpaths:
+            if not sp:
+                continue
+            if stop := self._stop_status(abort_event, interrupt_event):
+                return {"status": stop, "stroke_count": drawn}
+            button_held = False
+            try:
+                if len(sp) == 1:
+                    self._move_abs(round(sp[0][0]), round(sp[0][1]), env)
+                    time.sleep(0.012)
+                    if stop := self._stop_status(abort_event, interrupt_event):
+                        return {"status": stop, "stroke_count": drawn}
+                    self._click_btn("0x40", env, ttl_sec=0.5)
+                    button_held = True
+                    time.sleep(dot_hold)
+                    self._click_btn("0x80", env)
+                    button_held = False
+                    drawn += 1
+                    continue
+                sampled = sample_minimum_jerk(sp, speed=geom_speed, jitter_px=0.0)
+                if len(sampled) < 2:
+                    continue
+                self._move_abs(sampled[0].x, sampled[0].y, env)
+                time.sleep(0.012)
+                if stop := self._stop_status(abort_event, interrupt_event):
+                    return {"status": stop, "stroke_count": drawn}
+                self._click_btn("0x40", env, ttl_sec=max(1.5, sum(p.dt for p in sampled) + 0.8))
+                button_held = True
+                time.sleep(down_settle)
+                for pt in sampled[1:]:
+                    if stop := self._stop_status(abort_event, interrupt_event):
+                        return {"status": stop, "stroke_count": drawn}
+                    if pt.dt > 0:
+                        time.sleep(min(0.05, pt.dt))
+                    self._move_abs(pt.x, pt.y, env)
+                time.sleep(up_settle)
+                self._click_btn("0x80", env)
+                button_held = False
+                time.sleep(0.012)
+                drawn += 1
+            finally:
+                if button_held:
+                    try:
+                        self._click_btn("0x80", env)
+                    except InputExecutionError:
+                        pass
+        return {"status": "ok", "stroke_count": drawn}
+
     def execute(
         self,
         action: str,
@@ -358,9 +424,28 @@ class InputExecutor:
         target_xy: tuple[int, int] | None = None,
         from_xy: tuple[int, int] | None = None,
         to_xy: tuple[int, int] | None = None,
+        box: tuple[float, float, float, float] | None = None,
         direction: str = "down",
         steps: int = 3,
         text: str | None = None,
+        latex: str | None = None,
+        shape: str | None = None,
+        center: tuple[float, float] | None = None,
+        radius: float | None = None,
+        rx: float | None = None,
+        ry: float | None = None,
+        sides: int = 5,
+        rotation_deg: float = -90.0,
+        start_deg: float = 0.0,
+        end_deg: float = 180.0,
+        points: list[tuple[float, float]] | list[list[float]] | None = None,
+        closed: bool = True,
+        svg_d: str | None = None,
+        smooth_iters: int = 0,
+        style: str | None = None,
+        align: str | None = None,
+        seed: int | None = None,
+        max_strokes: int = 400,
         key: str | None = None,
         raw: bool = False,
         speed: str = "fast",
@@ -422,6 +507,57 @@ class InputExecutor:
                         self._click_btn("0x80", env)
                     except InputExecutionError:
                         pass
+
+        if action in ("handwrite", "math"):
+            if box is None or box[2] <= 0 or box[3] <= 0:
+                raise InputExecutionError("invalid_args", f"{action} requires positive box (x, y, w, h)")
+            if action == "handwrite":
+                payload = str(text or "")
+                if not payload.strip():
+                    raise InputExecutionError("invalid_args", "handwrite requires non-empty text")
+                try:
+                    subpaths = layout_handwriting(payload, box, style=style or "neat", align=align or "left", seed=seed)
+                except ValueError as exc:
+                    raise InputExecutionError("invalid_args", str(exc)) from exc
+            else:
+                payload = str(latex or text or "")
+                if not payload.strip():
+                    raise InputExecutionError("invalid_args", "math requires non-empty latex")
+                try:
+                    subpaths = layout_math(payload, box, style=style or "tech", align=align or "center")
+                except MissingMathDependencyError as exc:
+                    raise InputExecutionError("missing_optional_dependency", str(exc)) from exc
+                except ValueError as exc:
+                    raise InputExecutionError("invalid_args", str(exc)) from exc
+            if len(subpaths) > max_strokes:
+                raise InputExecutionError("invalid_args", f"{action} generated {len(subpaths)} strokes (> max_strokes={max_strokes})")
+            return self._execute_strokes(subpaths, env, speed=speed, abort_event=abort_event, interrupt_event=interrupt_event)
+
+        if action == "draw":
+            try:
+                subpaths = build_draw_subpaths(
+                    str(shape or ""),
+                    box=box,
+                    center=center,
+                    radius=radius,
+                    rx=rx,
+                    ry=ry,
+                    sides=sides,
+                    rotation_deg=rotation_deg,
+                    start_deg=start_deg,
+                    end_deg=end_deg,
+                    from_xy=from_xy,
+                    to_xy=to_xy,
+                    points=points,
+                    closed=closed,
+                    svg_d=svg_d,
+                    smooth_iters=smooth_iters,
+                )
+            except ValueError as exc:
+                raise InputExecutionError("invalid_args", str(exc)) from exc
+            if len(subpaths) > max_strokes:
+                raise InputExecutionError("invalid_args", f"draw generated {len(subpaths)} strokes (> max_strokes={max_strokes})")
+            return self._execute_strokes(subpaths, env, speed=speed, abort_event=abort_event, interrupt_event=interrupt_event)
 
         if action == "scroll":
             if target_xy is not None and (

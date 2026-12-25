@@ -730,3 +730,74 @@ def test_act_checks_privacy_zone_before_target_resolution_and_logs_status(tmp_pa
     ]
     macro = compile_audit_macro(stale_entries, app="genoffice", since_min=60)
     assert [s["action"] for s in macro["steps"]] == ["press"]
+
+
+def test_observe_full_screen_config_and_override(tmp_path: Path):
+    import argparse
+
+    from observe_cli import handle_observe, register_observe_parser
+    from safety import load_policy
+
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text("[observe]\nfull_screen = true\n", encoding="utf-8")
+    pol = load_policy(cfg_path)
+    img = Image.new("RGB", (800, 600), (10, 20, 30))
+    comp = FakeCompositor(img, focused=True)
+    mon_win = WindowInfo(address="", app="desktop", title="workspace:1", workspace="1", focused=False, x=0, y=0, w=800, h=600)
+    comp.active_monitor_window = lambda: mon_win  # type: ignore[attr-defined]
+    hud = FakeHud()
+    svc = AutomationService(
+        compositor=comp,
+        perception=PerceptionEngine(ocr=FakeOcr(), detector=FakeDetector()),
+        policy=pol,
+        hud=hud,  # type: ignore[arg-type]
+    )
+    assert svc.observe_full_screen is True
+
+    # Config true captures entire active monitor even when a window is focused.
+    res_screen = svc.handle("observe", {})
+    assert res_screen["window"]["address"] == ""
+    assert res_screen["window"]["app"] == "desktop"
+    assert any(kind == "banner" and kw.get("text") == "Observing screen" for kind, kw in hud.events)
+
+    # Explicit full_screen=False overrides config back to focused window.
+    res_win = svc.handle("observe", {"full_screen": False})
+    assert res_win["window"]["address"] == "0x1"
+
+    # Explicit window address overrides config.
+    res_addr = svc.handle("observe", {"window": "0x1"})
+    assert res_addr["window"]["address"] == "0x1"
+
+    # Combining explicit window and --screen fails clearly.
+    with pytest.raises(InputExecutionError, match="cannot combine --screen with --window"):
+        svc.handle("observe", {"window": "0x1", "full_screen": True})
+
+    # CLI flags --screen / --no-screen map cleanly to RPC param.
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--json", action="store_true", default=False)
+    sub = parser.add_subparsers(dest="cmd")
+    register_observe_parser(sub, argparse.ArgumentParser)
+    seen: list[dict[str, object]] = []
+
+    rc = handle_observe(
+        parser.parse_args(["observe", "--screen"]),
+        parse_fields_fn=lambda _f, d, _a, _h: d,
+        maybe_reexec_venv_fn=lambda: None,
+        rpc_call_fn=lambda _m, p, timeout=None: (seen.append(p) or {"elements": []}),
+        emit_error_fn=lambda *_a, **_k: None,
+        emit_result_fn=lambda *_a, **_k: None,
+        daemon_err_cls=RuntimeError,
+        rpc_err_cls=RuntimeError,
+    )
+    assert rc == 0 and seen[-1]["full_screen"] is True
+    rc2 = handle_observe(
+        parser.parse_args(["observe", "--no-screen"]),
+        parse_fields_fn=lambda _f, d, _a, _h: d,
+        maybe_reexec_venv_fn=lambda: None,
+        rpc_call_fn=lambda _m, p, timeout=None: (seen.append(p) or {"elements": []}),
+        emit_error_fn=lambda *_a, **_k: None,
+        emit_result_fn=lambda *_a, **_k: None,
+        daemon_err_cls=RuntimeError,
+        rpc_err_cls=RuntimeError,
+    )
+    assert rc2 == 0 and seen[-1]["full_screen"] is False

@@ -25,6 +25,7 @@ from grounding_layout import DetectedElement, cell_bounds, save_crop
 from hud_client import HudClient
 from input_exec import InputExecutionError, InputExecutor, verify_window_bounds
 from lease_client import touch_lease
+from oa_config import cfg_bool, load_config
 from observe_ops import _grab_fast, build_observe_response, capture_with_wait
 from perception import PerceptionEngine, dirty_tiles, tile_hashes
 from run_engine import _compact_elements, execute_run
@@ -104,10 +105,16 @@ class AutomationService:
         audit: AuditLogger | None = None,
         confirm_fn=confirm_desktop_action,
         model_ttl_sec: float | None = None,
+        observe_full_screen: bool | None = None,
     ) -> None:
         self.compositor = compositor or HyprlandCompositor()
         self.perception = perception or PerceptionEngine()
         self.policy = policy or load_policy()
+        self.observe_full_screen = (
+            bool(observe_full_screen)
+            if observe_full_screen is not None
+            else cfg_bool(load_config(self.policy.rules_path), "observe", "full_screen", False, env="OA_OBSERVE_FULL_SCREEN")
+        )
         self.watcher = watcher or AbortWatcher(cursor_fn=self.compositor.cursor_pos, on_abort=notify_voice_interrupt)
         has_layer_fn = getattr(self.compositor, "has_layer", None)
         self.executor = executor or InputExecutor(
@@ -305,13 +312,17 @@ class AutomationService:
         crop_only = bool(params.get("crop_only"))
         with self._obs_lock:
             self._active_observes += 1
-        if not crop_only:
-            self.hud.banner(state="observing", text="Observing window", ttl_ms=3000)
         hid_wayscriber = False
         try:
             req_win = params.get("window")
+            req_screen = params.get("full_screen")
+            if req_win and req_screen is True:
+                raise InputExecutionError("invalid_args", "cannot combine --screen with --window")
+            want_screen = self.observe_full_screen if req_screen is None else bool(req_screen)
             if req_win:
                 win = self.compositor.resolve_window(req_win)
+            elif want_screen and callable(getattr(self.compositor, "active_monitor_window", None)):
+                win = self.compositor.active_monitor_window()
             else:
                 focused = next((w for w in self.compositor.list_windows() if w.focused), None)
                 if focused is not None:
@@ -323,6 +334,8 @@ class AutomationService:
                 else:
                     win = self.compositor.resolve_window(None)
             is_full_monitor = not bool(win.address)
+            if not crop_only:
+                self.hud.banner(state="observing", text="Observing screen" if is_full_monitor else "Observing window", ttl_ms=3000)
             verdict = self._workspace_privacy(win, full_monitor=is_full_monitor)
             if verdict.action == "deny":
                 self.audit.log("privacy_block", app=win.app, action="observe", status="denied", target=win.title[:120], rule=verdict.reason, window=win.address)
@@ -547,6 +560,30 @@ class AutomationService:
         target_xy, target_el = self._resolve_spec(snap=snap, target=params.get("target"), cell=params.get("cell"), xy=params.get("xy"))
         from_xy, _ = self._resolve_spec(snap=snap, spec=params.get("from"))
         to_xy, _ = self._resolve_spec(snap=snap, spec=params.get("to"))
+        stroke_box: tuple[float, float, float, float] | None = None
+        draw_center: tuple[float, float] | None = None
+        if action in ("handwrite", "math", "draw"):
+            raw_box = params.get("box")
+            raw_center = params.get("center")
+            if isinstance(raw_center, (list, tuple)) and len(raw_center) == 2:
+                draw_center = (float(raw_center[0]), float(raw_center[1]))
+            if isinstance(raw_box, (list, tuple)) and len(raw_box) == 4:
+                stroke_box = tuple(float(v) for v in raw_box)  # type: ignore[assignment]
+            elif action == "draw" and cur_win is not None and draw_center is None:
+                from act_draw import default_shape_box
+
+                stroke_box = default_shape_box(cur_win)
+            elif action in ("handwrite", "math") and cur_win is not None:
+                pad_x = max(24, int(cur_win.w * 0.14))
+                pad_y = max(72, int(cur_win.h * 0.24))
+                stroke_box = (
+                    float(cur_win.x + pad_x),
+                    float(cur_win.y + pad_y),
+                    float(max(120, cur_win.w - pad_x * 2)),
+                    float(max(80, cur_win.h - pad_y * 2)),
+                )
+            elif action in ("handwrite", "math"):
+                raise InputExecutionError("invalid_args", f"{action} requires --box X,Y,W,H or a focused window")
 
         ws_fn = getattr(self.compositor, "list_workspace_windows", None)
         if callable(ws_fn):
@@ -554,7 +591,11 @@ class AutomationService:
                 ws_wins = ws_fn(cur_win.workspace if cur_win is not None and cur_win.workspace else None)
             except CompositorError:
                 ws_wins = []
-            for pt in (target_xy, from_xy, to_xy):
+            check_pts: list[tuple[int, int] | None] = [target_xy, from_xy, to_xy]
+            if stroke_box is not None:
+                bx, by, bw, bh = stroke_box
+                check_pts.append((round(bx + bw * 0.5), round(by + bh * 0.5)))
+            for pt in check_pts:
                 if pt is not None and (hit := check_point_privacy(self.policy, pt[0], pt[1], ws_wins)):
                     self.audit.log("privacy_block", app=cur_win.app if cur_win else "", action=action, status="denied", target=f"{pt[0]},{pt[1]}", rule=hit, window=win_addr or "")
                     return self.apply_strict({"status": "denied_privacy_zone", "window": win_addr or "", "matched_rule": hit})
@@ -657,8 +698,26 @@ class AutomationService:
             else:
                 res = self.executor.execute(
                     action, target_xy=target_xy, from_xy=from_xy, to_xy=to_xy,
+                    box=stroke_box,
                     direction=str(params.get("dir") or "down"), steps=int(params.get("steps") or 3),
-                    text=params.get("text"), key=params.get("key"),
+                    text=params.get("text"), latex=params.get("latex"),
+                    shape=params.get("shape"),
+                    center=draw_center,
+                    radius=float(params["radius"]) if params.get("radius") is not None else None,
+                    rx=float(params["rx"]) if params.get("rx") is not None else None,
+                    ry=float(params["ry"]) if params.get("ry") is not None else None,
+                    sides=int(params.get("sides") or 5),
+                    rotation_deg=float(params["rotation_deg"]) if params.get("rotation_deg") is not None else -90.0,
+                    start_deg=float(params["start_deg"]) if params.get("start_deg") is not None else 0.0,
+                    end_deg=float(params["end_deg"]) if params.get("end_deg") is not None else 180.0,
+                    points=params.get("points") or params.get("vertices"),
+                    closed=bool(params.get("closed", True)),
+                    svg_d=params.get("d") or params.get("svg_d"),
+                    smooth_iters=int(params.get("smooth_iters") or 0),
+                    style=params.get("style"), align=params.get("align"),
+                    seed=int(params["seed"]) if params.get("seed") is not None else None,
+                    max_strokes=int(params.get("max_strokes") or 400),
+                    key=params.get("key"),
                     raw=bool(params.get("raw", False)), speed=speed,
                     abort_event=self.watcher.abort_event, interrupt_event=self.watcher.interrupt_event,
                 )

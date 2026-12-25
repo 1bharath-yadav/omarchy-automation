@@ -32,6 +32,7 @@ def register_observe_parser(subparsers: Any, parser_cls: type[argparse.ArgumentP
         ("--no-daemon", "parse inline without daemon"),
     ):
         obs.add_argument(flag, action="store_true", help=htxt)
+    obs.add_argument("--screen", action=argparse.BooleanOptionalAction, default=None, help="capture entire active monitor instead of focused window")
     obs.add_argument("--img-format", choices=["webp", "png"], default="webp", help="format for --image/--som output")
     obs.add_argument("--stable-ms", type=int, default=300, help="quiet stability duration in ms")
     obs.add_argument("--blink-tiles", type=int, default=1, help="blinking tiles ignored for stability")
@@ -52,8 +53,12 @@ def handle_observe(
     rpc_err_cls: type[Exception],
 ) -> int:
     try:
+        if args.window and args.screen is True:
+            raise ValueError("cannot combine --screen with --window")
         fields = parse_fields_fn(args.fields, ELEMENT_DEFAULT_FIELDS, ELEMENT_ALL_FIELDS, "omarchy-automation observe --help")
         obs_p: dict[str, Any] = {"window": args.window, "ascii": args.ascii, "crop": args.crop, "limit": args.limit}
+        if args.screen is not None:
+            obs_p["full_screen"] = args.screen
         for key in ("find", "region", "wait_text"):
             if getattr(args, key, None):
                 obs_p[key] = getattr(args, key)

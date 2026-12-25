@@ -58,6 +58,55 @@ def register_act_parser(
     prs.add_argument("--key", required=True, help="key or chord, e.g. Ctrl+Shift+C")
     add_target_flags(prs, for_act=True)
 
+    hw = act_sub.add_parser("handwrite", help="write single-stroke handwriting directly on the active canvas (no Wayscriber)", allow_abbrev=False)
+    hw.add_argument("--text", required=True, help="text to write stroke-by-stroke")
+    hw.add_argument("--box", help="optional X,Y,W,H logical bounding box (defaults to focused window center)")
+    hw.add_argument("--style", choices=["tech", "neat", "script"], default="neat", help="handwriting style")
+    hw.add_argument("--align", choices=["left", "center", "right"], default="left", help="horizontal alignment")
+    hw.add_argument("--seed", type=int, help="optional deterministic variation seed")
+    for flg, htxt in (("--window", "target window address"), ("--frame", "frame_id from observe")):
+        hw.add_argument(flg, help=htxt)
+    hw.add_argument("--speed", choices=["fast", "balanced", "deliberate"], help="pointer cadence preset")
+    for flg, htxt in (("--observe", "return fresh observe targets"), ("--expect-change", "report no_change if pixels stay unchanged"), ("--restore-focus", "restore previous window focus after action")):
+        hw.add_argument(flg, action="store_true", help=htxt)
+    hw.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="emit JSON instead of TOON")
+
+    mt = act_sub.add_parser("math", help="write single-stroke LaTeX math directly on the active canvas (no Wayscriber)", allow_abbrev=False)
+    mt.add_argument("--latex", required=True, help="LaTeX expression to write stroke-by-stroke")
+    mt.add_argument("--box", help="optional X,Y,W,H logical bounding box (defaults to focused window center)")
+    mt.add_argument("--style", choices=["tech", "neat", "script"], default="tech", help="handwriting style")
+    mt.add_argument("--align", choices=["left", "center", "right"], default="center", help="horizontal alignment")
+    for flg, htxt in (("--window", "target window address"), ("--frame", "frame_id from observe")):
+        mt.add_argument(flg, help=htxt)
+    mt.add_argument("--speed", choices=["fast", "balanced", "deliberate"], help="pointer cadence preset")
+    for flg, htxt in (("--observe", "return fresh observe targets"), ("--expect-change", "report no_change if pixels stay unchanged"), ("--restore-focus", "restore previous window focus after action")):
+        mt.add_argument(flg, action="store_true", help=htxt)
+    mt.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="emit JSON instead of TOON")
+
+    dr = act_sub.add_parser("draw", help="draw shapes, arrows, curves, or SVG paths directly on the active canvas (no Wayscriber)", allow_abbrev=False)
+    dr.add_argument("--shape", required=True, choices=["circle", "ellipse", "rect", "box", "line", "arrow", "poly", "polyline", "pen", "bezier", "arc", "path"], help="geometry shape to draw")
+    dr.add_argument("--box", help="optional X,Y,W,H logical bounding box (defaults to focused window center)")
+    dr.add_argument("--center", help="optional X,Y logical center")
+    dr.add_argument("--radius", type=float, help="circle/polygon radius in logical px")
+    dr.add_argument("--rx", type=float, help="ellipse/arc horizontal radius")
+    dr.add_argument("--ry", type=float, help="ellipse/arc vertical radius")
+    dr.add_argument("--sides", type=int, default=5, help="polygon sides (default 5)")
+    dr.add_argument("--rotation", dest="rotation_deg", type=float, default=-90.0, help="polygon rotation degrees")
+    dr.add_argument("--start", dest="start_deg", type=float, default=0.0, help="arc start angle degrees")
+    dr.add_argument("--end", dest="end_deg", type=float, default=180.0, help="arc end angle degrees")
+    dr.add_argument("--from", dest="from_spec", help="line/arrow start spec: id:<n>|cell:<A1>|xy:<x,y>")
+    dr.add_argument("--to", dest="to_spec", help="line/arrow end spec: id:<n>|cell:<A1>|xy:<x,y>")
+    dr.add_argument("--points", help="JSON array [[x,y], ...] for poly, polyline/pen, or bezier (3 or 4 pts)")
+    dr.add_argument("--open", dest="open_poly", action="store_true", help="keep --shape poly open instead of closing loop")
+    dr.add_argument("--d", dest="svg_d", help="SVG path data for --shape path")
+    dr.add_argument("--smooth", dest="smooth_iters", type=int, default=0, help="Chaikin smoothing iterations (0-4)")
+    for flg, htxt in (("--window", "target window address"), ("--frame", "frame_id from observe")):
+        dr.add_argument(flg, help=htxt)
+    dr.add_argument("--speed", choices=["fast", "balanced", "deliberate"], help="pointer cadence preset")
+    for flg, htxt in (("--observe", "return fresh observe targets"), ("--expect-change", "report no_change if pixels stay unchanged"), ("--restore-focus", "restore previous window focus after action")):
+        dr.add_argument(flg, action="store_true", help=htxt)
+    dr.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="emit JSON instead of TOON")
+
     act_run = act_sub.add_parser("run", help="run multi-step act JSON sequence (--stdin or --file)", allow_abbrev=False)
     ar_grp = act_run.add_mutually_exclusive_group(required=True)
     ar_grp.add_argument("--stdin", action="store_true", help="read steps JSON from stdin")
@@ -80,7 +129,7 @@ def handle_act(
     rpc_err_cls: type[Exception],
 ) -> int:
     if not args.act_action:
-        emit_error_fn("act subcommand required (click|dblclick|drag|scroll|type|paste|press|run)", as_json=args.json, help_cmd="omarchy-automation act --help")
+        emit_error_fn("act subcommand required (click|dblclick|drag|scroll|type|paste|press|handwrite|math|draw|run)", as_json=args.json, help_cmd="omarchy-automation act --help")
         return 2
     params: dict[str, Any] = {"action": args.act_action, "window": getattr(args, "window", None), "frame_id": getattr(args, "frame", None)}
     timeout = 60.0
@@ -123,6 +172,58 @@ def handle_act(
         params["dir"], params["steps"] = args.direction, args.steps
     if args.act_action in ("type", "paste"):
         params["text"] = sys.stdin.read() if args.stdin else args.text
+    if args.act_action in ("handwrite", "math", "draw"):
+        if args.act_action == "handwrite":
+            params["text"] = args.text
+            if getattr(args, "seed", None) is not None:
+                params["seed"] = args.seed
+            params["style"] = args.style
+            params["align"] = args.align
+        elif args.act_action == "math":
+            params["latex"] = args.latex
+            params["style"] = args.style
+            params["align"] = args.align
+        else:
+            params["shape"] = args.shape
+            for k in ("radius", "rx", "ry", "sides", "rotation_deg", "start_deg", "end_deg", "smooth_iters"):
+                if getattr(args, k, None) is not None:
+                    params[k] = getattr(args, k)
+            if getattr(args, "from_spec", None) is not None:
+                params["from"] = args.from_spec
+            if getattr(args, "to_spec", None) is not None:
+                params["to"] = args.to_spec
+            if getattr(args, "svg_d", None) is not None:
+                params["d"] = args.svg_d
+            if getattr(args, "open_poly", False):
+                params["closed"] = False
+            if getattr(args, "points", None) is not None:
+                try:
+                    pts = json.loads(args.points)
+                    if not isinstance(pts, list) or not pts:
+                        raise ValueError
+                    params["points"] = pts
+                except (ValueError, json.JSONDecodeError):
+                    emit_error_fn("invalid --points JSON; expected [[x,y], ...]", as_json=args.json, code="usage_error")
+                    return 2
+            if getattr(args, "center", None) is not None:
+                try:
+                    cvals = [float(v.strip()) for v in args.center.split(",")]
+                    if len(cvals) != 2:
+                        raise ValueError
+                    params["center"] = cvals
+                except ValueError:
+                    emit_error_fn("invalid --center format; expected X,Y", as_json=args.json, code="usage_error")
+                    return 2
+        if getattr(args, "box", None) is not None:
+            try:
+                vals = [float(v.strip()) for v in args.box.split(",")]
+                if len(vals) != 4 or vals[2] <= 0 or vals[3] <= 0:
+                    raise ValueError
+                params["box"] = vals
+            except ValueError:
+                emit_error_fn("invalid --box format; expected X,Y,W,H with positive W,H", as_json=args.json, code="usage_error")
+                return 2
+        timeout = 120.0
     if args.act_action == "type" and getattr(args, "guard", False) and getattr(args, "raw", False):
         emit_error_fn("cannot combine --guard with --raw", as_json=args.json, code="usage_error")
         return 2
