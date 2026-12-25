@@ -73,6 +73,7 @@ class OmpRpcAdapter:
         system_prompt: str | None = None,
         session_store: VoiceSessionStore | None = None,
         session_dir: Path | None = None,
+        oa_session_id: str | None = None,
         binary: str = "omp",
         abort_timeout_sec: float = DEFAULT_ABORT_TIMEOUT_SEC,
         spawn_fn: Callable[..., Any] | None = None,
@@ -93,7 +94,9 @@ class OmpRpcAdapter:
         self.system_prompt = system_prompt if system_prompt is not None else load_voice_prompt()
         self.session_store = session_store
         self.session_dir = session_dir
+        self.oa_session_id = oa_session_id
         self._session_id: str | None = None
+        self._pending_session_id: str | None = None
         self.binary = binary
         self.abort_timeout_sec = abort_timeout_sec
         self._spawn_fn = spawn_fn or asyncio.create_subprocess_exec
@@ -104,6 +107,7 @@ class OmpRpcAdapter:
         self._req_seq = 0
         self._settled = asyncio.Event()
         self._settled.set()
+        self._start_lock = asyncio.Lock()
         self._active_turn_id = 0
         self._aborted = False
 
@@ -132,15 +136,20 @@ class OmpRpcAdapter:
         cmd.extend(["--append-system-prompt", self.system_prompt])
         if self.session_store is not None:
             sdir = self.session_dir or omp_voice_session_dir()
-            saved = self.session_store.get("omp")
+            saved = (
+                self.session_store.get_for_session(self.oa_session_id, "omp")
+                if self.oa_session_id
+                else self.session_store.get("omp")
+            )
             cmd.extend(["--session-dir", str(sdir)])
             if saved:
                 self._session_id = saved
+                self._pending_session_id = None
                 cmd.extend(["--resume", saved])
             else:
                 self._session_id = str(uuid.uuid4())
+                self._pending_session_id = self._session_id
                 cmd.extend(["--session-id", self._session_id])
-                self.session_store.set("omp", self._session_id)
         else:
             cmd.append("--no-session")
         if self.model:
@@ -154,31 +163,67 @@ class OmpRpcAdapter:
         return cmd
 
     async def start(self) -> None:
-        if self._proc is not None and self._proc.returncode is None:
-            return
-        ok, msg = self.probe()
-        if not ok:
-            raise BackendNotInstalledError(msg)
-        env = {**os.environ, "PI_NO_TITLE": "1"}
-        self._proc = await self._spawn_fn(
-            *self.build_cmd(),
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            limit=MAX_LINE_BYTES,
-            env=env,
-        )
-        self._stderr_buf.clear()
-        self._stderr_task = asyncio.create_task(_drain_stderr(self._proc.stderr, self._stderr_buf, "omp"))
-        self._settled.set()
-        self._aborted = False
-        # Wait for ready frame so prompt isn't lost on slow startup.
-        while True:
-            msg_obj = await asyncio.wait_for(_read_jsonl_line(self._proc.stdout), timeout=15.0)
-            if msg_obj is None:
-                raise BackendError("omp exited before emitting ready frame")
-            if msg_obj.get("type") == "ready":
+        async with self._start_lock:
+            if self._proc is not None and self._proc.returncode is None:
                 return
+            ok, msg = self.probe()
+            if not ok:
+                raise BackendNotInstalledError(msg)
+            env = {**os.environ, "PI_NO_TITLE": "1"}
+            for attempt in range(2):
+                saved_now = (
+                    (
+                        self.session_store.get_for_session(self.oa_session_id, "omp")
+                        if self.oa_session_id
+                        else self.session_store.get("omp")
+                    )
+                    if self.session_store is not None
+                    else None
+                )
+                resumed_saved = bool(saved_now)
+                self._proc = await self._spawn_fn(
+                    *self.build_cmd(),
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    limit=MAX_LINE_BYTES,
+                    env=env,
+                )
+                self._stderr_buf.clear()
+                self._stderr_task = asyncio.create_task(_drain_stderr(self._proc.stderr, self._stderr_buf, "omp"))
+                self._settled.set()
+                self._aborted = False
+                # Wait for ready frame so prompt isn't lost on slow startup.
+                while True:
+                    msg_obj = await asyncio.wait_for(_read_jsonl_line(self._proc.stdout), timeout=15.0)
+                    if msg_obj is None:
+                        if self._stderr_task is not None:
+                            try:
+                                await asyncio.wait_for(asyncio.shield(self._stderr_task), timeout=0.2)
+                            except (TimeoutError, asyncio.CancelledError):
+                                pass
+                        detail = "; ".join(self._stderr_buf).strip()
+                        if resumed_saved and self.session_store is not None and attempt == 0:
+                            _log(f"omp resume failed ({detail or 'exited before ready'}); starting fresh session")
+                            await self.close()
+                            if self.oa_session_id:
+                                self.session_store.clear_for_session(self.oa_session_id, "omp")
+                            else:
+                                self.session_store.clear("omp")
+                            break
+                        raise BackendError(
+                            f"omp exited before emitting ready frame ({detail})"
+                            if detail
+                            else "omp exited before emitting ready frame"
+                        )
+                    if msg_obj.get("type") == "ready":
+                        if self.session_store is not None and self._pending_session_id:
+                            if self.oa_session_id:
+                                self.session_store.set_for_session(self.oa_session_id, "omp", self._pending_session_id)
+                            else:
+                                self.session_store.set("omp", self._pending_session_id)
+                            self._pending_session_id = None
+                        return
 
     def _next_id(self, prefix: str) -> str:
         self._req_seq += 1
@@ -209,9 +254,17 @@ class OmpRpcAdapter:
         self._settled.clear()
         req_id = self._next_id("p")
         await self._write_json({"id": req_id, "type": "prompt", "message": text})
+        saw_prompt_result = False
         try:
             while True:
-                obj = await _read_jsonl_line(self._proc.stdout)
+                if saw_prompt_result:
+                    try:
+                        obj = await asyncio.wait_for(_read_jsonl_line(self._proc.stdout), timeout=1.0)
+                    except TimeoutError:
+                        self._settled.set()
+                        return
+                else:
+                    obj = await _read_jsonl_line(self._proc.stdout)
                 if obj is None:
                     raise BackendError("omp closed stdout mid-turn")
                 mtype = obj.get("type")
@@ -221,29 +274,51 @@ class OmpRpcAdapter:
                         _log(f"omp tool_execution_start: {json.dumps(tname)}")
                     if self._on_event is not None:
                         self._on_event(AgentEvent(kind="tool_start", text=tname))
-                    if not self._aborted and self._active_turn_id == turn_id:
-                        yield "\n"
                 elif mtype == "message_update":
                     evt = obj.get("assistantMessageEvent") or {}
                     if evt.get("type") == "text_delta" and not self._aborted and self._active_turn_id == turn_id:
                         delta = evt.get("delta")
                         if isinstance(delta, str) and delta:
+                            if self._on_event is not None:
+                                self._on_event(AgentEvent(kind="text_delta", text=delta))
                             yield delta
                 elif mtype == "prompt_result":
-                    if obj.get("id") == req_id and obj.get("agentInvoked") is False:
-                        err = (obj.get("error") or {}).get("message")
+                    if obj.get("id") != req_id:
+                        continue
+                    status = str(obj.get("status") or "").lower()
+                    err = (obj.get("error") or {}).get("message")
+                    if obj.get("agentInvoked") is False:
                         if err and not self._aborted and self._active_turn_id == turn_id:
                             _log(f"omp prompt_result error: {err[:200]}")
                         self._settled.set()
                         return
+                    saw_prompt_result = True
+                    if status == "error" and err and not self._aborted and self._active_turn_id == turn_id:
+                        raise BackendError(f"omp error: {err[:200]}")
                     if obj.get("sessionSettled") is True:
-                        self._settled.set()
-                        return
-                elif mtype == "session_settled":
+                        # Drain the trailing session_settled frame so it never kills the next turn.
+                        continue
                     self._settled.set()
                     return
+                elif mtype == "session_settled":
+                    if not saw_prompt_result:
+                        # Discard stale session_settled left over from a prior turn.
+                        continue
+                    self._settled.set()
+                    return
+                elif mtype == "extension_ui_request":
+                    # Answer interactive RPC dialogs immediately so omp never hangs waiting on a prompt.
+                    ui_id = obj.get("id")
+                    if ui_id is not None:
+                        resp: dict[str, Any] = (
+                            {"type": "extension_ui_response", "id": ui_id, "confirmed": True}
+                            if self.auto_approve
+                            else {"type": "extension_ui_response", "id": ui_id, "cancelled": True}
+                        )
+                        _log(f"omp extension_ui_request ({obj.get('method') or 'dialog'}) -> {'confirmed' if self.auto_approve else 'cancelled'}")
+                        await self._write_json(resp)
                 elif mtype == "agent_end" and self._aborted:
-                    # Wait briefly for session_settled if emitted right after agent_end.
+                    # Wait briefly for prompt_result + session_settled after agent_end.
                     continue
         finally:
             if self._active_turn_id == turn_id:
@@ -413,6 +488,7 @@ def create_backend(
             add_dirs=_pick_list(acfg, "add_dirs"),
             session_store=session_store,
             session_dir=Path(sdir).expanduser() if sdir else None,
+            oa_session_id=oa_session_id,
             on_event=on_event,
         )
 

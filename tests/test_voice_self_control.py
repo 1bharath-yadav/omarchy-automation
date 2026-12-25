@@ -74,3 +74,66 @@ def test_execute_self_command_closes_session_without_llm() -> None:
         assert calls == ["switch:opencode", "start", "state:LISTENING:Switched to opencode"]
 
     asyncio.run(_run())
+
+
+def test_parse_self_command_codecs_alias() -> None:
+    cmd = parse_self_command("Switch to codecs")
+    assert cmd == SelfCommand("switch_backend", "codex")
+
+
+def test_parse_session_panel_and_recall_commands() -> None:
+    from voice_self_control import parse_pending_confirm
+
+    assert parse_self_command("open sessions") == SelfCommand("open_panel")
+    assert parse_self_command("open session panel") == SelfCommand("open_panel")
+    assert parse_self_command("open the session panel") == SelfCommand("open_panel")
+    assert parse_self_command("Can you open the session panel?") == SelfCommand("open_panel")
+    assert parse_self_command("Please show me the session panel.") == SelfCommand("open_panel")
+    assert parse_self_command("the session panel") == SelfCommand("open_panel")
+    assert parse_self_command("List the sessions") == SelfCommand("open_panel")
+    assert parse_self_command("No, I am asking about session panel") == SelfCommand("open_panel")
+    assert parse_self_command("Open Omni panel") == SelfCommand("open_panel")
+    assert parse_self_command("Open the OD panel") == SelfCommand("open_panel")
+    assert parse_self_command("open season panel") == SelfCommand("open_panel")
+    assert parse_self_command("session panel") == SelfCommand("open_panel")
+    assert parse_self_command("session history") == SelfCommand("open_panel")
+    assert parse_self_command("close panel") == SelfCommand("close_panel")
+    assert parse_self_command("close the omni panel") == SelfCommand("close_panel")
+    assert parse_self_command("Switch to OMD") == SelfCommand("switch_backend", "omp")
+    assert parse_self_command("use oh my pie") == SelfCommand("switch_backend", "omp")
+    assert parse_self_command("go back to previous session about playground sql") == SelfCommand(
+        "find_session", "playground sql"
+    )
+    assert parse_self_command("open the session where I worked on whiteboard") == SelfCommand(
+        "find_session", "whiteboard"
+    )
+    assert parse_pending_confirm("yes open it") is True
+    assert parse_pending_confirm("open the panel") is True
+    assert parse_pending_confirm("open chrome") is None
+    assert parse_pending_confirm("no never mind") is False
+    assert parse_pending_confirm("maybe check later") is None
+
+
+def test_execute_self_command_does_not_force_listening_on_failed_start() -> None:
+    calls: list[str] = []
+
+    class _FailStartBridge:
+        def _set_state(self, state: str, *, text: str = "") -> None:
+            calls.append(f"state:{state}:{text}")
+
+        async def cmd_start(self) -> dict[str, object]:
+            return {"ok": False, "error": "boom"}
+
+        async def cmd_new_session(self) -> dict[str, object]:
+            return {"ok": True}
+
+        async def cmd_switch_backend(self, target: str) -> dict[str, object]:
+            return {"ok": True, "backend": target}
+
+    async def _run() -> None:
+        b = _FailStartBridge()
+        await execute_self_command(b, SelfCommand("new_session"))
+        await execute_self_command(b, SelfCommand("switch_backend", "omp"))
+        assert calls == []
+
+    asyncio.run(_run())

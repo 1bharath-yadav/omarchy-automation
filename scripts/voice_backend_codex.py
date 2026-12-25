@@ -239,19 +239,44 @@ class CodexAppServerAdapter:
                 obj = await _read_jsonl_line(self._proc.stdout)
                 if obj is None:
                     raise BackendError("codex closed stdout mid-turn")
-                if obj.get("id") == rid and "result" in obj:
-                    self._active_turn_id_str = str(((obj["result"]).get("turn") or {}).get("id") or "")
-                    continue
+                if obj.get("id") == rid:
+                    if "error" in obj:
+                        self._active_turn_id_str = None
+                        self._settled.set()
+                        raise BackendError(f"codex turn/start error: {obj['error']}")
+                    if "result" in obj:
+                        self._active_turn_id_str = str(((obj["result"]).get("turn") or {}).get("id") or "")
+                        continue
                 method = obj.get("method")
+                params_obj = obj.get("params") or {}
                 if method == "item/commandExecution/requestApproval" or method == "item/fileChange/requestApproval":
                     await self._handle_approval(obj)
+                elif method in ("item/started", "item/commandExecution/outputDelta", "item/fileChange/outputDelta"):
+                    item = params_obj.get("item") if isinstance(params_obj, dict) else None
+                    item_type = str((item or {}).get("type") or "")
+                    if (
+                        (method != "item/started" or item_type not in ("agentMessage", "userMessage", ""))
+                        and self._on_event is not None
+                        and self._active_turn_num == turn_id
+                    ):
+                        self._on_event(AgentEvent(kind="tool_start", text=item_type or method))
                 elif method == "item/agentMessage/delta":
-                    delta = (obj.get("params") or {}).get("delta")
+                    delta = params_obj.get("delta") if isinstance(params_obj, dict) else None
                     if isinstance(delta, str) and delta and not self._aborted and self._active_turn_num == turn_id:
+                        if self._on_event is not None:
+                            self._on_event(AgentEvent(kind="text_delta", text=delta))
                         yield delta
                 elif method == "turn/completed":
+                    turn_obj = (params_obj.get("turn") or {}) if isinstance(params_obj, dict) else {}
+                    ev_turn = str(turn_obj.get("id") or (params_obj.get("turnId") if isinstance(params_obj, dict) else "") or "")
+                    if self._active_turn_id_str and ev_turn and ev_turn != self._active_turn_id_str:
+                        continue
+                    turn_status = str(turn_obj.get("status") or "").lower()
+                    turn_err = turn_obj.get("error")
                     self._active_turn_id_str = None
                     self._settled.set()
+                    if turn_status == "failed" and turn_err:
+                        raise BackendError(f"codex turn failed: {turn_err}")
                     return
                 elif method == "error":
                     err_p = obj.get("params") or {}

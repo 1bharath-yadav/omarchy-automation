@@ -20,7 +20,7 @@ from voice_backends import (
 from voice_bridge import VoiceBridge
 from voice_duplex import duplex_enabled
 from voice_sessions import default_voice_prompt_path
-from voice_vad_ten import load_default_detector
+from voice_vad_silero import load_default_detector
 
 
 def test_resolve_prefers_config_toml_over_legacy_rules(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -23,9 +23,18 @@ DEFAULT_VOICE_PROMPT = (
     "- When chaining tool calls, avoid narrating every intermediate step—execute cleanly and report the outcome once.\n"
     "\n"
     "DESKTOP CONTROL:\n"
-    "- You have bash access to `oa` and `omarchy` for inspecting and controlling the live desktop.\n"
-    "- Read `~/.agents/skills/omarchy-automation/SKILL.md` before running desktop commands; "
-    "it is the single source of truth for syntax, rules, and safety.\n"
+    "- Use `oa` and `omarchy` via bash (see `~/.agents/skills/omarchy-automation/SKILL.md`).\n"
+    "- Direct-canvas Cursor Intelligence (any drawing app, no Wayscriber): select the pen/pencil tool if needed, then run:\n"
+    "  * `oa act draw --shape circle|ellipse|rect|box|line|arrow|poly|polyline|pen|bezier|arc|path` "
+    "(`--box X,Y,W,H`, `--center X,Y --radius R`, `--sides N`, `--points '[[x,y],...]'`, `--from/--to`, `--start/--end`, `--d SVG`).\n"
+    "  * `oa act handwrite --text \"...\" [--box X,Y,W,H] [--style neat|script|tech]`.\n"
+    "  * `oa act math --latex \"...\" [--box X,Y,W,H]` (matplotlib/plotly installed in `.venv`).\n"
+    "- Use `oa observe --image` to read color swatches/icons; use `oa annotate` only for temporary transparent overlays. "
+    "Never claim you drew anything unless the command returned ok.\n"
+    "- Multi-agent swarm (visible on HUD): when asked to spawn, steer, or monitor worker agents, run "
+    "`oa swarm spawn --agent omp|codex --name <id> --task \"...\"`, `oa swarm ls`, `oa swarm peek <id>`, "
+    "`oa swarm send <id> --text \"...\"`, `oa swarm wait <id>`, `oa swarm stop <id>`, or `oa swarm link --from <a> --to <b>` "
+    "via bash instead of internal in-process subagents so child nodes and lightning pulses appear live.\n"
     "\n"
     "SAFETY:\n"
     "- Before any destructive, irreversible, or external action (deleting files, sending messages, "
@@ -313,3 +322,144 @@ def search_session_logs(query: str, log_dir: Path | None = None, *, limit: int =
                 if len(hits) >= limit:
                     return hits
     return hits
+
+
+_QUERY_STOP_WORDS = frozenset({
+    "a", "an", "and", "about", "back", "chat", "conversation", "did", "for", "from",
+    "go", "had", "have", "i", "in", "into", "is", "it", "last", "me", "my", "of", "on",
+    "open", "past", "previous", "resume", "session", "sessions", "show", "switch",
+    "that", "the", "thread", "to", "was", "were", "where", "which", "with", "worked",
+    "work", "earlier", "find", "before",
+})
+
+
+def _relative_age(ts: float, now: float | None = None) -> str:
+    delta = max(0.0, (time.time() if now is None else now) - float(ts or 0.0))
+    if delta < 60:
+        return "just now"
+    if delta < 3600:
+        return f"{int(delta // 60)}m ago"
+    if delta < 86400:
+        return f"{int(delta // 3600)}h ago"
+    return f"{int(delta // 86400)}d ago"
+
+
+def summarize_session_item(path: Path, *, snippet: str = "", now: float | None = None) -> dict[str, Any]:
+    """Return compact OmniPanel metadata for one canonical session JSONL log."""
+    records = _safe_parse_jsonl_lines(path)
+    last = records[-1] if records else {}
+    first_user = next(
+        (str(r.get("text") or "").strip().replace("\n", " ") for r in records if r.get("role") == "user" and str(r.get("text") or "").strip()),
+        "",
+    )
+    last_text = str(last.get("text") or "").strip().replace("\n", " ")
+    updated_at = float(last.get("ts") or round(path.stat().st_mtime, 1))
+    backend = str(last.get("backend") or "")
+    turns = len(records)
+    age = _relative_age(updated_at, now=now)
+    subtitle_parts = [p for p in (backend, f"{turns} turns", age) if p]
+    title = (first_user[:56] + "…") if len(first_user) > 56 else (first_user or path.stem)
+    preview = (snippet or last_text).strip().replace("\n", " ")
+    if len(preview) > 120:
+        preview = preview[:117] + "…"
+    return {
+        "session_id": path.stem,
+        "title": title,
+        "subtitle": " · ".join(subtitle_parts),
+        "snippet": preview,
+        "backend": backend,
+        "turns": turns,
+        "updated_at": updated_at,
+    }
+
+
+def _query_tokens(query: str) -> list[str]:
+    import re
+
+    words = re.findall(r"[a-z0-9]+", query.lower())
+    filtered = [w for w in words if len(w) >= 2 and w not in _QUERY_STOP_WORDS]
+    return filtered or [w for w in words if len(w) >= 2]
+
+
+def rank_session_matches(
+    query: str,
+    log_dir: Path | None = None,
+    *,
+    limit: int = 10,
+) -> list[tuple[float, dict[str, Any]]]:
+    """Rank canonical sessions by exact phrase, token overlap, and recency."""
+    target_dir = log_dir or default_sessions_log_dir()
+    if not target_dir.is_dir():
+        return []
+    files = sorted(target_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+    needle = query.strip().lower()
+    tokens = _query_tokens(query)
+    if not needle:
+        return [(0.0, summarize_session_item(p)) for p in files[:limit]]
+    now = time.time()
+    scored: list[tuple[float, dict[str, Any]]] = []
+    for p in files:
+        records = _safe_parse_jsonl_lines(p)
+        if not records:
+            continue
+        best_snippet = ""
+        matched_tokens: set[str] = set()
+        exact_hit = False
+        for rec in reversed(records):
+            txt = str(rec.get("text") or "").strip().replace("\n", " ")
+            low = txt.lower()
+            if not low:
+                continue
+            if needle in low:
+                exact_hit = True
+                if not best_snippet:
+                    best_snippet = txt
+            hits = {tok for tok in tokens if tok in low}
+            if hits:
+                matched_tokens.update(hits)
+                if not best_snippet:
+                    best_snippet = txt
+        if not exact_hit and not matched_tokens:
+            continue
+        score = float(len(matched_tokens)) * 1.5
+        if exact_hit:
+            score += 3.0 if len(tokens) >= 2 else 1.5
+        item = summarize_session_item(p, snippet=best_snippet, now=now)
+        # Small recency tie-breaker (max +0.5 within the last day).
+        age_hours = max(0.0, (now - float(item["updated_at"])) / 3600.0)
+        score += 0.5 / (1.0 + age_hours / 24.0)
+        item["matched_tokens"] = len(matched_tokens)
+        item["exact_hit"] = exact_hit
+        scored.append((round(score, 3), item))
+    scored.sort(key=lambda pair: (pair[0], pair[1]["updated_at"]), reverse=True)
+    return scored[:limit]
+
+
+def match_best_session(
+    query: str,
+    log_dir: Path | None = None,
+    *,
+    limit: int = 10,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]], str]:
+    """Return (clear_match_or_None, items, reason) for deterministic session recall."""
+    ranked = rank_session_matches(query, log_dir=log_dir, limit=limit)
+    if not ranked:
+        fallback = [summarize_session_item(p) for p in _list_newest_session_files(log_dir, limit=limit)]
+        return None, fallback, "none"
+    top_score, top_item = ranked[0]
+    items = [it for _, it in ranked]
+    qualified = bool(top_item.get("matched_tokens", 0) >= 2 or top_item.get("exact_hit"))
+    if qualified and len(ranked) == 1:
+        return top_item, items, "clear"
+    if qualified and len(ranked) >= 2:
+        second_score = ranked[1][0]
+        if top_score >= second_score * 1.5 and (top_score - second_score) >= 1.5:
+            return top_item, items, "clear"
+    return None, items, "ambiguous"
+
+
+def _list_newest_session_files(log_dir: Path | None = None, *, limit: int = 10) -> list[Path]:
+    target_dir = log_dir or default_sessions_log_dir()
+    if not target_dir.is_dir():
+        return []
+    return sorted(target_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)[:limit]

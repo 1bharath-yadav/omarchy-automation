@@ -1,8 +1,9 @@
-"""oa-voice daemon & CLI: single-stream VAD + headless `hex transcribe` + warm agent + Phonon TTS."""
+"""oa-voice daemon & CLI: single-stream Silero VAD + Hex/Sarvam STT + warm agent pool + Phonon/Sarvam TTS."""
 
 from __future__ import annotations
 
 import asyncio
+import collections
 import os
 import sys
 import time
@@ -10,7 +11,6 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from hud_hub import publish_hud_event
 from lease_client import touch_lease, wake_lease
 from oa_config import agent_section, cfg_bool, cfg_int, cfg_str, load_config
 from safety import evaluate_gate, load_policy
@@ -19,18 +19,31 @@ from voice_barge_in import confirm_barge_in, handle_duplex_chunk
 from voice_duplex import (
     BargeInMonitor,
     BargeInPolicy,
-    detect_aec_source,
     detect_output_is_headset,
     duplex_enabled,
     estimate_heard_text,
 )
 from voice_hud_gate import HudGateClient, transcribe_and_resolve_gate
 from voice_ipc import cli_main, notify_voice_interrupt, voice_socket_path
-from voice_self_control import execute_self_command, parse_self_command
+from voice_panel_client import (
+    HudEventWriter,
+    build_sessions_panel_event,
+    listen_panel_replies,
+    open_panel_event,
+)
+from voice_sarvam import (
+    DEFAULT_SARVAM_TTS_LANG,
+    DEFAULT_SARVAM_TTS_MODEL,
+    load_sarvam_api_key,
+    run_sarvam_transcribe,
+)
+from voice_self_control import execute_self_command, parse_pending_confirm, parse_self_command
 from voice_sessions import (
     VoiceSessionStore,
     append_session_turn,
     default_sessions_log_dir,
+    match_best_session,
+    rank_session_matches,
     recent_session_summary,
 )
 from voice_stdio import AgentEvent, format_meter
@@ -44,7 +57,8 @@ from voice_tts import (
     terminate_proc,
 )
 from voice_vad import run_hex_transcribe, run_persistent_mic_vad, write_wav_file
-from voice_vad_ten import load_default_detector
+from voice_vad_silero import load_default_detector
+from warm_pool import agent_allowed, load_warm_policy, warm_agents
 
 __all__ = ["VoiceBridge", "main", "notify_voice_interrupt", "voice_socket_path"]
 
@@ -53,8 +67,18 @@ HEARTBEAT_INTERVAL_SEC = 60.0
 INITIAL_NO_SPEECH_MS: float | None = None
 FOLLOWUP_NO_SPEECH_MS: float | None = None
 POST_TTS_COOLDOWN_SEC = 0.30
-PROCESSING_WATCHDOG_SEC = 30.0
+PROCESSING_WATCHDOG_SEC = 45.0
+TOOL_WATCHDOG_SEC = 90.0
 ERROR_RECOVER_SEC = 1.5
+PENDING_PANEL_TTL_SEC = 20.0
+_STATE_DEFAULT_PHASE = {
+    "IDLE": "idle",
+    "LISTENING": "listening",
+    "RECORDING": "recording",
+    "PROCESSING": "thinking",
+    "SPEAKING": "speaking",
+    "ERROR": "error",
+}
 
 
 def _log(msg: str) -> None:
@@ -79,15 +103,46 @@ class VoiceBridge:
             host=cfg_str(cfg, "tts", "host", DEFAULT_TTS_HOST, env="OA_TTS_HOST"),
             port=cfg_int(cfg, "tts", "port", DEFAULT_TTS_PORT, env="OA_TTS_PORT"),
             voice=cfg_str(cfg, "tts", "voice", DEFAULT_TTS_VOICE, env="OA_TTS_VOICE"),
+            provider=cfg_str(cfg, "tts", "provider", "phonon", env="OA_TTS_PROVIDER"),
+            sarvam_model=cfg_str(cfg, "tts", "sarvam_model", DEFAULT_SARVAM_TTS_MODEL, env="SARVAM_TTS_MODEL"),
+            sarvam_language_code=cfg_str(cfg, "tts", "sarvam_language_code", DEFAULT_SARVAM_TTS_LANG, env="SARVAM_TTS_LANGUAGE"),
+            sarvam_speaker=cfg_str(cfg, "tts", "sarvam_speaker", "", env="SARVAM_TTS_SPEAKER"),
         )
-        self._transcribe_fn = transcribe_fn or run_hex_transcribe
+        self.stt_provider = cfg_str(cfg, "voice", "stt_provider", "hex", env="OA_STT_PROVIDER").strip().lower()
+        if transcribe_fn is not None:
+            self._transcribe_fn = transcribe_fn
+        elif self.stt_provider == "sarvam":
+            async def _sarvam_with_fallback(wav_path: Path, timeout: float = 20.0) -> tuple[int, str, str]:
+                if not load_sarvam_api_key():
+                    _log("SARVAM_API_KEY missing; falling back to local Hex STT")
+                    return await run_hex_transcribe(wav_path, timeout=timeout)
+                rc, text, err = await run_sarvam_transcribe(wav_path, timeout=timeout)
+                if rc not in (0, 4):
+                    _log(f"Sarvam STT failed ({err[:100]}); falling back to local Hex STT")
+                    return await run_hex_transcribe(wav_path, timeout=timeout)
+                return rc, text, err
+
+            self._transcribe_fn = _sarvam_with_fallback
+        else:
+            self._transcribe_fn = run_hex_transcribe
         self._wake_fn = wake_fn or (lambda: asyncio.to_thread(wake_lease))
         self._touch_fn = touch_fn or (lambda: asyncio.to_thread(touch_lease))
         self._hud_enabled = transcribe_fn is None
-        self._earcon_enabled = cfg_bool(cfg, "voice", "earcon", True, env="OA_VOICE_EARCON")
+        self._hud_writer = HudEventWriter()
+        self._earcon_enabled = cfg_bool(cfg, "voice", "earcon", False, env="OA_VOICE_EARCON")
         self.state = "IDLE"
+        self.phase = "idle"
+        self.ducked = False
         self.turn_id = 0
-        self.backend_name = cfg_str(cfg, "voice", "default_backend", "codex", env="OA_VOICE_BACKEND").lower()
+        self._hud_epoch = uuid.uuid4().hex[:8]
+        self._hud_seq = 0
+        self._tool_active = False
+        self._interrupt_seq = 0
+        self._duplex_probed_vad = False
+        self._pending_panel_prompt: dict[str, Any] | None = None
+        self._panel_listener_task: asyncio.Task[None] | None = None
+        self._panel_running = True
+        self.backend_name = cfg_str(cfg, "voice", "default_backend", "omp", env="OA_VOICE_BACKEND").lower()
         self._session_store = VoiceSessionStore()
         self.session_id = self._session_store.get_active_session_id() or uuid.uuid4().hex[:12]
         if self._hud_enabled:
@@ -95,6 +150,8 @@ class VoiceBridge:
         self._gate_client = HudGateClient(turn_id_fn=lambda: self.turn_id)
         self._active_watchdog: asyncio.Timeout | None = None
         self._handoff_note = ""
+        self._warm_backends: dict[str, AgentBackend] = {}
+        self._prewarm_lock = asyncio.Lock()
         self._cmd_lock = asyncio.Lock()
         self._vad = load_default_detector(max_initial_silence_ms=INITIAL_NO_SPEECH_MS)
         self._duplex = BargeInMonitor(
@@ -107,6 +164,8 @@ class VoiceBridge:
         self._completed_sentences: list[str] = []
         self._current_sentence = ""
         self._sentence_start_bytes = 0
+        self._last_response = ""
+        self._pending_queue: collections.deque[str] = collections.deque(maxlen=3)
         self._duck_snapshot: tuple[list[str], str, int] | None = None
         self._interrupted_heard: dict[int, str] = {}
         self._mic_open = False
@@ -116,18 +175,50 @@ class VoiceBridge:
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self.last_metrics: dict[str, Any] = {}
 
-    def _emit_hud(self, payload: dict[str, Any]) -> None:
+    def _emit_hud(self, payload: dict[str, Any], *, coalesce: bool = False) -> None:
         if self._hud_enabled:
-            publish_hud_event(payload, timeout=0.03)
+            self._hud_writer.emit(payload, coalesce=coalesce)
 
-    def _set_state(self, new_state: str, *, text: str | None = None, error: str | None = None) -> None:
-        self.state = new_state
-        msg: dict[str, Any] = {"t": "state", "voice": new_state}
+    def _emit_current_state(self, *, text: str | None = None, error: str | None = None, coalesce: bool = False) -> None:
+        self._hud_seq += 1
+        msg: dict[str, Any] = {
+            "t": "state",
+            "voice": self.state,
+            "phase": self.phase,
+            "ducked": self.ducked,
+            "turn_id": self.turn_id,
+            "queued_count": len(self._pending_queue),
+            "epoch": self._hud_epoch,
+            "seq": self._hud_seq,
+        }
         if text is not None:
             msg["text"] = text
         if error is not None:
             msg["error"] = error
-        self._emit_hud(msg)
+        if coalesce:
+            try:
+                self._emit_hud(msg, coalesce=True)
+            except TypeError:
+                self._emit_hud(msg)
+        else:
+            self._emit_hud(msg)
+
+    def _set_state(
+        self,
+        new_state: str,
+        *,
+        phase: str | None = None,
+        ducked: bool | None = None,
+        text: str | None = None,
+        error: str | None = None,
+    ) -> None:
+        self.state = new_state
+        self.phase = phase if phase is not None else _STATE_DEFAULT_PHASE.get(new_state, "idle")
+        if ducked is not None:
+            self.ducked = bool(ducked)
+        elif new_state in ("IDLE", "LISTENING", "RECORDING", "ERROR"):
+            self.ducked = False
+        self._emit_current_state(text=text, error=error)
 
     def _spawn_bg(self, coro: Any) -> None:
         task = asyncio.create_task(coro)
@@ -135,8 +226,20 @@ class VoiceBridge:
         task.add_done_callback(self._bg_tasks.discard)
 
     def _on_backend_event(self, event: AgentEvent) -> None:
-        if self._active_watchdog is not None and event.kind in ("tool_start", "text_delta"):
-            self._active_watchdog.reschedule(asyncio.get_running_loop().time() + PROCESSING_WATCHDOG_SEC)
+        if event.kind == "tool_start":
+            self._tool_active = True
+            if self._active_watchdog is not None:
+                self._active_watchdog.reschedule(asyncio.get_running_loop().time() + TOOL_WATCHDOG_SEC)
+            if self.state == "PROCESSING" and self.phase != "tool_running":
+                self.phase = "tool_running"
+                self._emit_current_state()
+        elif event.kind == "text_delta":
+            self._tool_active = False
+            if self._active_watchdog is not None:
+                self._active_watchdog.reschedule(asyncio.get_running_loop().time() + PROCESSING_WATCHDOG_SEC)
+            if self.state == "PROCESSING" and self.phase != "thinking":
+                self.phase = "thinking"
+                self._emit_current_state()
 
     async def _on_backend_approval(self, req_id: str, cmd_str: str) -> bool:
         decision = evaluate_gate(load_policy(), command=cmd_str, text=cmd_str)
@@ -154,23 +257,51 @@ class VoiceBridge:
             if wd is not None and not wd.expired():
                 wd.reschedule(asyncio.get_running_loop().time() + PROCESSING_WATCHDOG_SEC)
 
+    def _build_backend(self, name: str) -> AgentBackend:
+        cfg = load_config()
+        acfg = agent_section(cfg, name)
+        return create_backend(
+            name,
+            model=cfg_str(cfg, "voice", "model", "", env="OA_VOICE_MODEL") or None,
+            tools=cfg_str(cfg, "voice", "tools", "none", env="OA_VOICE_TOOLS"),
+            sandbox=cfg_str(cfg, "voice", "sandbox", "auto", env="OA_VOICE_SANDBOX"),
+            auto_approve=cfg_bool(cfg, "voice", "auto_approve", False, env="OA_VOICE_AUTO_APPROVE"),
+            fallback=cfg_str(cfg, "voice", "fallback_backend", "omp", env="OA_VOICE_FALLBACK_BACKEND").lower(),
+            agent_cfg=acfg,
+            oa_session_id=self.session_id,
+            on_event=self._on_backend_event,
+            on_approval=self._on_backend_approval,
+        )
+
     def _ensure_backend(self) -> AgentBackend:
         if self.backend is None:
-            cfg = load_config()
-            acfg = agent_section(cfg, self.backend_name)
-            self.backend = create_backend(
-                self.backend_name,
-                model=cfg_str(cfg, "voice", "model", "", env="OA_VOICE_MODEL") or None,
-                tools=cfg_str(cfg, "voice", "tools", "none", env="OA_VOICE_TOOLS"),
-                sandbox=cfg_str(cfg, "voice", "sandbox", "auto", env="OA_VOICE_SANDBOX"),
-                auto_approve=cfg_bool(cfg, "voice", "auto_approve", False, env="OA_VOICE_AUTO_APPROVE"),
-                fallback=cfg_str(cfg, "voice", "fallback_backend", "omp", env="OA_VOICE_FALLBACK_BACKEND").lower(),
-                agent_cfg=acfg,
-                oa_session_id=self.session_id,
-                on_event=self._on_backend_event,
-                on_approval=self._on_backend_approval,
-            )
+            pooled = self._warm_backends.get(self.backend_name)
+            if pooled is not None:
+                self.backend = pooled
+            else:
+                self.backend = self._build_backend(self.backend_name)
         return self.backend
+
+    async def prewarm_configured_agents(self) -> list[str]:
+        """Start every agent marked 'warm' in [warm] and keep it loaded for instant turns."""
+        async with self._prewarm_lock:
+            policy = load_warm_policy()
+            warmed: list[str] = []
+            for name in warm_agents(policy):
+                if name in self._warm_backends:
+                    warmed.append(name)
+                    continue
+                be = self.backend if (self.backend is not None and self.backend.name == name) else self._build_backend(name)
+                try:
+                    await be.start()
+                    self._warm_backends[name] = be
+                    if self.backend is None and name == self.backend_name:
+                        self.backend = be
+                    warmed.append(name)
+                    _log(f"warmed agent: {name}")
+                except Exception as exc:  # noqa: BLE001
+                    _log(f"prewarm failed ({name}): {exc}")
+            return warmed
 
     async def _ensure_mic_open(self) -> None:
         if self._mic_open and self._mic_task is not None and not self._mic_task.done():
@@ -178,20 +309,22 @@ class VoiceBridge:
         self._mic_open = True
         if not self._hud_enabled:
             return
-        aec_src = detect_aec_source()
-        if aec_src:
-            _log(f"mic target: {aec_src} (WebRTC AEC3)")
         self._mic_task = asyncio.create_task(
             run_persistent_mic_vad(
                 is_open=lambda: self._mic_open,
-                is_capturing=lambda: self.state in ("LISTENING", "RECORDING") or self._gate_client.awaiting,
+                is_capturing=lambda: (
+                    self._gate_client.awaiting
+                    or self.state == "LISTENING"
+                    or (self.state == "RECORDING" and self.phase != "transcribing")
+                ),
                 detector=self._vad,
                 on_speech_start=self._on_speech_start,
+                on_speech_cancel=self._on_speech_cancel,
                 on_rms=lambda lvl: self._emit_hud({"t": "rms", "level": lvl, "source": "mic"}),
                 on_utterance=self._on_utterance,
                 on_no_speech=self._on_no_speech,
                 on_duplex_chunk=self._on_duplex_chunk if self._duplex_enabled else None,
-                target_source=aec_src,
+                target_source=None,
                 terminate_fn=terminate_proc,
                 proc_holder=lambda p: setattr(self, "_mic_proc", p),
             )
@@ -224,13 +357,19 @@ class VoiceBridge:
     def _enter_listening(self, *, timeout_ms: float | None) -> None:
         self._duplex.reset()
         self._duck_snapshot = None
+        self._tool_active = False
         self._duck_event.set()
         self._vad.reset(max_initial_silence_ms=timeout_ms)
-        self._set_state("LISTENING", text="")
+        self._set_state("LISTENING", phase="listening", ducked=False, text="")
 
     def _on_speech_start(self) -> None:
         if self.state == "LISTENING" and not self._gate_client.awaiting:
-            self._set_state("RECORDING", text="")
+            self._set_state("RECORDING", phase="recording", ducked=False, text="")
+
+    def _on_speech_cancel(self) -> None:
+        # Return from RECORDING back to LISTENING when a short noise blip is discarded.
+        if self.state == "RECORDING" and self.phase == "recording" and not self._gate_client.awaiting:
+            self._set_state("LISTENING", phase="listening", ducked=False, text="")
 
     def _on_no_speech(self) -> None:
         if self.state == "LISTENING" and not self._gate_client.awaiting:
@@ -247,9 +386,8 @@ class VoiceBridge:
             return
         self.turn_id += 1
         my_turn = self.turn_id
-        self._set_state("PROCESSING")
-        if self._hud_enabled and self._earcon_enabled:
-            self._spawn_bg(play_earcon())
+        # Stay in RECORDING/transcribing until hex confirms real speech (no comet flash on rc=4 blips).
+        self._set_state("RECORDING", phase="transcribing", ducked=False)
         self._active_turn_task = asyncio.create_task(self._process_utterance(pcm, my_turn))
 
     async def _go_idle(self) -> None:
@@ -314,11 +452,32 @@ class VoiceBridge:
         if self.turn_id != my_turn:
             return
         if rc == 4 or not text.strip():
+            _log(f"stt turn {my_turn}: empty (rc={rc}, {stt_ms:.0f}ms)")
             self._enter_listening(timeout_ms=FOLLOWUP_NO_SPEECH_MS)
             return
         if rc != 0:
+            _log(f"stt turn {my_turn}: error rc={rc} ({stt_ms:.0f}ms): {err[:120]}")
             await self._recover_from_error(my_turn, err or f"hex transcribe rc={rc}")
             return
+        _log(f"stt turn {my_turn}: {stt_ms:.0f}ms {text[:120]!r}")
+        if self._hud_enabled and self._earcon_enabled:
+            self._spawn_bg(play_earcon())
+
+        pending = self._pending_panel_prompt
+        if pending is not None:
+            if time.monotonic() <= float(pending.get("expires_at", 0.0)):
+                ans = parse_pending_confirm(text)
+                if ans is True:
+                    self._pending_panel_prompt = None
+                    self._active_turn_task = None
+                    await self.open_sessions_panel(query=str(pending.get("query") or ""))
+                    return
+                if ans is False:
+                    self._pending_panel_prompt = None
+                    self._enter_listening(timeout_ms=FOLLOWUP_NO_SPEECH_MS)
+                    return
+            else:
+                self._pending_panel_prompt = None
 
         self_cmd = parse_self_command(text)
         if self_cmd is not None:
@@ -326,8 +485,8 @@ class VoiceBridge:
             self._active_turn_task = None
             self._spawn_bg(execute_self_command(self, self_cmd))
             return
-        # Keep user's transcript visible in the pill until the agent starts streaming text.
-        self._set_state("PROCESSING", text=text[:140])
+        # Show the fresh user transcript immediately as soon as STT finishes (text-only shine runs while working).
+        self._set_state("PROCESSING", phase="thinking", ducked=False, text=text[:140])
         await self._run_agent_and_tts(text, my_turn, stt_ms=stt_ms)
 
     async def _run_agent_and_tts(self, text: str, my_turn: int, *, stt_ms: float = 0.0) -> None:
@@ -357,9 +516,12 @@ class VoiceBridge:
                     break
                 self._current_sentence = sentence
                 self._sentence_start_bytes = int(getattr(self.speaker, "bytes_written", 0))
-                if self.state == "PROCESSING":
+                if self.state != "SPEAKING":
                     self._duplex.reset()
-                    self._set_state("SPEAKING", text=sentence[:140])
+                    self._set_state("SPEAKING", text=sentence[:400])
+                else:
+                    self.phase = "speaking"
+                    self._emit_current_state(text=sentence[:400])
                 await self._touch_fn()
 
                 def _on_first() -> None:
@@ -368,7 +530,6 @@ class VoiceBridge:
                         first_tts_ms = (time.monotonic() - t0) * 1000.0
 
                 try:
-                    self._emit_hud({"t": "state", "voice": "SPEAKING", "text": sentence[:140]})
                     await self.speaker.speak_sentence(
                         sentence,
                         on_first_chunk=_on_first,
@@ -385,7 +546,6 @@ class VoiceBridge:
                 await self.speaker.finish()
 
         tts_task = asyncio.create_task(_tts_consumer())
-        streamed = ""
         reply_chunks: list[str] = []
         turn_logged = False
         prompt_text = f"[Prior context: {self._handoff_note}]\n{text}" if self._handoff_note else text
@@ -404,18 +564,15 @@ class VoiceBridge:
                     if ttft_ms is None:
                         ttft_ms = (time.monotonic() - t0) * 1000.0
                     reply_chunks.append(delta)
-                    streamed = (streamed + delta)[-140:]
-                    self._emit_hud({
-                        "t": "state",
-                        "voice": "SPEAKING" if self.state == "SPEAKING" else "PROCESSING",
-                        "text": streamed,
-                    })
+                    # Keep the user transcript shimmering steadily during PROCESSING (zero FBO thrash).
+                    # _tts_consumer owns displayText once the first speakable sentence starts.
                     for sent in chunker.feed(delta):
                         await q.put(sent)
             self._active_watchdog = None
             if self.turn_id == my_turn:
                 for sent in chunker.flush():
                     await q.put(sent)
+            self._duck_event.set()
             await q.put(None)
             await tts_task
             self.last_metrics = {
@@ -425,9 +582,18 @@ class VoiceBridge:
                 "first_tts_ms": round(first_tts_ms, 1) if first_tts_ms is not None else None,
                 "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
             }
-            meter_line = format_meter(self.last_metrics)
-            if meter_line:
-                self._emit_hud({"t": "meter", "text": meter_line, **self.last_metrics})
+            _log(
+                f"turn {my_turn} done: stt={self.last_metrics['stt_ms']}ms "
+                f"ttft={self.last_metrics['agent_ttft_ms']}ms "
+                f"first_tts={self.last_metrics['first_tts_ms']}ms "
+                f"total={self.last_metrics['elapsed_ms']}ms"
+            )
+            # Keep metrics in self.last_metrics / logs; do not show stt/tts timings in the text pill.
+            _ = format_meter(self.last_metrics)
+            if reply_chunks:
+                full_reply = "".join(reply_chunks).strip()
+                if full_reply:
+                    self._last_response = full_reply[-400:]
             if self._hud_enabled and reply_chunks and not turn_logged:
                 turn_logged = True
                 append_session_turn(
@@ -438,6 +604,14 @@ class VoiceBridge:
                     latency_ms=self.last_metrics["elapsed_ms"],
                 )
             if self.turn_id == my_turn:
+                if self._pending_queue:
+                    queued_text = "\n".join(self._pending_queue)
+                    self._pending_queue.clear()
+                    self.turn_id += 1
+                    next_turn = self.turn_id
+                    self._set_state("PROCESSING", phase="thinking", ducked=False, text=queued_text[:140])
+                    self._active_turn_task = asyncio.create_task(self._run_agent_and_tts(queued_text, next_turn))
+                    return
                 await asyncio.sleep(POST_TTS_COOLDOWN_SEC)
                 if self.turn_id == my_turn and self._mic_open:
                     self._enter_listening(timeout_ms=FOLLOWUP_NO_SPEECH_MS)
@@ -466,24 +640,69 @@ class VoiceBridge:
         except (BackendError, OSError, RuntimeError, TimeoutError) as exc:
             await self.speaker.abort()
             tts_task.cancel()
+            try:
+                await tts_task
+            except (asyncio.CancelledError, BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            if self.backend is not None:
+                try:
+                    await asyncio.wait_for(self.backend.interrupt(), timeout=2.0)
+                except TimeoutError:
+                    # Backend stayed wedged past abort timeout — kill it so the next turn starts clean.
+                    _log(f"turn {my_turn}: backend interrupt timed out; closing hung backend process")
+                    try:
+                        await self.backend.close()
+                    except (BackendError, OSError, TimeoutError):
+                        pass
+                except (BackendError, OSError):
+                    pass
             if self.turn_id == my_turn:
                 await self._recover_from_error(my_turn, str(exc) or "agent stalled")
         finally:
             self._active_watchdog = None
+            self._duck_event.set()
             hb.cancel()
+
+    async def _reset_turn(self, *, next_state: str = "LISTENING", wait_backend: bool = False) -> None:
+        """Soft reset: abort active turn/audio, unblock _duck_event, keep pw-record open."""
+        self.turn_id += 1
+        self._pending_panel_prompt = None
+        self._pending_queue.clear()
+        self._duplex.reset()
+        self._duck_snapshot = None
+        self.ducked = False
+        self._tool_active = False
+        self._duck_event.set()
+        await self._cancel_active_turn(wait_backend=wait_backend)
+        if next_state == "LISTENING":
+            self._enter_listening(timeout_ms=FOLLOWUP_NO_SPEECH_MS)
+        else:
+            self._set_state(next_state, text="")
 
     async def cmd_start(self) -> dict[str, Any]:
         async with self._cmd_lock:
+            start_int_seq = self._interrupt_seq
             self.turn_id += 1
+            self._pending_panel_prompt = None
+            self._duck_event.set()
             if self.state in ("PROCESSING", "SPEAKING"):
                 await self._cancel_active_turn(wait_backend=True)
+            if self._hud_enabled:
+                self._hud_writer.start()
             self._spawn_bg(self._wake_fn())
             try:
                 headset = await asyncio.to_thread(detect_output_is_headset)
+                if self._interrupt_seq != start_int_seq:
+                    return {"ok": False, "state": self.state, "error": "interrupted during startup"}
                 self._duplex.policy = BargeInPolicy(headset=headset)
                 backend = self._ensure_backend()
-                self._spawn_bg(backend.start())
+                self._spawn_bg(self.prewarm_configured_agents())
                 await self._ensure_mic_open()
+                if self._interrupt_seq != start_int_seq:
+                    await self._close_mic()
+                    return {"ok": False, "state": self.state, "error": "interrupted during startup"}
+                self._ensure_panel_listener()
+                self._emit_hud({"t": "config", "backend": backend.name})
                 self._enter_listening(timeout_ms=INITIAL_NO_SPEECH_MS)
                 return {"ok": True, "state": self.state, "turn_id": self.turn_id}
             except Exception as exc:  # noqa: BLE001
@@ -497,14 +716,13 @@ class VoiceBridge:
         return {"ok": True, "state": self.state}
 
     async def cmd_interrupt(self) -> dict[str, Any]:
-        """Lock-free fast path for Esc x2 / session close: stop audio & abort turn immediately."""
+        """Lock-free hard stop for Esc x2 / session close: stop audio, abort turn, close mic."""
+        self._interrupt_seq += 1
         prev = self.state
         if prev == "IDLE" and not self._mic_open:
             return {"ok": True, "state": "IDLE", "noop": True}
-        self.turn_id += 1
-        await self._cancel_active_turn(wait_backend=False)
+        await self._reset_turn(next_state="IDLE", wait_backend=False)
         await self._close_mic()
-        self._set_state("IDLE", text="")
         return {"ok": True, "state": "IDLE", "interrupted_from": prev}
 
     async def cmd_toggle(self) -> dict[str, Any]:
@@ -516,37 +734,158 @@ class VoiceBridge:
         return {
             "ok": True,
             "state": self.state,
+            "phase": self.phase,
+            "ducked": self.ducked,
             "turn_id": self.turn_id,
             "session_id": self.session_id,
             "mic_open": self._mic_open,
             "backend": self.backend.name if self.backend else self.backend_name,
+            "warm_policy": load_warm_policy(),
+            "warm_agents_loaded": sorted(self._warm_backends.keys()),
             "metrics": self.last_metrics,
         }
 
-    async def cmd_new_session(self) -> dict[str, Any]:
-        async with self._cmd_lock:
-            await self.cmd_interrupt()
-            if self.backend is not None:
+    def _ensure_panel_listener(self) -> None:
+        if not self._hud_enabled:
+            return
+        if self._panel_listener_task is not None and not self._panel_listener_task.done():
+            return
+        self._panel_listener_task = asyncio.create_task(
+            listen_panel_replies(self._on_panel_reply, is_running=lambda: self._panel_running)
+        )
+
+    async def _speak_brief(self, text: str) -> None:
+        # Never hijack turn_id from an active user turn/STT; abort stale turn cleanly first.
+        if self._active_turn_task is not None and not self._active_turn_task.done():
+            return
+        self.turn_id += 1
+        my_turn = self.turn_id
+        self._duplex.reset()
+        self._duck_event.set()
+        if hasattr(self.speaker, "reset_turn_counters"):
+            self.speaker.reset_turn_counters()
+        self._set_state("SPEAKING", phase="speaking", ducked=False, text=text[:140])
+        try:
+            try:
+                await self.speaker.speak_sentence(
+                    text,
+                    on_rms=lambda lvl: self._emit_hud({"t": "rms", "level": lvl, "source": "tts"}),
+                )
+            except TypeError:
+                await self.speaker.speak_sentence(text)
+            if self.turn_id == my_turn:
+                await self.speaker.finish()
+        except (BackendError, OSError, BrokenPipeError, ConnectionResetError):
+            pass
+        if self.turn_id != my_turn:
+            return
+        if self._mic_open:
+            self._enter_listening(timeout_ms=FOLLOWUP_NO_SPEECH_MS)
+        else:
+            self._set_state("IDLE", text="")
+
+    async def open_sessions_panel(
+        self,
+        *,
+        query: str = "",
+        anchor: str = "pill",
+        x: int | None = None,
+        y: int | None = None,
+    ) -> dict[str, Any]:
+        items = [it for _, it in rank_session_matches(query, limit=12)]
+        ev = build_sessions_panel_event(items, query=query, anchor=anchor, x=x, y=y)
+        self._ensure_panel_listener()
+        opened = open_panel_event(ev) if self._hud_enabled else True
+        # Return to LISTENING after voice self-control, but never clobber an active IPC-concurrent turn.
+        if self._mic_open and self._active_turn_task is None and self.state != "SPEAKING":
+            self._enter_listening(timeout_ms=FOLLOWUP_NO_SPEECH_MS)
+        return {"ok": opened, "panel_id": ev["id"], "count": len(items), "query": query}
+
+    async def close_sessions_panel(self) -> dict[str, Any]:
+        closed = open_panel_event({"t": "panel", "action": "close"}) if self._hud_enabled else True
+        if self._mic_open and self._active_turn_task is None and self.state != "SPEAKING":
+            self._enter_listening(timeout_ms=FOLLOWUP_NO_SPEECH_MS)
+        return {"ok": closed}
+
+    async def recall_session(self, query: str) -> dict[str, Any]:
+        best, items, reason = match_best_session(query, limit=10)
+        if best is not None:
+            sid = str(best["session_id"])
+            res = await self.cmd_resume_session(sid)
+            if res.get("ok"):
+                title = str(best.get("title") or sid)
+                await self._speak_brief(f"Resumed {title}.")
+                return {"ok": True, "action": "resumed", "session_id": sid, "reason": reason}
+        self._pending_panel_prompt = {
+            "kind": "open_sessions_panel",
+            "query": query,
+            "expires_at": time.monotonic() + PENDING_PANEL_TTL_SEC,
+        }
+        msg = (
+            f"I found {len(items)} matching sessions. Should I open the panel so you can pick one?"
+            if items and reason == "ambiguous"
+            else "I couldn't find one clear match. Should I open the sessions panel?"
+        )
+        await self._speak_brief(msg)
+        return {"ok": True, "action": "asked_panel", "count": len(items), "reason": reason}
+
+    async def _on_panel_reply(self, msg: dict[str, Any]) -> None:
+        if str(msg.get("mode") or "") != "sessions":
+            return
+        if str(msg.get("status") or "") != "selected":
+            return
+        sid = str(msg.get("value") or "").strip()
+        if not sid:
+            return
+        res = await self.cmd_resume_session(sid)
+        if res.get("ok"):
+            await self._speak_brief(f"Resumed session {sid[:6]}.")
+
+    async def _warm_backend_bg(self) -> None:
+        try:
+            await self._ensure_backend().start()
+        except Exception as exc:  # noqa: BLE001
+            _log(f"backend warm failed ({self.backend_name}): {exc}")
+
+    async def _swap_backend_keep_mic(self, *, close_pooled: bool = True) -> bool:
+        """Reset turn and swap current backend while keeping pw-record open (and optionally pooled warm agents)."""
+        was_mic_open = self._mic_open
+        await self._reset_turn(next_state=("LISTENING" if was_mic_open else "IDLE"), wait_backend=True)
+        if self.backend is not None:
+            if not close_pooled and self._warm_backends.get(self.backend.name) is self.backend:
+                self.backend = None
+            else:
+                if self._warm_backends.get(self.backend.name) is self.backend:
+                    self._warm_backends.pop(self.backend.name, None)
                 await self.backend.close()
                 self.backend = None
-            self._session_store.clear(self.backend_name)
+        return was_mic_open
+
+    async def cmd_new_session(self) -> dict[str, Any]:
+        async with self._cmd_lock:
+            was_mic_open = await self._swap_backend_keep_mic()
+            self._session_store.clear_for_session(self.session_id, self.backend_name)
             self.session_id = uuid.uuid4().hex[:12]
             if self._hud_enabled:
                 self._session_store.set_active_session_id(self.session_id)
             self._handoff_note = ""
+            if was_mic_open and self._hud_enabled:
+                self._spawn_bg(self._warm_backend_bg())
             return {"ok": True, "session_id": self.session_id, "backend": self.backend_name}
 
     async def cmd_switch_backend(self, target: str) -> dict[str, Any]:
         choice = target.strip().lower()
         if choice not in ("codex", "omp", "opencode", "claude"):
             return {"ok": False, "error": f"unknown backend {target!r}; expected codex, omp, opencode, or claude"}
+        if not agent_allowed(load_warm_policy(), choice):
+            return {"ok": False, "error": f"backend {choice!r} is disabled in [warm] (set to 'warm' or 'lazy' in config.toml)"}
         async with self._cmd_lock:
-            await self.cmd_interrupt()
-            if self.backend is not None:
-                await self.backend.close()
-                self.backend = None
+            was_mic_open = await self._swap_backend_keep_mic(close_pooled=False)
             self._handoff_note = recent_session_summary(self.session_id)
             self.backend_name = choice
+            self._emit_hud({"t": "config", "backend": choice})
+            if was_mic_open and self._hud_enabled:
+                self._spawn_bg(self._warm_backend_bg())
             return {"ok": True, "backend": choice, "session_id": self.session_id, "handoff": bool(self._handoff_note)}
 
     async def cmd_resume_session(self, session_id: str) -> dict[str, Any]:
@@ -556,21 +895,32 @@ class VoiceBridge:
         if not (default_sessions_log_dir() / f"{sid}.jsonl").is_file():
             return {"ok": False, "error": f"session not found: {sid}"}
         async with self._cmd_lock:
-            await self.cmd_interrupt()
-            if self.backend is not None:
-                await self.backend.close()
-                self.backend = None
+            was_mic_open = await self._swap_backend_keep_mic()
             self.session_id = sid
             if self._hud_enabled:
                 self._session_store.set_active_session_id(sid)
             has_native = bool(self._session_store.get_for_session(sid, self.backend_name))
             self._handoff_note = "" if has_native else recent_session_summary(sid)
+            if was_mic_open and self._hud_enabled:
+                self._spawn_bg(self._warm_backend_bg())
             return {"ok": True, "session_id": sid, "backend": self.backend_name, "handoff": bool(self._handoff_note)}
 
     async def shutdown(self) -> None:
+        self._panel_running = False
+        if self._panel_listener_task is not None and not self._panel_listener_task.done():
+            self._panel_listener_task.cancel()
         await self.cmd_interrupt()
+        if self._hud_enabled:
+            await self._hud_writer.stop()
+        closed: set[int] = set()
         if self.backend is not None:
+            closed.add(id(self.backend))
             await self.backend.close()
+        for be in list(self._warm_backends.values()):
+            if id(be) not in closed:
+                closed.add(id(be))
+                await be.close()
+        self._warm_backends.clear()
 
 
 def main(argv: list[str] | None = None) -> int:

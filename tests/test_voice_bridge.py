@@ -214,10 +214,64 @@ def test_omp_adapter_deltas_and_slash_agent_invoked_false(monkeypatch: pytest.Mo
 
         adapter = OmpRpcAdapter(spawn_fn=_spawn)
         got = [d async for d in adapter.send_user("hello", turn_id=1)]
-        slash = [d async for d in adapter.send_user("/help", turn_id=2)]
+        got2 = [d async for d in adapter.send_user("again", turn_id=2)]
+        slash = [d async for d in adapter.send_user("/help", turn_id=3)]
         await adapter.close()
         assert "".join(got) == "Hi there."
+        assert "".join(got2) == "Hi there."
         assert slash == []
+
+    asyncio.run(_run())
+
+
+def test_omp_adapter_ignores_stale_settled_preserves_tool_phase_and_surfaces_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    from voice_stdio import AgentEvent, BackendError
+
+    monkeypatch.setattr("shutil.which", lambda _n: "/usr/bin/omp")
+
+    async def _run() -> None:
+        proc_holder: dict[str, _FakeProc] = {}
+        events: list[AgentEvent] = []
+
+        def _on_write(obj: dict[str, Any]) -> None:
+            p = proc_holder["p"]
+            if obj.get("message") == "tool":
+                # Inject stale session_settled from a prior turn plus unmatched prompt_result.
+                p.push({"type": "session_settled"})
+                p.push({"type": "prompt_result", "id": "p-stale", "agentInvoked": True, "sessionSettled": True})
+                p.push({"type": "tool_execution_start", "toolName": "bash"})
+                p.push({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "Done."}})
+                p.push({"type": "prompt_result", "id": obj["id"], "agentInvoked": True, "sessionSettled": True})
+                p.push({"type": "session_settled"})
+            elif obj.get("message") == "boom":
+                p.push({
+                    "type": "prompt_result",
+                    "id": obj["id"],
+                    "agentInvoked": True,
+                    "status": "error",
+                    "sessionSettled": True,
+                    "error": {"message": "model exploded"},
+                })
+                p.push({"type": "session_settled"})
+
+        async def _spawn(*_args: Any, **_kwargs: Any) -> _FakeProc:
+            p = _FakeProc(_on_write)
+            p.push({"type": "ready", "protocolVersion": 1})
+            proc_holder["p"] = p
+            return p
+
+        adapter = OmpRpcAdapter(tools="bash", spawn_fn=_spawn, on_event=events.append)
+        got = [d async for d in adapter.send_user("tool", turn_id=1)]
+        assert got == ["Done."]
+        assert [e.kind for e in events] == ["tool_start", "text_delta"]
+
+        try:
+            async for _ in adapter.send_user("boom", turn_id=2):
+                pass
+            raise AssertionError("expected BackendError")
+        except BackendError as exc:
+            assert "model exploded" in str(exc)
+        await adapter.close()
 
     asyncio.run(_run())
 
@@ -374,3 +428,357 @@ def test_abort_watcher_invokes_on_abort_and_notify_handles_missing_sock(tmp_path
     assert watcher.process_evdev_event(1, 1, 1, 1.2)
     assert called == [1]
     assert notify_voice_interrupt(sock_path=tmp_path / "missing.sock") is False
+
+
+def test_voice_bridge_epoch_seq_and_tool_phase() -> None:
+    from voice_stdio import AgentEvent
+
+    bridge = VoiceBridge(
+        backend=_FakeBackend([]),
+        speaker=_FakeSpeaker(),
+        transcribe_fn=lambda _w: asyncio.sleep(0, result=(0, "", "")),
+        wake_fn=lambda: asyncio.sleep(0, result=True),
+        touch_fn=lambda: asyncio.sleep(0, result=True),
+    )
+    events: list[dict[str, object]] = []
+    bridge._emit_hud = events.append  # type: ignore[method-assign]
+    bridge._set_state("PROCESSING", phase="thinking", text="working")
+    bridge._on_backend_event(AgentEvent(kind="tool_start", text="commandExecution"))
+    assert bridge.phase == "tool_running"
+    bridge._on_backend_event(AgentEvent(kind="text_delta", text="Done."))
+    assert bridge.phase == "thinking"
+    assert [e["seq"] for e in events] == [1, 2, 3]
+    assert all(e["epoch"] == bridge._hud_epoch for e in events)
+    assert [e["phase"] for e in events] == ["thinking", "tool_running", "thinking"]
+
+
+def test_codex_ignores_stale_turn_completed(tmp_path: Path) -> None:
+    from voice_backend_codex import CodexAppServerAdapter
+    from voice_stdio import AgentEvent
+
+    seen_events: list[AgentEvent] = []
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.returncode = None
+            self.stdout = asyncio.StreamReader()
+            self.stderr = asyncio.StreamReader()
+            self.stdin = _DummyWriter(self.stdout)
+            self.stderr.feed_eof()
+
+    class _DummyWriter:
+        def __init__(self, stdout: asyncio.StreamReader) -> None:
+            self._stdout = stdout
+
+        def write(self, data: bytes) -> None:
+            import json
+
+            req = json.loads(data.decode("utf-8"))
+            rid = req.get("id")
+            self._stdout.feed_data((json.dumps({"id": rid, "result": {"turn": {"id": "turn-new"}}}) + "\n").encode())
+            self._stdout.feed_data(b'{"method":"turn/completed","params":{"turn":{"id":"turn-old"}}}\n')
+            self._stdout.feed_data(b'{"method":"item/started","params":{"item":{"type":"commandExecution"}}}\n')
+            self._stdout.feed_data(b'{"method":"item/agentMessage/delta","params":{"delta":"Fresh reply."}}\n')
+            self._stdout.feed_data(b'{"method":"turn/completed","params":{"turn":{"id":"turn-new"}}}\n')
+            self._stdout.feed_eof()
+
+        async def drain(self) -> None:
+            return None
+
+        def is_closing(self) -> bool:
+            return False
+
+        def close(self) -> None:
+            return None
+
+    async def _run() -> list[str]:
+        adapter = CodexAppServerAdapter(codex_home=tmp_path, on_event=seen_events.append)
+        adapter._proc = _FakeProc()  # type: ignore[assignment]
+        adapter._thread_id = "thr-1"
+        out: list[str] = []
+        async for d in adapter.send_user("hi", turn_id=2):
+            out.append(d)
+        return out
+
+    deltas = asyncio.run(_run())
+    assert deltas == ["Fresh reply."]
+    assert [e.kind for e in seen_events] == ["tool_start", "text_delta"]
+
+
+def test_codex_turn_start_error_raises_immediately(tmp_path: Path) -> None:
+    from voice_backend_codex import CodexAppServerAdapter
+    from voice_stdio import BackendError
+
+    class _ErrWriter:
+        def __init__(self, stdout: asyncio.StreamReader) -> None:
+            self._stdout = stdout
+
+        def write(self, data: bytes) -> None:
+            import json
+
+            rid = json.loads(data.decode("utf-8")).get("id")
+            self._stdout.feed_data((json.dumps({"id": rid, "error": {"message": "bad request"}}) + "\n").encode())
+            self._stdout.feed_eof()
+
+        async def drain(self) -> None:
+            return None
+
+        def is_closing(self) -> bool:
+            return False
+
+        def close(self) -> None:
+            return None
+
+    class _Proc:
+        def __init__(self) -> None:
+            self.returncode = None
+            self.stdout = asyncio.StreamReader()
+            self.stderr = asyncio.StreamReader()
+            self.stdin = _ErrWriter(self.stdout)
+            self.stderr.feed_eof()
+
+    async def _run() -> None:
+        adapter = CodexAppServerAdapter(codex_home=tmp_path)
+        adapter._proc = _Proc()  # type: ignore[assignment]
+        adapter._thread_id = "thr-1"
+        try:
+            async for _ in adapter.send_user("hi", turn_id=1):
+                pass
+            raise AssertionError("expected BackendError")
+        except BackendError as exc:
+            assert "bad request" in str(exc)
+
+    asyncio.run(_run())
+
+
+def test_resume_session_keeps_mic_open_and_brief_respects_turn_id(tmp_path: Path, monkeypatch: Any) -> None:
+    from voice_sessions import append_session_turn
+
+    append_session_turn("sess-keep", role="user", text="hello", backend="codex", log_dir=tmp_path)
+    monkeypatch.setattr("voice_bridge.default_sessions_log_dir", lambda: tmp_path)
+
+    class _InterruptingSpeaker(_FakeSpeaker):
+        def __init__(self, bridge_ref: list[VoiceBridge]) -> None:
+            super().__init__()
+            self._bridge_ref = bridge_ref
+
+        async def speak_sentence(self, text: str, *, on_first_chunk: Any = None, on_rms: Any = None) -> int:
+            del on_rms
+            if on_first_chunk is not None:
+                on_first_chunk()
+            self.spoken.append(text)
+            # Simulate barge-in advancing turn_id mid-announcement.
+            self._bridge_ref[0].turn_id += 1
+            self._bridge_ref[0].state = "PROCESSING"
+            return len(text)
+
+    async def _noop() -> bool:
+        return True
+
+    async def _run() -> None:
+        ref: list[VoiceBridge] = []
+        spk = _InterruptingSpeaker(ref)
+        bridge = VoiceBridge(
+            backend=_FakeBackend([]),
+            speaker=spk,
+            transcribe_fn=lambda _w: asyncio.sleep(0, result=(0, "", "")),
+            wake_fn=_noop,
+            touch_fn=_noop,
+        )
+        ref.append(bridge)
+        bridge._mic_open = True
+        bridge.state = "LISTENING"
+        await bridge._on_panel_reply({"mode": "sessions", "status": "selected", "value": "sess-keep"})
+        assert bridge._mic_open is True
+        # Because turn_id bumped mid-_speak_brief, _speak_brief must NOT overwrite PROCESSING back to LISTENING.
+        assert bridge.state == "PROCESSING"
+
+    asyncio.run(_run())
+
+
+def test_open_sessions_panel_does_not_clobber_speaking_state() -> None:
+    async def _noop() -> bool:
+        return True
+
+    async def _run() -> None:
+        bridge = VoiceBridge(
+            backend=_FakeBackend([]),
+            speaker=_FakeSpeaker(),
+            transcribe_fn=lambda _w: asyncio.sleep(0, result=(0, "", "")),
+            wake_fn=_noop,
+            touch_fn=_noop,
+        )
+        bridge._mic_open = True
+        bridge.state = "SPEAKING"
+        bridge.phase = "speaking"
+        res = await bridge.open_sessions_panel()
+        assert res["ok"] is True
+        assert bridge.state == "SPEAKING"
+        assert bridge.phase == "speaking"
+
+    asyncio.run(_run())
+
+
+def test_pending_panel_confirm_returns_to_listening() -> None:
+    async def _noop() -> bool:
+        return True
+
+    async def _yes(_wav: Path) -> tuple[int, str, str]:
+        return 0, "yes", ""
+
+    async def _run() -> None:
+        import time
+
+        bridge = VoiceBridge(
+            backend=_FakeBackend([]),
+            speaker=_FakeSpeaker(),
+            transcribe_fn=_yes,
+            wake_fn=_noop,
+            touch_fn=_noop,
+        )
+        bridge._mic_open = True
+        bridge.state = "RECORDING"
+        bridge.phase = "transcribing"
+        bridge._pending_panel_prompt = {"kind": "open_sessions_panel", "query": "", "expires_at": time.monotonic() + 10.0}
+        bridge._active_turn_task = asyncio.create_task(bridge._process_utterance(b"\x00" * 1024, bridge.turn_id))
+        await asyncio.sleep(0.05)
+        assert bridge.state == "LISTENING"
+        assert bridge.phase == "listening"
+        assert bridge._active_turn_task is None
+
+    asyncio.run(_run())
+
+
+def test_cmd_interrupt_aborts_inflight_cmd_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    import voice_bridge
+
+    async def _noop() -> bool:
+        return True
+
+    async def _run() -> None:
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        def _slow_headset() -> bool:
+            entered.set()
+            import time
+
+            time.sleep(0.05)
+            return False
+
+        monkeypatch.setattr(voice_bridge, "detect_output_is_headset", _slow_headset)
+        bridge = VoiceBridge(
+            backend=_FakeBackend([]),
+            speaker=_FakeSpeaker(),
+            transcribe_fn=lambda _w: asyncio.sleep(0, result=(0, "", "")),
+            wake_fn=_noop,
+            touch_fn=_noop,
+        )
+        start_task = asyncio.create_task(bridge.cmd_start())
+        await asyncio.sleep(0.01)
+        await bridge.cmd_interrupt()
+        res = await start_task
+        assert res["ok"] is False
+        assert bridge.state == "IDLE"
+        del release
+
+    asyncio.run(_run())
+
+
+def test_run_hex_transcribe_auto_omits_language(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import voice_vad
+
+    captured: list[list[str]] = []
+
+    class _FakeProc:
+        returncode = 0
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return b"ok", b""
+
+    async def _fake_exec(*cmd: str, **kwargs: Any) -> _FakeProc:
+        captured.append(list(cmd))
+        return _FakeProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+    wav = tmp_path / "a.wav"
+    wav.write_bytes(b"RIFF")
+
+    asyncio.run(voice_vad.run_hex_transcribe(wav, language="auto"))
+    asyncio.run(voice_vad.run_hex_transcribe(wav, language="en"))
+    assert "--language" not in captured[0]
+    assert "--language" in captured[1] and "en" in captured[1]
+
+
+def test_speech_cancel_exits_stuck_recording_only_when_recording_phase() -> None:
+    async def _noop() -> bool:
+        return True
+
+    bridge = VoiceBridge(
+        backend=_FakeBackend([]),
+        speaker=_FakeSpeaker(),
+        transcribe_fn=lambda _w: asyncio.sleep(0, result=(0, "", "")),
+        wake_fn=_noop,
+        touch_fn=_noop,
+    )
+    bridge.state = "RECORDING"
+    bridge.phase = "recording"
+    bridge._on_speech_cancel()
+    assert bridge.state == "LISTENING"
+    assert bridge.phase == "listening"
+
+    # Must not interrupt active STT transcription.
+    bridge.state = "RECORDING"
+    bridge.phase = "transcribing"
+    bridge._on_speech_cancel()
+    assert bridge.state == "RECORDING"
+    assert bridge.phase == "transcribing"
+
+
+def test_omp_handles_extension_ui_request() -> None:
+    async def _run() -> None:
+        frames = [
+            {"type": "ready"},
+            {"type": "extension_ui_request", "id": "ui-1", "method": "confirm"},
+            {"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "ok"}},
+            {"type": "prompt_result", "id": "p-1", "status": "ok", "sessionSettled": True},
+            {"type": "session_settled"},
+        ]
+        sent: list[dict[str, Any]] = []
+
+        class _FakeStdin:
+            def write(self, data: bytes) -> None:
+                sent.append(json.loads(data.decode("utf-8")))
+
+            async def drain(self) -> None:
+                pass
+
+        class _FakeStdout:
+            def __init__(self, items: list[dict[str, Any]]) -> None:
+                self._items = [json.dumps(x).encode("utf-8") + b"\n" for x in items]
+
+            async def readline(self) -> bytes:
+                return self._items.pop(0) if self._items else b""
+
+        class _FakeProc:
+            returncode = None
+            stdin = _FakeStdin()
+            stdout = _FakeStdout(frames)
+            stderr = _FakeStdout([])
+
+            def terminate(self) -> None:
+                self.returncode = 0
+
+            async def wait(self) -> int:
+                return 0
+
+        async def _spawn(*_a: Any, **_k: Any) -> _FakeProc:
+            return _FakeProc()
+
+        adapter = OmpRpcAdapter(spawn_fn=_spawn, auto_approve=False)
+        chunks = [c async for c in adapter.send_user("hi", turn_id=1)]
+        assert chunks == ["ok"]
+        ui_replies = [m for m in sent if m.get("type") == "extension_ui_response"]
+        assert ui_replies == [{"type": "extension_ui_response", "id": "ui-1", "cancelled": True}]
+
+    asyncio.run(_run())

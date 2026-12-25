@@ -32,18 +32,115 @@ def test_voice_session_store_roundtrip(tmp_path: Path) -> None:
 def test_omp_build_cmd_uses_append_prompt_and_persistent_session(tmp_path: Path) -> None:
     store = VoiceSessionStore(tmp_path / "sessions.json")
     sdir = tmp_path / "omp-sessions"
-    adapter = OmpRpcAdapter(system_prompt="Speak briefly.", session_store=store, session_dir=sdir)
+
+    class _ReadyProc:
+        def __init__(self) -> None:
+            self.stdin = None
+            self.stdout = asyncio.StreamReader()
+            self.stdout.feed_data(b'{"type":"ready"}\n')
+            self.stdout.feed_eof()
+            self.stderr = asyncio.StreamReader()
+            self.stderr.feed_eof()
+            self.returncode = None
+
+        def terminate(self) -> None:
+            self.returncode = 0
+
+        async def wait(self) -> int:
+            return 0
+
+    async def _spawn(*_cmd: str, **_kwargs: object) -> _ReadyProc:
+        return _ReadyProc()
+
+    adapter = OmpRpcAdapter(
+        system_prompt="Speak briefly.",
+        session_store=store,
+        session_dir=sdir,
+        oa_session_id="oa-42",
+        spawn_fn=_spawn,
+    )
     cmd1 = adapter.build_cmd()
     assert "--append-system-prompt" in cmd1
     assert "--system-prompt" not in cmd1
     assert "--no-session" not in cmd1
     assert "--session-dir" in cmd1 and str(sdir) in cmd1
     assert "--session-id" in cmd1
-    sid = store.get("omp")
-    assert sid
+    # Must NOT persist pointer before ready frame.
+    assert store.get_for_session("oa-42", "omp") is None
 
+    asyncio.run(adapter.start())
+    sid = store.get_for_session("oa-42", "omp")
+    assert sid
+    assert store.get_for_session("oa-99", "omp") is None
     cmd2 = adapter.build_cmd()
     assert "--resume" in cmd2 and sid in cmd2
+    asyncio.run(adapter.close())
+
+
+def test_omp_start_falls_back_to_fresh_session_on_stale_resume(tmp_path: Path) -> None:
+    store = VoiceSessionStore(tmp_path / "sessions.json")
+    store.set("omp", "stale-omp-session")
+    cmds: list[tuple[str, ...]] = []
+
+    class _FakeProc:
+        def __init__(self, stdout_lines: list[bytes], stderr_lines: list[bytes], rc: int | None) -> None:
+            self.stdin = None
+            self.stdout = asyncio.StreamReader()
+            self.stderr = asyncio.StreamReader()
+            for ln in stdout_lines:
+                self.stdout.feed_data(ln)
+            self.stdout.feed_eof()
+            for ln in stderr_lines:
+                self.stderr.feed_data(ln)
+            self.stderr.feed_eof()
+            self.returncode = rc
+
+        def terminate(self) -> None:
+            self.returncode = 0
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+        async def wait(self) -> int:
+            return 0 if self.returncode is None else self.returncode
+
+    async def _spawn(*cmd: str, **_kwargs: object) -> _FakeProc:
+        cmds.append(cmd)
+        if len(cmds) == 1:
+            return _FakeProc([], [b'Error: Session "stale-omp-session" not found.\n'], 1)
+        return _FakeProc([b'{"type":"ready"}\n'], [], None)
+
+    adapter = OmpRpcAdapter(
+        system_prompt="Speak briefly.",
+        session_store=store,
+        session_dir=tmp_path / "omp-sessions",
+        spawn_fn=_spawn,
+    )
+    asyncio.run(adapter.start())
+    assert len(cmds) == 2
+    assert "--resume" in cmds[0] and "stale-omp-session" in cmds[0]
+    assert "--session-id" in cmds[1]
+    assert store.get("omp") and store.get("omp") != "stale-omp-session"
+    asyncio.run(adapter.close())
+
+
+def test_match_best_session_clear_ambiguous_and_none(tmp_path: Path) -> None:
+    from voice_sessions import append_session_turn, match_best_session
+
+    ldir = tmp_path / "sessions"
+    append_session_turn("sess-sql", role="user", text="Revise playground sql joins and group by", backend="codex", log_dir=ldir)
+    append_session_turn("sess-wb1", role="user", text="Check whiteboard toolbar icons", backend="codex", log_dir=ldir)
+    append_session_turn("sess-wb2", role="user", text="Check whiteboard shortcuts list", backend="omp", log_dir=ldir)
+
+    best, items, reason = match_best_session("playground sql", log_dir=ldir)
+    assert reason == "clear" and best is not None and best["session_id"] == "sess-sql"
+    assert items[0]["title"].startswith("Revise playground")
+
+    best2, items2, reason2 = match_best_session("whiteboard", log_dir=ldir)
+    assert reason2 == "ambiguous" and best2 is None and len(items2) == 2
+
+    best3, items3, reason3 = match_best_session("quantum topology", log_dir=ldir)
+    assert reason3 == "none" and best3 is None and len(items3) == 3
 
 
 def test_codex_start_persists_resumes_and_falls_back(tmp_path: Path) -> None:

@@ -14,6 +14,7 @@ from typing import Any
 from hud_hub import HudHub, hud_socket_path
 from lease_client import lease_socket_path
 from oa_config import cfg_float, load_config
+from warm_pool import all_managed_units, load_warm_policy, service_units_for_policy
 
 TARGET_UNIT = "oa-session.target"
 SLICE_UNIT = "oa-warm.slice"
@@ -117,15 +118,17 @@ class LeaseManager:
         is_active_fn: Callable[[], Awaitable[bool]] | None = None,
         mem_available_fn: Callable[[], float | None] = read_mem_available_mb,
         drm_mem_fn: Callable[[], float] = read_drm_resident_mb,
+        has_active_work_fn: Callable[[], bool] | None = None,
         clock_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         self.ttl_sec = max(1.0, float(ttl_sec))
         self.min_mem_available_mb = float(min_mem_available_mb)
-        self._start_fn = start_fn or (lambda: _run_systemctl("start", TARGET_UNIT, timeout=30.0))
-        self._stop_fn = stop_fn or (lambda: _run_systemctl("stop", TARGET_UNIT, timeout=15.0))
+        self._start_fn = start_fn or self._default_start
+        self._stop_fn = stop_fn or self._default_stop
         self._is_active_fn = is_active_fn or self._default_is_active
         self._mem_available_fn = mem_available_fn
         self._drm_mem_fn = drm_mem_fn
+        self._has_active_work_fn = has_active_work_fn or (lambda: False)
         self._clock = clock_fn
 
         self.state = COLD
@@ -144,8 +147,17 @@ class LeaseManager:
         self.on_state_change(mapped, ttl_rem, self.last_error)
 
     @staticmethod
+    async def _default_start() -> tuple[int, str]:
+        units = service_units_for_policy(load_warm_policy())
+        return await _run_systemctl("start", *units, timeout=30.0)
+
+    @staticmethod
+    async def _default_stop() -> tuple[int, str]:
+        return await _run_systemctl("stop", *all_managed_units(), timeout=15.0)
+
+    @staticmethod
     async def _default_is_active() -> bool:
-        code, _ = await _run_systemctl("is-active", "--quiet", TARGET_UNIT, timeout=5.0)
+        code, _ = await _run_systemctl("is-active", "--quiet", "oa-voice.service", timeout=5.0)
         return code == 0
 
     async def recover_state(self) -> None:
@@ -237,6 +249,11 @@ class LeaseManager:
             await self.stop(reason=f"low_mem:{mem_mb}MB")
             return "low_mem"
         if (self._clock() - self.last_activity) >= self.ttl_sec:
+            if self._has_active_work_fn():
+                # Keep warm while a voice turn or OmniPanel is active.
+                self.last_activity = self._clock()
+                self._emit_state()
+                return None
             await self.stop(reason="idle")
             return "idle"
         self._emit_state()
@@ -282,6 +299,7 @@ async def serve_forever(sock_path: Path | None = None) -> None:
         cmd = str(msg.get("cmd") or "").lower()
         runtime = target.parent
         if cmd == "stop_session":
+            await _forward_unix(runtime / "voice.sock", {"cmd": "interrupt"})
             await manager.stop(reason="hud")
         elif cmd == "extend_lease":
             manager.touch()
@@ -291,14 +309,31 @@ async def serve_forever(sock_path: Path | None = None) -> None:
             await _forward_unix(Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "omarchy-automation.sock", {"id": "hud", "method": "interrupt", "params": {}})
             hub.update_state(session="YIELDED")
         elif cmd == "resume":
-            hub.update_state(session="STANDBY")
+            hub.update_state(session="STANDBY", error="")
+            await _forward_unix(runtime / "voice.sock", {"cmd": "start"})
+        elif cmd == "dismiss_error":
+            hub.update_state(session="STANDBY", error="")
         elif cmd == "gate_reply":
             hub.ingest_event({"t": "gate", "kind": "clear"})
             hub.broadcast({"t": "gate_reply", "id": msg.get("id", ""), "value": msg.get("value", "deny")})
+        elif cmd == "panel_reply":
+            status = str(msg.get("status") or "cancelled")
+            pid = str(msg.get("id") or "")
+            if status in ("selected", "cancelled"):
+                hub.ingest_event({"t": "panel", "action": "close", "id": pid})
+            hub.broadcast({
+                "t": "panel_reply",
+                "id": pid,
+                "mode": str(msg.get("mode") or ""),
+                "status": status,
+                "value": str(msg.get("value") or ""),
+                "query": str(msg.get("query") or ""),
+            })
         elif cmd == "set_config":
             hub.ingest_event({"t": "config", **{k: msg[k] for k in ("backend", "model", "tools", "auto_approve") if k in msg}})
 
     hub = HudHub(on_command=_handle_hud_cmd)
+    manager._has_active_work_fn = lambda: (hub.state["voice"] != "IDLE") or (hub.panel is not None)
 
     def _on_lease_state(session: str, ttl_rem: int, err: str) -> None:
         # Preserve ACTING/YIELDED/GUARDRAIL while lease remains WARM.

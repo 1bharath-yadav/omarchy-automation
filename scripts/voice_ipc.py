@@ -24,6 +24,8 @@ async def dispatch_command(bridge: Any, cmd: str, *, arg: str = "") -> dict[str,
         return {"ok": True, "sessions": list_session_logs()}
     if c == "search":
         return {"ok": True, "hits": search_session_logs(arg)}
+    if c == "sessions_panel":
+        return await bridge.open_sessions_panel(query=arg)
     async_cmds = {
         "start": bridge.cmd_start,
         "stop": bridge.cmd_stop,
@@ -90,12 +92,17 @@ async def serve_async(sock_path: Path, bridge_factory: Callable[[], Any]) -> Non
 
     server = await asyncio.start_unix_server(_client, path=str(sock_path))
     os.chmod(sock_path, 0o600)
+    prewarm_task: asyncio.Task[Any] | None = None
+    if hasattr(bridge, "prewarm_configured_agents"):
+        prewarm_task = asyncio.create_task(bridge.prewarm_configured_agents())
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, stop_event.set)
     try:
         await stop_event.wait()
     finally:
+        if prewarm_task is not None and not prewarm_task.done():
+            prewarm_task.cancel()
         server.close()
         await server.wait_closed()
         await bridge.shutdown()
@@ -122,7 +129,7 @@ def cli_main(bridge_factory: Callable[[], Any], argv: list[str] | None = None) -
     parser = argparse.ArgumentParser(prog="voice_bridge")
     parser.add_argument(
         "action",
-        choices=("serve", "start", "stop", "toggle", "interrupt", "status", "new", "sessions", "switch", "resume", "search"),
+        choices=("serve", "start", "stop", "toggle", "interrupt", "status", "new", "sessions", "sessions_panel", "switch", "resume", "search"),
     )
     parser.add_argument("arg", nargs="?", default="")
     parser.add_argument("--socket", type=Path, default=voice_socket_path())

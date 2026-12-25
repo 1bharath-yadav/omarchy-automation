@@ -4,16 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import collections
-import json
 import re
 import struct
 import subprocess
+import unicodedata
 from dataclasses import dataclass
 from typing import Literal
 
 from oa_config import cfg_bool, cfg_str, load_config
 
-DEFAULT_AEC_SOURCE = "oa_aec_source"
 DEFAULT_TTS_NODE_NAME = "oa-voice-tts"
 DEFAULT_DUCK_VOLUME = 0.08
 DEFAULT_FADE_MS = 15
@@ -36,9 +35,21 @@ STOP_WORDS = frozenset({
 BargeInVerdict = Literal["ignore", "backchannel", "interrupt"]
 
 
+def _tokenize_unicode(text: str) -> list[str]:
+    """Split text into lowercase tokens while keeping Unicode letters and combining marks (e.g. Indic)."""
+    cleaned: list[str] = []
+    for ch in text.lower().replace("'", ""):
+        cat = unicodedata.category(ch)
+        if cat[0] in ("L", "M", "N"):
+            cleaned.append(ch)
+        else:
+            cleaned.append(" ")
+    return "".join(cleaned).split()
+
+
 def classify_barge_in_transcript(text: str) -> BargeInVerdict:
     """Classify a barge-in transcript into ignore, backchannel (resume), or interrupt (cancel)."""
-    tokens = _PUNCT_RE.sub(" ", text.lower().replace("'", "")).split()
+    tokens = _tokenize_unicode(text)
     if not tokens:
         return "ignore"
     if any(tok in STOP_WORDS for tok in tokens):
@@ -46,6 +57,29 @@ def classify_barge_in_transcript(text: str) -> BargeInVerdict:
     if all(tok in BACKCHANNEL_WORDS for tok in tokens):
         return "backchannel"
     return "interrupt"
+
+
+def is_echo_of_assistant(transcript: str, recent_spoken: str) -> bool:
+    """Return True when a barge-in transcript mirrors recently spoken assistant audio (speaker echo)."""
+    if not transcript.strip() or not recent_spoken.strip():
+        return False
+    t_tokens = _tokenize_unicode(transcript)
+    if not t_tokens or any(tok in STOP_WORDS for tok in t_tokens):
+        return False
+    s_norm = " ".join(_tokenize_unicode(recent_spoken))
+    t_norm = " ".join(t_tokens)
+    if len(t_tokens) >= 2 and t_norm in s_norm:
+        return True
+    s_words = set(s_norm.split())
+    content = [tok for tok in t_tokens if len(tok) >= 3]
+    if len(content) < 2:
+        return False
+    hits = 0
+    for tok in content:
+        # Prefix match catches minor STT word-ending drifts (e.g. "asked" vs "asking").
+        if tok in s_words or any(sw.startswith(tok[:4]) or tok.startswith(sw[:4]) for sw in s_words if len(sw) >= 4 and len(tok) >= 4):
+            hits += 1
+    return (hits / float(len(content))) >= 0.65
 
 
 def fade_out_pcm(
@@ -116,23 +150,23 @@ class BargeInPolicy:
 
     @property
     def speaking_vad_prob(self) -> float:
-        return 0.55 if self.headset else 0.72
+        return 0.55 if self.headset else 0.80
 
     @property
     def speaking_tts_rms_ratio(self) -> float:
-        return 0.10 if self.headset else 0.35
+        return 0.10 if self.headset else 0.45
 
     @property
     def speaking_noise_mult(self) -> float:
-        return 1.8 if self.headset else 2.5
+        return 1.8 if self.headset else 2.6
 
     @property
     def speaking_duck_ms(self) -> float:
-        return 180.0 if self.headset else 240.0
+        return 180.0 if self.headset else 280.0
 
     @property
     def speaking_confirm_ms(self) -> float:
-        return 420.0 if self.headset else 550.0
+        return 420.0 if self.headset else 600.0
 
     @property
     def processing_confirm_ms(self) -> float:
@@ -158,30 +192,6 @@ class BargeInPolicy:
 def duplex_enabled() -> bool:
     """Return True when full-duplex barge-in is enabled (default on)."""
     return cfg_bool(load_config(), "voice", "duplex", True, env="OA_VOICE_DUPLEX")
-
-
-def detect_aec_source(target: str | None = None) -> str | None:
-    """Return PipeWire AEC source name if present in the live graph, else None."""
-    want = (target if target is not None else cfg_str(load_config(), "voice", "aec_source", DEFAULT_AEC_SOURCE, env="OA_VOICE_AEC_SOURCE")).strip()
-    if not want or want.lower() in ("none", "off", "0"):
-        return None
-    try:
-        res = subprocess.run(
-            ["pw-dump"],
-            capture_output=True, text=True, timeout=1.5, check=False,
-        )
-        if res.returncode != 0:
-            return None
-        nodes = json.loads(res.stdout)
-        for obj in nodes:
-            if obj.get("type") != "PipeWire:Interface:Node":
-                continue
-            props = ((obj.get("info") or {}).get("props") or {})
-            if props.get("node.name") == want:
-                return want
-    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
-        return None
-    return None
 
 
 def detect_output_is_headset() -> bool:

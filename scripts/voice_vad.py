@@ -5,7 +5,9 @@ from __future__ import annotations
 import array
 import asyncio
 import collections
+import json
 import math
+import sys
 import wave
 from collections.abc import Callable
 from pathlib import Path
@@ -46,10 +48,18 @@ def write_wav_file(pcm: bytes, path: Path, *, sample_rate: int = SAMPLE_RATE) ->
     return path
 
 
-async def run_hex_transcribe(wav_path: Path, timeout: float = 20.0) -> tuple[int, str, str]:
-    """Headless transcription using Hex's warm model (no UI pill, no History write)."""
+async def run_hex_transcribe(wav_path: Path, timeout: float = 20.0, *, language: str | None = None) -> tuple[int, str, str]:
+    """Headless transcription using Hex's warm model (use stt_language='auto' or '' to omit --language)."""
+    if language is None:
+        from oa_config import cfg_str, load_config
+
+        language = cfg_str(load_config(), "voice", "stt_language", "auto", env="OA_STT_LANGUAGE").strip()
+    cmd = ["hex", "transcribe"]
+    if language and language.lower() != "auto":
+        cmd.extend(["--language", language])
+    cmd.append(str(wav_path))
     proc = await asyncio.create_subprocess_exec(
-        "hex", "transcribe", str(wav_path),
+        *cmd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
@@ -180,6 +190,7 @@ async def run_persistent_mic_vad(
     on_rms: Callable[[float], None],
     on_utterance: Callable[[bytes], None],
     on_no_speech: Callable[[], None],
+    on_speech_cancel: Callable[[], None] | None = None,
     on_duplex_chunk: Callable[[bytes], bool] | None = None,
     target_source: str | None = None,
     terminate_fn: Callable[..., object] | None = None,
@@ -202,9 +213,15 @@ async def run_persistent_mic_vad(
         "--format", "s16",
         "--latency", "16ms",
     ]
+    props: dict[str, Any] = {
+        "node.name": "oa-voice-mic",
+        "node.dont-reconnect": True,
+        "state.restore-props": False,
+    }
     if target_source:
+        props["target.object"] = target_source
         cmd.extend(["--target", target_source])
-    cmd.extend(["-P", '{ "node.name": "oa-voice-mic" }', "-"])
+    cmd.extend(["-P", json.dumps(props), "-"])
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -213,6 +230,8 @@ async def run_persistent_mic_vad(
         )
         if proc_holder is not None:
             proc_holder(proc)
+        if target_source:
+            asyncio.create_task(_verify_mic_link(target_source))
         assert proc.stdout is not None
         loop = asyncio.get_running_loop()
         while is_open():
@@ -252,6 +271,15 @@ async def run_persistent_mic_vad(
                 utterance_buf.clear()
                 preroll.clear()
                 on_rms(0.0)
+                if on_speech_cancel is not None:
+                    on_speech_cancel()
+            elif was_speaking and not is_spk and not should_end and not detector.timed_out:
+                # Detector was reset externally mid-utterance (e.g., turn reset / session swap).
+                utterance_buf.clear()
+                preroll.clear()
+                on_rms(0.0)
+                if on_speech_cancel is not None:
+                    on_speech_cancel()
             elif should_end:
                 utterance_buf.append(chunk)
                 pcm = b"".join(utterance_buf)
@@ -277,3 +305,28 @@ async def run_persistent_mic_vad(
                 await res
         if proc_holder is not None:
             proc_holder(None)
+
+
+async def _verify_mic_link(target_source: str) -> None:
+    """Confirm oa-voice-mic actually linked to target_source (catch WirePlumber hijacks early)."""
+    await asyncio.sleep(0.5)
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "pw-link", "-l",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=2.0)
+        text = out.decode("utf-8", errors="replace")
+        marker = f"<- {target_source}:capture_"
+        in_mic = False
+        for line in text.splitlines():
+            if line.startswith("oa-voice-mic:"):
+                in_mic = True
+            elif line and not line.startswith((" ", "\t", "|")):
+                in_mic = False
+            elif in_mic and marker in line:
+                return
+        print(f"[oa-voice] WARNING: oa-voice-mic is NOT linked to {target_source}; echo cancellation bypassed!", file=sys.stderr, flush=True)
+    except (OSError, TimeoutError, asyncio.CancelledError):
+        pass
