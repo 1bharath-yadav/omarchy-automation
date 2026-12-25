@@ -104,7 +104,7 @@ def test_ydotoold_socket_binary_framing(tmp_path: Path) -> None:
     assert (EV_SYN, 0, 0) in received
 
 
-def test_wayscriber_handwrite_settle_dot_and_clear_rollback() -> None:
+def test_wayscriber_settle_dot_and_clear_rollback() -> None:
     events: list[tuple[str, Any]] = []
     sleeps: list[float] = []
     abort = threading.Event()
@@ -142,18 +142,20 @@ def test_wayscriber_handwrite_settle_dot_and_clear_rollback() -> None:
     assert ("click", "0x40") in events and ("click", "0x80") in events
     assert 0.016 in sleeps
 
-    # Normal handwrite run reports stroke_count == committed_undos.
+    # Normal multi-stroke pen batch reports stroke_count == committed_undos.
     events.clear()
-    res = ctrl.run_batch(ops=[{"op": "handwrite", "text": "Hi!", "box": [100, 100, 220, 70], "style": "tech"}], board="transparent")
+    three_strokes = [{"op": "pen", "points": [[100 + i * 30, 100], [120 + i * 30, 140]]} for i in range(3)]
+    res = ctrl.run_batch(ops=three_strokes, board="transparent")
     assert res["status"] == "ok"
-    assert res["stroke_count"] == res["committed_undos"] >= 3
+    assert res["stroke_count"] == res["committed_undos"] == 3
 
     # Abort after >15 strokes on clean canvas issues single atomic Clear instead of 17 Ctrl+Zs.
     events.clear()
     strokes_seen = 0
     abort.clear()
+    many_strokes = [{"op": "pen", "points": [[100 + i * 20, 100], [110 + i * 20, 140]]} for i in range(20)]
     res_ab = ctrl.run_batch(
-        ops=[{"op": "handwrite", "text": "abcdefghijklmnop", "box": [100, 100, 600, 90], "style": "tech"}],
+        ops=many_strokes,
         board="transparent",
         abort_event=abort,
     )

@@ -36,7 +36,7 @@ def register_annotate_parser(
     run_p = ann_sub.add_parser(
         "run",
         help="run multi-op drawing script (--stdin or --file)",
-        epilog="ops keys: box|circle|line|arrow {from,to}; text|sticky {xy,text}; handwrite {text,box,style}; math {latex,box,style}; poly {center,radius,sides|points}; path {d}; paste {image,xy}; style {color}",
+        epilog="ops keys: box|circle|line|arrow {from,to}; text|sticky {xy,text}; poly {center,radius,sides|points}; path {d}; paste {image,xy}; style {color}",
         allow_abbrev=False,
     )
     src_grp = run_p.add_mutually_exclusive_group(required=True)
@@ -91,27 +91,6 @@ def register_annotate_parser(
     board_p = ann_sub.add_parser("board", help="switch board backdrop", allow_abbrev=False)
     board_p.add_argument("mode", choices=["transparent", "whiteboard", "blackboard"], help="target board mode")
     board_p.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="emit JSON instead of TOON")
-
-    hw_p = ann_sub.add_parser("handwrite", help="write single-stroke text with cursor pen movements", allow_abbrev=False)
-    hw_p.add_argument("--text", required=True, help="text to write stroke-by-stroke")
-    hw_p.add_argument("--box", help="fit box X,Y,W,H in coord_space units")
-    hw_p.add_argument("--style", choices=["tech", "neat", "script"], default="neat", help="single-line SVG font style")
-    hw_p.add_argument("--speed", choices=["fast", "normal", "slow"], default="fast", help="stroke speed preset")
-    hw_p.add_argument("--align", choices=["left", "center", "right"], default="left", help="horizontal alignment")
-    hw_p.add_argument("--coord-space", choices=["screen_logical", "window_px", "norm"], default="screen_logical")
-    hw_p.add_argument("--color", help="quick color")
-    hw_p.add_argument("--seed", type=int, help="deterministic variation seed")
-    add_target_flags(hw_p)
-
-    math_p = ann_sub.add_parser("math", help="write single-stroke LaTeX equation via mathtext layout oracle", allow_abbrev=False)
-    math_p.add_argument("--latex", required=True, help="LaTeX math expression")
-    math_p.add_argument("--box", help="fit box X,Y,W,H in coord_space units")
-    math_p.add_argument("--style", choices=["tech", "neat", "script"], default="tech", help="single-line SVG font style")
-    math_p.add_argument("--speed", choices=["fast", "normal", "slow"], default="normal", help="stroke speed preset")
-    math_p.add_argument("--align", choices=["left", "center", "right"], default="center", help="horizontal alignment")
-    math_p.add_argument("--coord-space", choices=["screen_logical", "window_px", "norm"], default="screen_logical")
-    math_p.add_argument("--color", help="quick color")
-    add_target_flags(math_p)
 
     sw_p = ann_sub.add_parser("setup-wayscriber", help="check or merge clean-overlay settings into wayscriber config.toml", allow_abbrev=False)
     sw_grp = sw_p.add_mutually_exclusive_group()
@@ -229,42 +208,6 @@ def handle_annotate(args: argparse.Namespace, *, rpc_call_fn: Any, emit_error_fn
             for attr in ("color", "thickness", "font_size", "preset"):
                 if getattr(args, attr, None) is not None:
                     params[attr] = getattr(args, attr)
-        elif shape == "handwrite":
-            params["text"] = args.text
-            params["style"] = args.style
-            params["speed"] = args.speed
-            params["align"] = args.align
-            params["coord_space"] = args.coord_space
-            if args.box:
-                box_vals = [float(v.strip()) for v in args.box.split(",")]
-                if len(box_vals) != 4:
-                    raise ValueError("--box expects X,Y,W,H")
-                params["box"] = box_vals
-            if args.color:
-                params["color"] = args.color
-            if args.seed is not None:
-                params["seed"] = args.seed
-            for attr, key in (("target", "target"), ("cell", "cell")):
-                if getattr(args, attr, None) is not None:
-                    params[key] = getattr(args, attr)
-            timeout = 120.0
-        elif shape == "math":
-            params["latex"] = args.latex
-            params["style"] = args.style
-            params["speed"] = args.speed
-            params["align"] = args.align
-            params["coord_space"] = args.coord_space
-            if args.box:
-                box_vals = [float(v.strip()) for v in args.box.split(",")]
-                if len(box_vals) != 4:
-                    raise ValueError("--box expects X,Y,W,H")
-                params["box"] = box_vals
-            if args.color:
-                params["color"] = args.color
-            for attr, key in (("target", "target"), ("cell", "cell")):
-                if getattr(args, attr, None) is not None:
-                    params[key] = getattr(args, attr)
-            timeout = 120.0
         elif shape == "board":
             params["board"] = args.mode
         elif shape in ("undo", "redo"):

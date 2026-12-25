@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 from annotate_math import MissingMathDependencyError, compile_vector_parse, layout_math
-from annotate_wayscriber import WayscriberController
+from input_exec import InputExecutionError, InputExecutor
 
 
 def test_compile_vector_parse_glyphs_bars_and_alignment() -> None:
@@ -47,22 +47,10 @@ def test_layout_math_missing_matplotlib_error(monkeypatch: pytest.MonkeyPatch) -
     with pytest.raises(MissingMathDependencyError, match="uv sync --extra math"):
         layout_math(r"x^2", (0, 0, 200, 80))
 
-    # WayscriberController translates MissingMathDependencyError into explicit error code.
-    class _Err(Exception):
-        def __init__(self, code: str, msg: str) -> None:
-            super().__init__(msg)
-            self.code = code
-
-    ctrl = WayscriberController(
-        exec_cmd=lambda *_a: None,
-        move_abs=lambda *_a: None,
-        click_btn=lambda *_a, **_k: None,
-        mark_synthetic=lambda *_a, **_k: None,
-        env_fn=dict,
-        error_cls=_Err,
-    )
-    with pytest.raises(_Err) as exc_info:
-        ctrl.run_batch(ops=[{"op": "math", "latex": "x^2", "box": [10, 10, 200, 80]}], board="transparent")
+    # InputExecutor translates MissingMathDependencyError into explicit error code.
+    ex = InputExecutor()
+    with pytest.raises(InputExecutionError) as exc_info:
+        ex.execute("math", latex="x^2", box=(10, 10, 200, 80))
     assert exc_info.value.code == "missing_optional_dependency"
 
 
