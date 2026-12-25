@@ -29,6 +29,7 @@ from rpc_client import (
     stop_daemon,
 )
 from stream_cli import handle_stream, register_stream_parser
+from swarm_cli import handle_swarm, register_swarm_parser
 from version import VERSION
 
 DESCRIPTION = "Discover Omarchy routes and run non-AT-SPI grounded desktop actions with safety gates."
@@ -123,6 +124,7 @@ def _parser() -> argparse.ArgumentParser:
     register_act_parser(sub, AxiParser, _add_act_target_flags)
     register_annotate_parser(sub, AxiParser, _add_act_target_flags)
     register_stream_parser(sub, AxiParser)
+    register_swarm_parser(sub, AxiParser)
 
     safety = sub.add_parser("safety", help="inspect safety rules and abort watcher", allow_abbrev=False)
     saf_sub = safety.add_subparsers(dest="safety_cmd", parser_class=AxiParser)
@@ -389,6 +391,10 @@ def _stream(args: argparse.Namespace) -> int:
     return handle_stream(args, rpc_call_fn=rpc_call, emit_error_fn=emit_error, emit_result_fn=emit_result, daemon_err_cls=DaemonUnavailableError, rpc_err_cls=RpcCallError)
 
 
+def _swarm(args: argparse.Namespace) -> int:
+    return handle_swarm(args, emit_error_fn=emit_error, emit_result_fn=emit_result)
+
+
 def _safety(args: argparse.Namespace) -> int:
     if args.safety_cmd == "rules":
         from safety import load_policy
@@ -531,7 +537,7 @@ def main(argv: list[str] | None = None) -> int:
     if not argv or argv == ["--json"]:
         return _home(argv == ["--json"])
     args = parser.parse_args(argv)
-    dispatch = {"commands": _list, "run": _run, "windows": _windows, "workspace": _workspace, "window": _window, "observe": _observe, "act": _act, "annotate": _annotate, "stream": _stream, "safety": _safety, "daemon": _daemon, "audit": _audit, "setup": _setup}
+    dispatch = {"commands": _list, "run": _run, "windows": _windows, "workspace": _workspace, "window": _window, "observe": _observe, "act": _act, "annotate": _annotate, "stream": _stream, "swarm": _swarm, "safety": _safety, "daemon": _daemon, "audit": _audit, "setup": _setup}
     handler = dispatch.get(args.command)
     return handler(args) if handler else (parser.print_help(sys.stdout) or 0)
 
