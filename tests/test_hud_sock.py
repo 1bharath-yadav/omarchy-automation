@@ -163,3 +163,115 @@ def test_hud_hub_forwards_meter_event() -> None:
     assert len(seen) == 1
     assert b'"t":"meter"' in seen[0]
     assert b"stt:220ms" in seen[0]
+
+
+def test_hud_hub_seq_fencing_and_panel_snapshot() -> None:
+    hub = HudHub()
+    seen: list[dict[str, Any]] = []
+
+    class _Transport:
+        def get_write_buffer_size(self) -> int:
+            return 0
+
+    class _Writer:
+        transport = _Transport()
+
+        def is_closing(self) -> bool:
+            return False
+
+        def write(self, data: bytes) -> None:
+            seen.append(json.loads(data.decode("utf-8")))
+
+        def close(self) -> None:
+            return None
+
+    hub._subscribers.add(_Writer())  # type: ignore[arg-type]
+    hub.ingest_event({"t": "state", "session": "STANDBY", "voice": "PROCESSING", "phase": "thinking", "epoch": "e1", "seq": 5, "turn_id": 2})
+    assert hub.state["phase"] == "thinking" and seen[-1]["hub_seq"] == 1
+    assert "epoch" not in seen[-1] and "seq" not in seen[-1]
+
+    # Older seq in same epoch must be dropped.
+    hub.ingest_event({"t": "state", "voice": "LISTENING", "phase": "listening", "epoch": "e1", "seq": 4, "turn_id": 1})
+    assert hub.state["voice"] == "PROCESSING" and hub.state["phase"] == "thinking"
+
+    # Lease OFF must advance hub_seq and reset voice/phase/panel so QML closes tesseract cleanly.
+    hub.ingest_event({"t": "panel", "action": "open", "id": "p1", "mode": "sessions", "title": "Sessions", "items": [{"id": "s1", "title": "One"}]})
+    hub.update_state(session="OFF", heartbeat=False)
+    assert seen[-1]["session"] == "OFF" and seen[-1]["voice"] == "IDLE" and seen[-1]["phase"] == "idle"
+    assert seen[-1]["hub_seq"] == 2
+    assert hub.panel is None
+
+    # Stale voice-only packet while session is OFF must NOT resurrect the tesseract.
+    hub.ingest_event({"t": "state", "voice": "LISTENING", "phase": "listening", "epoch": "e2", "seq": 1, "turn_id": 0})
+    assert hub.state["session"] == "OFF" and hub.state["voice"] == "IDLE"
+
+    # Explicit session wake + new epoch advances hub_seq and tracks epochs independently.
+    hub.ingest_event({"t": "state", "session": "STANDBY", "voice": "LISTENING", "phase": "listening", "epoch": "e2", "seq": 2, "turn_id": 0})
+    assert hub.state["voice"] == "LISTENING" and seen[-1]["hub_seq"] == 3
+
+    # Late packet from old epoch e1 (seq 4 <= 5) must still be dropped after e2 arrived (no A/B epoch flip).
+    hub.ingest_event({"t": "state", "voice": "PROCESSING", "phase": "thinking", "epoch": "e1", "seq": 4, "turn_id": 1})
+    assert hub.state["voice"] == "LISTENING" and seen[-1]["hub_seq"] == 3
+
+    hub.ingest_event({"t": "panel", "action": "open", "id": "p1", "mode": "sessions", "title": "Sessions", "items": [{"id": "s1", "title": "One"}]})
+    assert any(ev.get("t") == "panel" and ev.get("id") == "p1" for ev in hub.snapshot_events())
+
+    hub.ingest_event({"t": "panel", "action": "update", "id": "p1", "items": [{"id": "s2", "title": "Two"}]})
+    assert hub.panel is not None and hub.panel["items"][0]["id"] == "s2"
+
+    hub.ingest_event({"t": "panel", "action": "close", "id": "p1"})
+    assert hub.panel is None
+
+
+def test_hud_hub_voice_producer_eof_resets_voice_idle(tmp_path: Path) -> None:
+    async def _run() -> None:
+        hub = HudHub()
+        sock = tmp_path / "hud.sock"
+        srv = await asyncio.start_unix_server(hub.handle_client, path=str(sock))
+        try:
+            _r, w = await asyncio.open_unix_connection(str(sock))
+            w.write(b'{"cmd":"hello","role":"voice"}\n')
+            w.write(b'{"t":"state","session":"STANDBY","voice":"SPEAKING","phase":"speaking"}\n')
+            await w.drain()
+            await asyncio.sleep(0.03)
+            assert hub.state["voice"] == "SPEAKING"
+            w.close()
+            await w.wait_closed()
+            await asyncio.sleep(0.03)
+            assert hub.state["voice"] == "IDLE" and hub.state["phase"] == "idle"
+        finally:
+            await hub.close_all()
+            srv.close()
+            await srv.wait_closed()
+
+    asyncio.run(_run())
+
+
+def test_hud_event_writer_coalesces_deltas_and_preserves_order(tmp_path: Path) -> None:
+    from voice_panel_client import HudEventWriter
+
+    async def _run() -> None:
+        hub = HudHub()
+        sock = tmp_path / "hud.sock"
+        srv = await asyncio.start_unix_server(hub.handle_client, path=str(sock))
+        writer = HudEventWriter(sock_path=sock, flush_interval=0.02)
+        try:
+            writer.start()
+            writer.emit({"t": "state", "session": "STANDBY", "voice": "PROCESSING", "phase": "thinking", "text": "start"})
+            for i in range(10):
+                writer.emit({"t": "state", "voice": "PROCESSING", "phase": "thinking", "text": f"d{i}"}, coalesce=True)
+                writer.emit({"t": "rms", "level": i / 10.0, "source": "tts"})
+            await asyncio.sleep(0.1)
+            assert hub.state["voice"] == "PROCESSING"
+            assert hub.state["text"] == "d9"
+            writer.emit({"t": "state", "voice": "SPEAKING", "phase": "speaking", "text": "Final sentence."})
+            await asyncio.sleep(0.1)
+            assert hub.state["voice"] == "SPEAKING"
+            assert hub.state["text"] == "Final sentence."
+        finally:
+            await writer.stop()
+            await hub.close_all()
+            srv.close()
+            await srv.wait_closed()
+
+    asyncio.run(_run())

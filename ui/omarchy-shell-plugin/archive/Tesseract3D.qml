@@ -10,18 +10,19 @@ Item {
   required property var hud
 
   readonly property string visualState: {
-    if (hud.session === "ERROR") return "error"
+    if (hud.session === "ERROR" || hud.phase === "error") return "error"
     if (hud.session === "GUARDRAIL" || hud.session === "P1" || hud.session === "YIELDED") return "paused"
-    if (hud.voice === "SPEAKING") return "speaking"
-    if (hud.voice === "PROCESSING" || hud.voice === "THINKING" || hud.voice === "TRANSCRIBING") return "thinking"
-    if (hud.voice === "RECORDING") return "listening"
-    if (hud.voice === "LISTENING") return "listening"
+    if (hud.phase === "speaking" || hud.voice === "SPEAKING") return "speaking"
+    if (hud.phase === "tool_running") return "acting"
+    if (hud.phase === "transcribing" || hud.phase === "thinking" || hud.voice === "PROCESSING" || hud.voice === "THINKING" || hud.voice === "TRANSCRIBING") return "thinking"
+    if (hud.phase === "recording" || hud.voice === "RECORDING") return "listening"
+    if (hud.phase === "listening" || hud.voice === "LISTENING") return "listening"
     if (hud.session === "WAKING") return "waking"
     if (hud.session === "ACTING") return "acting"
     return "standby"
   }
 
-  readonly property bool micSpeaking: hud.voice === "RECORDING" || (visualState === "listening" && root.smoothRms >= 0.06)
+  readonly property bool micSpeaking: (hud.phase === "recording" || hud.voice === "RECORDING") || (visualState === "listening" && root.smoothRms >= 0.06)
 
   readonly property color stateColor: {
     switch (visualState) {
@@ -31,7 +32,7 @@ Item {
       case "speaking":
       case "thinking":
       case "acting":
-      case "waking": return OA.Style.accent
+      case "waking": return hud.ducked ? OA.Style.warning : OA.Style.accent
       default: return OA.Style.accent
     }
   }

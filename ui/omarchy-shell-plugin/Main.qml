@@ -39,7 +39,8 @@ Item {
     id: win
     visible: true
     screen: (hud.session === "ACTING" && root.pinnedScreen) ? root.pinnedScreen : (root.focusedShellScreen || (Quickshell.screens.length > 0 ? Quickshell.screens[0] : null))
-    WlrLayershell.layer: hud.tesseractVisible && hud.onOverlay ? WlrLayer.Overlay : WlrLayer.Top
+    // Always Overlay so Hyprland never reconfigures zwlr_layer_surface_v1 mid-utterance.
+    WlrLayershell.layer: WlrLayer.Overlay
     WlrLayershell.keyboardFocus: hud.isGuardrail ? WlrKeyboardFocus.Exclusive : (hud.isP1 ? WlrKeyboardFocus.OnDemand : WlrKeyboardFocus.None)
     WlrLayershell.exclusionMode: ExclusionMode.Ignore
     WlrLayershell.namespace: "oa-handover-pill"
@@ -48,17 +49,20 @@ Item {
     color: "transparent"
     implicitWidth: OA.Style.windowWidth
     implicitHeight: OA.Style.windowHeight
+    // Static Region: tesseract is always clickthrough; only active gates receive pointer input.
+    // Off-screen 1x1 rect avoids empty/null Region full-screen input grabs on Hyprland + Qt 6.12.
+    readonly property bool pillInteractive: hud.tesseractVisible && (hud.isGuardrail || hud.isP1)
     mask: Region {
-      regions: [
-        Region { item: hud.tesseractVisible ? tesseract : null },
-        Region { item: (hud.tesseractVisible && hud.pillVisible) ? pill : null; intersection: Intersection.Combine }
-      ]
+      x: win.pillInteractive ? Math.round((win.width - hud.targetPillWidth) / 2) : -10
+      y: win.pillInteractive ? Math.round(pill.y) : -10
+      width: win.pillInteractive ? Math.round(hud.targetPillWidth) : 1
+      height: win.pillInteractive ? Math.round(pill.height) : 1
     }
 
     Item {
       anchors.fill: parent
       opacity: (!hud.tesseractVisible || hud.captureMasked) ? 0.0 : 1.0
-      Behavior on opacity { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
+      Behavior on opacity { NumberAnimation { duration: hud.tesseractVisible ? 90 : 220; easing.type: Easing.OutCubic } }
       focus: hud.isGuardrail || hud.isP1
       Keys.priority: Keys.BeforeItem
       Keys.onPressed: function(event) {
@@ -85,7 +89,15 @@ Item {
         }
       }
 
-      Tesseract3D {
+      SwarmGraph {
+        id: swarmGraph
+        hud: hud
+        anchors.top: parent.top
+        anchors.left: parent.left
+        anchors.right: parent.right
+      }
+
+      ChakraCore {
         id: tesseract
         hud: hud
         visible: true
@@ -104,6 +116,32 @@ Item {
         Behavior on opacity { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
         Behavior on anchors.topMargin { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
       }
+    }
+  }
+
+  // Dedicated PanelWindow for OmniPanel (no View3D, so toggling visible avoids Qt 6.12.1 SIGABRT).
+  PanelWindow {
+    id: omniWin
+    readonly property bool omniActive: !hud.hudHidden && hud.panelOpen && !hud.isGuardrail && !hud.isP1
+    visible: omniActive
+    screen: win.screen
+    WlrLayershell.layer: WlrLayer.Overlay
+    WlrLayershell.keyboardFocus: omniActive ? WlrKeyboardFocus.OnDemand : WlrKeyboardFocus.None
+    WlrLayershell.exclusionMode: ExclusionMode.Ignore
+    WlrLayershell.namespace: "oa-omni-panel"
+    anchors { top: true; bottom: true; left: true; right: true }
+    color: "transparent"
+    mask: Region {
+      x: omniWin.omniActive ? omniPanel.x : -10
+      y: omniWin.omniActive ? omniPanel.y : -10
+      width: omniWin.omniActive ? omniPanel.width : 1
+      height: omniWin.omniActive ? omniPanel.height : 1
+    }
+
+    OmniPanel {
+      id: omniPanel
+      hud: hud
+      active: omniWin.omniActive
     }
   }
 }

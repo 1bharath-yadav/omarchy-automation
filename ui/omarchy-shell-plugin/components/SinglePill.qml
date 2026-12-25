@@ -1,7 +1,10 @@
 import QtQuick
 import ".." as OA
 
-// The single auto-sizing handover pill (always one line for every status/voice/guardrail state).
+// Single-line flicker-free handover pill:
+// - Opens compact at center and grows smoothly with text up to speakingMaxW (24 px buckets, zero jitter).
+// - No STT/TTS timing metrics shown.
+// - Distance-field Text.QtRendering with smooth horizontal playback scroll as sentences speak.
 Rectangle {
   id: pill
 
@@ -21,7 +24,18 @@ Rectangle {
     return "standby"
   }
 
-  Component.onCompleted: recomputeWidth(true)
+  readonly property real speakingMaxW: 440
+  readonly property real textOverflow: Math.max(0, captionText.implicitWidth - captionViewport.width)
+  readonly property bool isShining: (hud.voice === "PROCESSING" || hud.session === "ACTING") && hud.voice !== "SPEAKING" && hud.displayText.length > 0
+  readonly property bool shineActive: isShining && visible
+  // Single declarative scroll driver (0.0 -> 1.0 during SPEAKING) so x binding is never broken.
+  property real speakProgress: 0.0
+  property string _lastText: ""
+
+  Component.onCompleted: {
+    _lastText = hud.displayText
+    recomputeWidth(true)
+  }
 
   onActiveModeKeyChanged: {
     fullCmdViewed = false
@@ -35,17 +49,13 @@ Rectangle {
 
   Connections {
     target: hud
-    function onDisplayTextChanged() { pill.recomputeWidth(!pill.visible) }
-    function onMeterTextChanged() { pill.recomputeWidth(!pill.visible) }
-    function onTtlWarnChanged() { pill.recomputeWidth(true) }
-  }
-
-  Connections {
-    target: lineText
-    function onNaturalWidthChanged() {
-      if (pill.visible && (pill.activeModeKey === "voice" || pill.activeModeKey === "acting")) {
-        pill.recomputeWidth(false)
-      }
+    function onStateCommitted() {
+      var cur = hud.displayText
+      var prev = pill._lastText
+      pill._lastText = cur
+      var isAppend = prev.length > 0 && cur.length >= prev.length && cur.indexOf(prev) === 0
+      pill.recomputeWidth(!pill.visible || !isAppend)
+      pill.restartSpeakScroll()
     }
   }
 
@@ -65,15 +75,28 @@ Rectangle {
     }
     if (mode === "p1") { hud.updateDesiredWidth(520, 300, immediate); return }
     if (mode === "error") { hud.updateDesiredWidth(380, 260, immediate); return }
-    var leadW = (mode === "voice") ? 52 : 30
-    var meterW = (hud.meterText.length > 0 && hud.voice !== "SPEAKING" && mode !== "acting") ? Math.min(320, meterMeasure.implicitWidth + 16) : 0
-    var tailW = (mode === "acting") ? 50 : ((hud.voice === "SPEAKING") ? 36 : Math.max(16, meterW))
-    var tw = Math.min(480, lineText.naturalWidth)
-    hud.updateDesiredWidth(Math.min(740, leadW + tw + tailW + 28), mode === "voice" ? 164 : 132, immediate)
+    // Open snug at center for short text and grow smoothly with incoming words up to speakingMaxW.
+    var tailW = (hud.voice === "SPEAKING" || hud.queuedCount > 0) ? 28 : 0
+    if (hud.displayText.length === 0) {
+      hud.updateDesiredWidth(72, 72, true)
+      return
+    }
+    var desired = Math.min(pill.speakingMaxW, Math.max(72, Math.ceil(captionMeasure.implicitWidth) + tailW + 28))
+    hud.updateDesiredWidth(desired, 72, immediate)
+  }
+
+  function restartSpeakScroll() {
+    speakScrollAnim.stop()
+    speakProgress = 0.0
+    var tailW = (hud.voice === "SPEAKING" || hud.queuedCount > 0) ? 28 : 0
+    var finalOverflow = captionMeasure.implicitWidth - (pill.speakingMaxW - tailW - 28)
+    if (hud.voice === "SPEAKING" && finalOverflow > 4) {
+      speakScrollAnim.scrollMs = Math.max(1200, Math.round(hud.displayText.length * 66))
+      speakScrollAnim.restart()
+    }
   }
 
   readonly property real targetHeight: {
-    if (activeModeKey === "controls") return OA.Style.hControls
     if (activeModeKey === "guardrail" || activeModeKey === "p1" || activeModeKey === "error") return OA.Style.hGuard
     if (activeModeKey === "voice" || activeModeKey === "yielded") return OA.Style.hVoice
     return OA.Style.hCompact
@@ -81,8 +104,7 @@ Rectangle {
 
   width: hud.targetPillWidth
   height: targetHeight
-  radius: (activeModeKey === "guardrail" || activeModeKey === "p1" || activeModeKey === "error") ? OA.Style.rRect
-        : (activeModeKey === "controls" ? OA.Style.rDrawer : height / 2)
+  radius: (activeModeKey === "guardrail" || activeModeKey === "p1" || activeModeKey === "error") ? OA.Style.rRect : height / 2
   color: OA.Style.bg
   border.width: 0
   clip: true
@@ -91,7 +113,7 @@ Rectangle {
   Behavior on height { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
   Behavior on radius { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
 
-  // Hidden measurer for exact single-line width & overflow check.
+  // Hidden single-line measurers.
   Text {
     id: cmdMeasure
     visible: false
@@ -102,12 +124,14 @@ Rectangle {
   }
 
   Text {
-    id: meterMeasure
+    id: captionMeasure
     visible: false
-    text: hud.meterText
+    text: hud.displayText
     font.family: OA.Style.fontUi
-    font.pixelSize: OA.Style.pxCaption
+    font.pixelSize: OA.Style.pxSmall
+    font.weight: Font.Medium
     maximumLineCount: 1
+    wrapMode: Text.NoWrap
   }
 
   // Click surface: clicking during ACTING yields immediately.
@@ -117,111 +141,97 @@ Rectangle {
     onClicked: hud.sendCmd({ cmd: "yield" })
   }
 
-  // 1. Default single-line state row (STANDBY, WAKING, ACTING, VOICE).
+  // 1. Default single-line text-only row (no dots, no waveforms, no timings, zero FBO shimmer flicker).
   Item {
     anchors.fill: parent
     anchors.leftMargin: 14
     anchors.rightMargin: 14
     visible: activeModeKey === "standby" || activeModeKey === "waking" || activeModeKey === "acting" || activeModeKey === "voice"
 
-    Rectangle {
-      id: statusDot
-      width: 7; height: 7; radius: 3.5
+    Item {
+      id: captionViewport
       anchors.verticalCenter: parent.verticalCenter
       anchors.left: parent.left
-      color: {
-        if (hud.degradedDot && activeModeKey === "standby") return OA.Style.urgent
-        if (hud.ttlWarn || hud.staleHeartbeat) return OA.Style.warning
-        if (activeModeKey === "acting" || activeModeKey === "waking") return OA.Style.accent
-        if (activeModeKey === "voice") return OA.Style.accent
-        return OA.Style.muted
-      }
-      SequentialAnimation on opacity {
-        running: pill.activeModeKey === "acting" && !hud.staleHeartbeat
-        loops: Animation.Infinite
-        NumberAnimation { from: 1.0; to: 0.42; duration: 1200; easing.type: Easing.InOutSine }
-        NumberAnimation { from: 0.42; to: 1.0; duration: 1200; easing.type: Easing.InOutSine }
-      }
-    }
+      anchors.right: tailSlot.left
+      anchors.rightMargin: tailSlot.width > 0 ? 8 : 0
+      height: parent.height
+      clip: true
 
-    // Minimal 4-bar waveform for voice (true PCM RMS on SPEAKING, calm dim pulse on LISTENING).
-    Row {
-      id: waveBars
-      visible: activeModeKey === "voice" && (hud.voice === "SPEAKING" || hud.voice === "LISTENING")
-      anchors.left: statusDot.right
-      anchors.leftMargin: 6
-      anchors.verticalCenter: parent.verticalCenter
-      spacing: 2
-      Repeater {
-        model: [0.55, 1.0, 0.78, 0.48]
-        Rectangle {
-          width: 2.5; radius: 1.25
-          anchors.verticalCenter: parent.verticalCenter
-          color: OA.Style.accent
-          height: {
-            var base = hud.voice === "SPEAKING" ? Math.max(0.22, hud.rmsLevel) : 0.45
-            return Math.max(3, Math.round(14 * base * modelData))
+      Text {
+        id: captionText
+        anchors.verticalCenter: parent.verticalCenter
+        text: hud.displayText
+        color: OA.Style.text
+        font.family: OA.Style.fontUi
+        font.pixelSize: OA.Style.pxSmall
+        font.weight: Font.Medium
+        renderType: Text.QtRendering // Crisp subpixel horizontal scroll at 1.25x fractional scaling.
+        wrapMode: Text.NoWrap
+        maximumLineCount: 1
+
+        // Single pure declarative x binding: centered when short, smooth scroll/follow-tail on overflow.
+        x: pill.textOverflow <= 0
+             ? Math.round((captionViewport.width - captionText.implicitWidth) * 0.5)
+             : (hud.voice === "SPEAKING"
+                  ? -pill.textOverflow * pill.speakProgress
+                  : -pill.textOverflow)
+
+        // Direct text-only fragment shader (no overlay rectangle, no ShaderEffectSource; 0 FPS idle).
+        layer.enabled: pill.shineActive && width > 0 && height > 0
+        layer.smooth: true
+        layer.effect: ShaderEffect {
+          property real progress: -0.35
+          property real bandWidth: 0.28
+          property real baseAlpha: 0.42
+          property color shimmerColor: OA.Style.text
+          property color accentColor: OA.Style.accent
+
+          fragmentShader: Qt.resolvedUrl("shimmer.frag.qsb")
+
+          NumberAnimation on progress {
+            running: pill.shineActive
+            from: -0.35
+            to: 1.35
+            duration: 1350
+            loops: Animation.Infinite
+            easing.type: Easing.InOutSine
           }
         }
       }
     }
 
-    ShimmerText {
-      id: lineText
-      visible: hud.displayText.length > 0 || hud.ttlWarn
-      active: hud.shimmerActive
-      anchors.verticalCenter: parent.verticalCenter
-      anchors.left: waveBars.visible ? waveBars.right : statusDot.right
-      anchors.leftMargin: 7
-      anchors.right: tailSlot.left
-      anchors.rightMargin: 6
-      text: hud.displayText.length > 0 ? hud.displayText : (hud.ttlWarn ? hud.formatMmSs(hud.ttlSec) : "")
-      textColor: hud.ttlWarn && hud.displayText.length === 0 ? OA.Style.warning : OA.Style.text
+    SequentialAnimation {
+      id: speakScrollAnim
+      property int scrollMs: 2000
+      PauseAnimation { duration: 380 }
+      NumberAnimation {
+        target: pill
+        property: "speakProgress"
+        from: 0.0
+        to: 1.0
+        duration: speakScrollAnim.scrollMs
+        easing.type: Easing.Linear
+      }
     }
 
     Item {
       id: tailSlot
       anchors.right: parent.right
       anchors.verticalCenter: parent.verticalCenter
-      width: (activeModeKey === "acting") ? elapsedLbl.implicitWidth
-           : (hud.voice === "SPEAKING" ? 20
-           : (hud.meterText.length > 0 ? Math.min(320, meterMeasure.implicitWidth + 8) : 12))
+      width: ((activeModeKey === "voice" && hud.voice === "SPEAKING") || hud.queuedCount > 0) ? 20 : 0
       height: 20
 
-      Text {
-        id: elapsedLbl
-        visible: activeModeKey === "acting"
-        anchors.centerIn: parent
-        text: hud.elapsedText
-        color: OA.Style.muted
-        font.family: OA.Style.fontUi
-        font.pixelSize: OA.Style.pxCaption
-      }
-      Text {
-        id: meterLbl
-        visible: activeModeKey !== "acting" && hud.voice !== "SPEAKING" && hud.meterText.length > 0
-        anchors.fill: parent
-        verticalAlignment: Text.AlignVCenter
-        horizontalAlignment: Text.AlignRight
-        text: hud.meterText
-        color: OA.Style.muted
-        font.family: OA.Style.fontUi
-        font.pixelSize: OA.Style.pxCaption
-        elide: Text.ElideRight
-        maximumLineCount: 1
-      }
-      Text {
-        visible: activeModeKey === "standby" && !hud.ttlWarn
-        anchors.centerIn: parent
-        text: "▾"
-        color: OA.Style.muted
-        font.pixelSize: 10
-      }
       Rectangle {
         visible: activeModeKey === "voice" && hud.voice === "SPEAKING"
         anchors.fill: parent; radius: 10; color: OA.Style.bgElevated
         Text { anchors.centerIn: parent; text: "×"; color: OA.Style.text; font.pixelSize: 11 }
         MouseArea { anchors.fill: parent; onClicked: hud.sendCmd({ cmd: "barge_in" }) }
+      }
+
+      Rectangle {
+        visible: hud.voice !== "SPEAKING" && hud.queuedCount > 0
+        anchors.fill: parent; radius: 10; color: OA.Style.bgElevated
+        Text { anchors.centerIn: parent; text: "+" + hud.queuedCount; color: OA.Style.accent; font.family: OA.Style.fontUi; font.pixelSize: 10; font.weight: Font.DemiBold }
       }
     }
   }
@@ -241,7 +251,7 @@ Rectangle {
     Rectangle {
       width: 20; height: 20; radius: 10; color: OA.Style.bgElevated; anchors.verticalCenter: parent.verticalCenter
       Text { anchors.centerIn: parent; text: "×"; color: OA.Style.urgent; font.pixelSize: 12 }
-      MouseArea { anchors.fill: parent; onClicked: hud.controlsOpen = true }
+      MouseArea { anchors.fill: parent; onClicked: hud.sendCmd({ cmd: "stop_session" }) }
     }
   }
 
@@ -349,8 +359,7 @@ Rectangle {
     Rectangle {
       width: 24; height: 22; radius: 6; color: OA.Style.bgElevated; anchors.verticalCenter: parent.verticalCenter
       Text { anchors.centerIn: parent; text: "✗"; color: OA.Style.text; font.pixelSize: 11 }
-      MouseArea { anchors.fill: parent; onClicked: { hud.session = "STANDBY"; hud.degradedDot = true } }
+      MouseArea { anchors.fill: parent; onClicked: hud.sendCmd({ cmd: "dismiss_error" }) }
     }
   }
-
 }

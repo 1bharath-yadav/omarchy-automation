@@ -129,10 +129,20 @@ def toggle_session(
     return "warm"
 
 
+def toggle_hud_hidden() -> bool:
+    """Toggle global HUD visibility (SUPER+SHIFT+H) over hud.sock."""
+    from hud_hub import publish_hud_event
+
+    return publish_hud_event({"t": "hud_hidden", "toggle": True}, timeout=0.2)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="lease_client")
-    parser.add_argument("action", choices=("toggle", "wake", "stop", "status"))
+    parser.add_argument("action", choices=("toggle", "wake", "stop", "status", "toggle-hud"))
     args = parser.parse_args(argv)
+    if args.action == "toggle-hud":
+        print("toggled" if toggle_hud_hidden() else "offline")
+        return 0
     if args.action == "toggle":
         print(toggle_session())
         return 0
