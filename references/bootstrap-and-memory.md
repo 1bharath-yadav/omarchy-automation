@@ -22,7 +22,7 @@ Inspect effective safety policy anytime via `oa safety rules` (`~/.config/omarch
 
 ```toml
 [voice]
-default_backend = "codex" # codex | omp | opencode | claude
+default_backend = "omp" # codex | omp | opencode | claude
 fallback_backend = "omp"
 tools = "bash"
 sandbox = "false"

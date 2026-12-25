@@ -46,15 +46,20 @@ oa act drag --from {id:<n>|cell:<A1>|xy:<x,y>} --to {id:<n>|cell:<A1>|xy:<x,y>}
 oa act scroll --dir {up|down|left|right} [--steps <n>] [--target <id>]
 oa act {type|paste} {--text <s>|--stdin} [--target <id>]   # type: --raw | --guard [--select word|all] [--submit]; paste: --key <paste-chord>
 oa act press --key <chord> [--target <id>]
+oa act draw --shape circle|ellipse|rect|box|line|arrow|poly|polyline|pen|bezier|arc|path [--box <x,y,w,h>|--center <x,y> --radius <r>|--sides <n>|--points <json>|--from <loc> --to <loc>|--start <deg> --end <deg>|--d <svg>] [--speed fast|balanced|deliberate]   # direct canvas shapes (no Wayscriber)
+oa act handwrite --text <s> [--box <x,y,w,h>] [--style tech|neat|script] [--align left|center|right] [--seed <n>] [--speed fast|balanced|deliberate]   # direct canvas strokes (no Wayscriber)
+oa act math --latex <s> [--box <x,y,w,h>] [--style tech|neat|script] [--align left|center|right] [--speed fast|balanced|deliberate]
 oa act run {--stdin|--file <p>} [--observe] [--restore-focus] [--speed fast|balanced|deliberate]
 
-# Overlays (annotate run op keys: box|circle|line|arrow=from/to, text|sticky=xy/text, handwrite=text/box/style, math=latex/box/style, path=d, poly=center/radius/sides, paste=image, style=color)
+# Overlays (annotate run op keys: box|circle|line|arrow=from/to, text|sticky=xy/text, path=d, poly=center/radius/sides, paste=image, style=color)
 oa annotate {box|circle|line|arrow} {--target <id>|--cell <A1>|--from <loc> --to <loc>}
 oa annotate {text|sticky} {--target <id>|--cell <A1>} --text <s>
-oa annotate handwrite --text <s> --box <x,y,w,h> [--style tech|neat|script] [--speed fast|normal|slow] [--align left|center|right]
-oa annotate math --latex <s> --box <x,y,w,h> [--style tech|neat|script] [--speed fast|normal|slow]
 oa annotate run {--stdin|--file <p>}
 oa annotate {clear|hide|freeze|undo|redo}
+
+# Multi-agent swarm (herdr/tmux + isolated worktrees, visible on HUD)
+oa swarm spawn --agent omp|codex --name <id> --task "<s>" [--worktree auto|git|treehouse|none] [--backend herdr|tmux]
+oa swarm {ls|peek <id>|send <id> --text "<s>" [--wait]|keys <id> <k...>|wait [<id>] [--hud]|stop <id>|view set|clear|server start|status|link --from <a> --to <b>}
 
 # Daemon & safety
 oa daemon {status|start|stop|abort|interrupt|steer [--text <s>]}

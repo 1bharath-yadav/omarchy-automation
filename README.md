@@ -167,3 +167,7 @@ Full frame observations run in a few hundred milliseconds on integrated laptop g
 - [HUD & Live Steering](./docs/designs/omarchy-hud-and-steering.md)
 - [Wayscriber Human Drawing](./docs/designs/wayscriber-human-drawing.md)
 - [Agent Skill Reference](./SKILL.md) · [Repository Guide](./AGENTS.md)
+
+## Acknowledgements
+
+- **[Firstmate](https://github.com/kunchenguid/firstmate)** by Kun Chen — inspiration for `oa swarm`'s Git worktree + pluggable `herdr`/`tmux` worker orchestration pattern, dedicated workspace isolation, AF_UNIX `pane.agent_status_changed` push event waiting, protocol-22 `agent.view` grouping, and restart-proof fleet-ledger transition tracking.

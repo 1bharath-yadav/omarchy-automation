@@ -47,19 +47,18 @@ fi
 if [[ ! -f "${CFG_DIR}/config.toml" && ! -f "${CFG_DIR}/rules.toml" ]]; then
   cat > "${CFG_DIR}/config.toml" <<'TOML'
 [voice]
-default_backend = "codex"   # codex | omp | opencode | claude
+default_backend = "omp"     # codex | omp | opencode | claude
 fallback_backend = "omp"
 model = ""
 tools = "bash"
 sandbox = "false"
 auto_approve = false
 duplex = true
-earcon = true               # 50ms local chime on VAD speech endpoint
-aec_source = "oa_aec_source"
+earcon = false              # 50ms local chime after non-empty STT transcript
 audio_profile = ""          # auto | headset | speaker
 vad = "auto"                # auto | rms
-vad_start_prob = 0.65
-vad_end_prob = 0.48
+vad_start_prob = 0.52
+vad_end_prob = 0.35
 # prompt_file = "~/.config/omarchy-automation/voice_prompt.txt"
 
 [agents.codex]
@@ -112,9 +111,27 @@ host = "127.0.0.1"
 port = 8880
 voice = "default"
 
+[warm]
+# warm = preload on Super+H | lazy = start on first use | off = disabled
+omp = "warm"
+codex = "lazy"
+opencode = "off"
+claude = "off"
+ptts = "lazy"
+perception = "warm"
+
+[swarm]
+backend = "herdr"           # auto (herdr if running, else tmux) | herdr | tmux
+default_agent = "omp"
+worktree_tool = "auto"      # auto (treehouse if treehouse.toml, else git) | git | treehouse | none
+max_workers = 3
+
 [lease]
 ttl_sec = 900
 min_mem_mb = 2048
+
+[hud]
+emblem_size = 56            # px (clamped 24..160; live-reloaded by archer.oa-hud)
 
 # Opt-in live frame ring buffer (Phase 1 uses grim -t ppm -; default off until benchmarked).
 # [stream]
