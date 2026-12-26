@@ -19,6 +19,13 @@ Notation: `{a|b}` = required choice, `[a|b]` = optional, `<x>` = value.
 3. **Ground:** Run `oa observe --ascii` (or `--find <q>`) to read element `<id>`s and `A1..H8` grid cells; add `--crop <id|cell> [--crop-only]` for a 512x512 close-up. If toolbar icons lack labels, run `oa observe --learn-icons` once to learn their tooltips into `icons.db`.
 4. **Act & batch:** Pass `--observe` (or `--expect-change`) to verify in one call. For multi-step flows, send one JSON script via `oa act run --stdin` or `oa annotate run --stdin` synchronized with `wait_text`, `--until-stable`, or `--wait-change`.
 
+## Autonomous Exploration (Unfamiliar Apps)
+
+When assigned a task inside an unfamiliar app, dialog, or workflow, **explore and complete it end-to-end instead of stopping to ask "can I do X next?"**:
+- Observe first (`oa observe --ascii` / `--find <q>` / `--crop <id|cell> --crop-only`, plus `--learn-icons` when toolbar icons lack labels).
+- Try keyboard shortcuts first, then click/type/scroll using grounded element IDs/cells, verifying state after each action (`--observe`, `--expect-change`, `--wait-text`, or `--until-stable`).
+- Stop and ask the user **only** for destructive/irreversible actions, missing credentials/payments, or explicit safety-gate prompts (`cancelled_by_user`).
+
 ## Keyboard Shortcuts First
 
 Use `oa act press --key <chord>` (faster, deterministic, zero OCR/click drift) wherever a standard shortcut applies:
