@@ -358,6 +358,46 @@ class _FakeSpeaker:
         self.aborted += 1
 
 
+def test_bridge_waits_and_merges_continuation_transcripts() -> None:
+    async def _run() -> None:
+        parts = iter(["open the browser", "and go to github"])
+
+        async def _transcribe(_wav: object) -> tuple[int, str, str]:
+            return 0, next(parts), ""
+
+        async def _noop() -> bool:
+            return True
+
+        class _RecordingBackend(_FakeBackend):
+            def __init__(self) -> None:
+                super().__init__(["Done."])
+                self.prompts: list[str] = []
+
+            async def send_user(self, text: str, *, turn_id: int) -> AsyncIterator[str]:
+                self.prompts.append(text)
+                async for tok in super().send_user(text, turn_id=turn_id):
+                    yield tok
+
+        backend = _RecordingBackend()
+        bridge = VoiceBridge(
+            backend=backend, speaker=_FakeSpeaker(), transcribe_fn=_transcribe,
+            wake_fn=_noop, touch_fn=_noop, transcript_wait_sec=0.15,
+        )
+        await bridge.cmd_start()
+        bridge._on_utterance(b"\x00" * 1024)
+        await asyncio.sleep(0.05)
+        assert backend.prompts == []  # still waiting for continuation
+        bridge._on_speech_start()  # cancels first timer mid-continuation
+        bridge._on_utterance(b"\x00" * 1024)
+        await asyncio.sleep(0.05)
+        assert backend.prompts == []  # timer restarted for second part
+        await asyncio.sleep(0.25)
+        assert backend.prompts == ["open the browser and go to github"]
+        await bridge.cmd_interrupt()
+
+    asyncio.run(_run())
+
+
 def test_bridge_empty_transcript_returns_to_listening() -> None:
     async def _run() -> None:
         async def _transcribe(_wav: object) -> tuple[int, str, str]:
@@ -402,7 +442,7 @@ def test_bridge_turn_and_barge_in_returns_to_listening() -> None:
         backend = _FakeBackend(["Once upon a time there was a dog. ", "The end came quickly."])
         bridge = VoiceBridge(
             backend=backend, speaker=speaker, transcribe_fn=_transcribe,
-            wake_fn=_noop, touch_fn=_noop,
+            wake_fn=_noop, touch_fn=_noop, transcript_wait_sec=0.0,
         )
         await bridge.cmd_start()
         assert bridge.state == "LISTENING"

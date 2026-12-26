@@ -15,8 +15,16 @@ Notation: `{a|b}` = required choice, `[a|b]` = optional, `<x>` = value.
 ## Core Loop
 
 1. **Focus/launch fast:** Focus running windows with `omarchy hyprland focus app <app>`. To open any app, command, or plugin, press `Super+x` (Spotlight), type + `Enter`.
-2. **Ground:** Run `oa observe --ascii` (or `--find <q>`) to read element `<id>`s and `A1..H8` grid cells; add `--crop <id|cell> [--crop-only]` for a 512x512 close-up. If toolbar icons lack labels, run `oa observe --learn-icons` once to learn their tooltips into `icons.db`.
-3. **Act & batch:** Pass `--observe` (or `--expect-change`) to verify in one call. For multi-step flows, send one JSON script via `oa act run --stdin` or `oa annotate run --stdin` synchronized with `wait_text`, `--until-stable`, or `--wait-change`.
+2. **Shortcuts before GUI clicks:** Always prefer native keybinds/keyboard shortcuts (`oa act press --key <chord>`) over observing and clicking common UI controls (tabs, address bar, find, refresh, close, copy/paste, save). Only fall back to `oa observe` + click when no standard shortcut exists.
+3. **Ground:** Run `oa observe --ascii` (or `--find <q>`) to read element `<id>`s and `A1..H8` grid cells; add `--crop <id|cell> [--crop-only]` for a 512x512 close-up. If toolbar icons lack labels, run `oa observe --learn-icons` once to learn their tooltips into `icons.db`.
+4. **Act & batch:** Pass `--observe` (or `--expect-change`) to verify in one call. For multi-step flows, send one JSON script via `oa act run --stdin` or `oa annotate run --stdin` synchronized with `wait_text`, `--until-stable`, or `--wait-change`.
+
+## Keyboard Shortcuts First
+
+Use `oa act press --key <chord>` (faster, deterministic, zero OCR/click drift) wherever a standard shortcut applies:
+- **Browser:** `Ctrl+t` new tab, `Ctrl+l` address bar, `Ctrl+w` close tab, `Ctrl+Shift+t` reopen tab, `Ctrl+Tab` / `Ctrl+Shift+Tab` switch tab, `Ctrl+r` reload, `Ctrl+f` find, `Alt+Left` / `Alt+Right` back/forward.
+- **Editing & General:** `Ctrl+a` select all, `Ctrl+c` / `Ctrl+v` / `Ctrl+x` copy/paste/cut, `Ctrl+z` / `Ctrl+Shift+z` undo/redo, `Ctrl+s` save, `Enter` confirm, `Esc` dismiss/cancel.
+- **Omarchy / Hyprland:** `Super+x` Spotlight launcher, `omarchy hyprland focus app <app>` focus window, `oa workspace <n>` switch workspace, `Ctrl+Shift+c` / `Ctrl+Shift+v` terminal copy/paste.
 
 ## Core Commands
 

@@ -67,6 +67,7 @@ HEARTBEAT_INTERVAL_SEC = 60.0
 INITIAL_NO_SPEECH_MS: float | None = None
 FOLLOWUP_NO_SPEECH_MS: float | None = None
 POST_TTS_COOLDOWN_SEC = 0.30
+DEFAULT_TRANSCRIPT_WAIT_SEC = 3.0
 PROCESSING_WATCHDOG_SEC = 45.0
 TOOL_WATCHDOG_SEC = 90.0
 ERROR_RECOVER_SEC = 1.5
@@ -96,6 +97,7 @@ class VoiceBridge:
         transcribe_fn: Any = None,
         wake_fn: Any = None,
         touch_fn: Any = None,
+        transcript_wait_sec: float | None = None,
     ) -> None:
         cfg = load_config()
         self.backend = backend
@@ -130,6 +132,19 @@ class VoiceBridge:
         self._hud_enabled = transcribe_fn is None
         self._hud_writer = HudEventWriter()
         self._earcon_enabled = cfg_bool(cfg, "voice", "earcon", False, env="OA_VOICE_EARCON")
+        if transcript_wait_sec is None:
+            raw_wait = os.environ.get("OA_TRANSCRIPT_WAIT_SEC")
+            if raw_wait is None:
+                voice_sec = cfg.get("voice") if isinstance(cfg, dict) else None
+                raw_wait = voice_sec.get("transcript_wait_sec", DEFAULT_TRANSCRIPT_WAIT_SEC) if isinstance(voice_sec, dict) else DEFAULT_TRANSCRIPT_WAIT_SEC
+            try:
+                transcript_wait_sec = float(raw_wait)
+            except (TypeError, ValueError):
+                transcript_wait_sec = DEFAULT_TRANSCRIPT_WAIT_SEC
+        self.transcript_wait_sec = max(0.0, min(15.0, float(transcript_wait_sec)))
+        self._buffered_transcript_parts: list[str] = []
+        self._buffered_stt_ms = 0.0
+        self._transcript_flush_task: asyncio.Task[None] | None = None
         self.state = "IDLE"
         self.phase = "idle"
         self.ducked = False
@@ -362,14 +377,53 @@ class VoiceBridge:
         self._vad.reset(max_initial_silence_ms=timeout_ms)
         self._set_state("LISTENING", phase="listening", ducked=False, text="")
 
+    def _cancel_transcript_flush(self, *, clear_buffer: bool = False) -> None:
+        task = self._transcript_flush_task
+        self._transcript_flush_task = None
+        if task is not None and not task.done():
+            task.cancel()
+        if clear_buffer:
+            self._buffered_transcript_parts.clear()
+            self._buffered_stt_ms = 0.0
+
+    def _schedule_transcript_flush(self, my_turn: int) -> None:
+        self._cancel_transcript_flush(clear_buffer=False)
+        self._transcript_flush_task = asyncio.create_task(self._flush_buffered_transcript(my_turn))
+
+    async def _flush_buffered_transcript(self, my_turn: int) -> None:
+        try:
+            await asyncio.sleep(self.transcript_wait_sec)
+        except asyncio.CancelledError:
+            return
+        if self.turn_id != my_turn or not self._buffered_transcript_parts:
+            return
+        if self.state != "LISTENING":
+            return
+        combined = " ".join(p for p in self._buffered_transcript_parts if p).strip()
+        stt_ms = self._buffered_stt_ms
+        self._buffered_transcript_parts.clear()
+        self._buffered_stt_ms = 0.0
+        self._transcript_flush_task = None
+        if not combined:
+            return
+        self._set_state("PROCESSING", phase="thinking", ducked=False, text=combined[:140])
+        self._active_turn_task = asyncio.create_task(self._run_agent_and_tts(combined, my_turn, stt_ms=stt_ms))
+
     def _on_speech_start(self) -> None:
         if self.state == "LISTENING" and not self._gate_client.awaiting:
+            # Pause the 3s transcript continuation timer if the user keeps speaking.
+            self._cancel_transcript_flush(clear_buffer=False)
             self._set_state("RECORDING", phase="recording", ducked=False, text="")
 
     def _on_speech_cancel(self) -> None:
         # Return from RECORDING back to LISTENING when a short noise blip is discarded.
         if self.state == "RECORDING" and self.phase == "recording" and not self._gate_client.awaiting:
-            self._set_state("LISTENING", phase="listening", ducked=False, text="")
+            if self._buffered_transcript_parts:
+                preview = " ".join(self._buffered_transcript_parts)
+                self._set_state("LISTENING", phase="listening", ducked=False, text=preview[:140])
+                self._schedule_transcript_flush(self.turn_id)
+            else:
+                self._set_state("LISTENING", phase="listening", ducked=False, text="")
 
     def _on_no_speech(self) -> None:
         if self.state == "LISTENING" and not self._gate_client.awaiting:
@@ -393,6 +447,7 @@ class VoiceBridge:
     async def _go_idle(self) -> None:
         async with self._cmd_lock:
             self.turn_id += 1
+            self._cancel_transcript_flush(clear_buffer=True)
             await self._cancel_active_turn(wait_backend=False)
             await self._close_mic()
             self._set_state("IDLE", text="")
@@ -453,7 +508,12 @@ class VoiceBridge:
             return
         if rc == 4 or not text.strip():
             _log(f"stt turn {my_turn}: empty (rc={rc}, {stt_ms:.0f}ms)")
-            self._enter_listening(timeout_ms=FOLLOWUP_NO_SPEECH_MS)
+            if self._buffered_transcript_parts:
+                preview = " ".join(self._buffered_transcript_parts)
+                self._set_state("LISTENING", phase="listening", ducked=False, text=preview[:140])
+                self._schedule_transcript_flush(my_turn)
+            else:
+                self._enter_listening(timeout_ms=FOLLOWUP_NO_SPEECH_MS)
             return
         if rc != 0:
             _log(f"stt turn {my_turn}: error rc={rc} ({stt_ms:.0f}ms): {err[:120]}")
@@ -482,8 +542,19 @@ class VoiceBridge:
         self_cmd = parse_self_command(text)
         if self_cmd is not None:
             # Run detached so close_session/new_session calling cmd_interrupt cannot cancel itself.
+            self._cancel_transcript_flush(clear_buffer=True)
             self._active_turn_task = None
             self._spawn_bg(execute_self_command(self, self_cmd))
+            return
+        if self.transcript_wait_sec > 0.0:
+            # Wait briefly so the user can finish adding more words before dispatching to the agent.
+            self._buffered_transcript_parts.append(text.strip())
+            self._buffered_stt_ms += stt_ms
+            combined_preview = " ".join(self._buffered_transcript_parts)
+            self._vad.reset(max_initial_silence_ms=FOLLOWUP_NO_SPEECH_MS)
+            self._set_state("LISTENING", phase="listening", ducked=False, text=combined_preview[:140])
+            self._active_turn_task = None
+            self._schedule_transcript_flush(my_turn)
             return
         # Show the fresh user transcript immediately as soon as STT finishes (text-only shine runs while working).
         self._set_state("PROCESSING", phase="thinking", ducked=False, text=text[:140])
@@ -666,6 +737,7 @@ class VoiceBridge:
     async def _reset_turn(self, *, next_state: str = "LISTENING", wait_backend: bool = False) -> None:
         """Soft reset: abort active turn/audio, unblock _duck_event, keep pw-record open."""
         self.turn_id += 1
+        self._cancel_transcript_flush(clear_buffer=True)
         self._pending_panel_prompt = None
         self._pending_queue.clear()
         self._duplex.reset()
@@ -739,6 +811,8 @@ class VoiceBridge:
             "turn_id": self.turn_id,
             "session_id": self.session_id,
             "mic_open": self._mic_open,
+            "transcript_wait_sec": self.transcript_wait_sec,
+            "buffered_transcript": " ".join(self._buffered_transcript_parts),
             "backend": self.backend.name if self.backend else self.backend_name,
             "warm_policy": load_warm_policy(),
             "warm_agents_loaded": sorted(self._warm_backends.keys()),
